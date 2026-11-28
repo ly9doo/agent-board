@@ -1,0 +1,613 @@
+/**
+ * 共享记忆配置中心：检测三端是否接入共享记忆，并在白名单路径内写入约定。
+ *
+ * 看板的采集部分始终只读；本模块是唯一会写文件的地方，写入原则：
+ *  - 只写三类固定目标：记忆目录本身（只补缺失的模板）、两个全局指令文件
+ *    （~/.gemini/GEMINI.md、~/.codex/AGENTS.md）、主目录内项目根目录的 AGENTS.md / CLAUDE.md。
+ *    路径逐段校验并解析真实路径，拒绝相对路径、「..」、主目录之外与敏感目录。
+ *  - 指令文件只改动 <!-- ai-memory:start --> … <!-- ai-memory:end --> 之间的内容，
+ *    其余内容原样保留；首次修改已有文件前先留一份 .bak（已存在则不再覆盖）。
+ *  - 除这些 Markdown 文件、ZCode 的 setting.json（只取其中的项目路径）与本看板自己的
+ *    config.json 外，不读不写任何文件，不涉及任何凭据。
+ */
+import fs from 'node:fs';
+import path from 'node:path';
+import { createSkillsInstaller, SkillsError } from './skills-installer.mjs';
+
+/** 请求本身不合法（路径越界、缺少参数等），对应 HTTP 400。 */
+export class UserError extends Error {}
+
+export const TEMPLATE_VERSION = 1;
+export const START_MARK = '<!-- ai-memory:start -->';
+export const END_MARK = '<!-- ai-memory:end -->';
+export const PROJECT_FILES = Object.freeze({ agents: 'AGENTS.md', claude: 'CLAUDE.md' });
+
+/** 用户明确允许写入的两个全局指令文件（相对主目录）。 */
+const GLOBAL_TARGETS = Object.freeze({
+  antigravity: { dir: '.gemini', file: 'GEMINI.md' },
+  codex: { dir: '.codex', file: 'AGENTS.md' },
+});
+const PLUGIN_RULE = ['config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'];
+const MAX_INSTRUCTION_BYTES = 2 << 20;
+const SETTING_MAX_BYTES = 1 << 20;
+const MAX_MANUAL_PROJECTS = 20;
+const CONVENTION_RE = /ai-memory|MEMORY\.md/i;
+
+/** 主目录下不允许当作记忆目录或项目目录的路径段。 */
+const SENSITIVE_COMPONENTS = new Set([
+  '.ssh', '.aws', '.gnupg', '.gpg', '.netrc', '.zcode', '.codex', '.gemini', '.config', '.kube', '.docker', '.npm',
+  'Library', '.Trash', 'node_modules', '.passwordstore', '.vault', '.pgp', '.pki', '.acme.sh', '.azure', 'secrets', 'credentials',
+]);
+
+/** 手动填写的目录需在根目录或一级子目录里带有其中一项，才视为项目目录。 */
+const PROJECT_MARKERS = [
+  '.git', '.hg', '.svn', 'package.json', 'pom.xml', 'build.gradle', 'build.gradle.kts', 'go.mod', 'Cargo.toml', 'pyproject.toml',
+  'requirements.txt', 'Gemfile', 'composer.json', 'Makefile', 'CMakeLists.txt', 'deno.json', 'mix.exs', 'AGENTS.md', 'CLAUDE.md',
+  '.claude', '.cursor', '.idea', '.vscode',
+];
+
+const lstat = (target) => {
+  try { return fs.lstatSync(target); } catch { return null; }
+};
+
+const normalizeEol = (text) => text.replace(/\r\n/g, '\n');
+
+// ---------------------------------------------------------------------------
+// 模板
+// ---------------------------------------------------------------------------
+/** 写进各端指令文件的标记块；memoryDir 变化时内容随之变化，据此判断是否需要更新。 */
+export function renderConventionBlock(memoryDir) {
+  return [
+    START_MARK,
+    '## AI 共享记忆约定',
+    '',
+    `> 本区块由 Agent Board「记忆配置」维护，只更新两个标记之间的内容。共享记忆真相源：\`${memoryDir}\`。`,
+    '',
+    `- **开始任务前**：只读读取 \`${memoryDir}/MEMORY.md\`，按其中的「项目记忆索引」找到当前工作目录对应的项目档案（\`${memoryDir}/projects/<project>.md\`）并读取。`,
+    '- **完成里程碑或结束任务时**：把最新进展、commit 与待办追加到对应项目档案底部的「交接日志」，标注来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和日期；项目尚未建档时按档案结构新建并在 `MEMORY.md` 登记。',
+    '- **事实与推断分离**：写明哪些已验证、哪些未验证或待办；已 push 的 commit 不等于线上已部署。',
+    `- **安全红线**：严禁把任何密码、Token、API Key 或私有凭证写入 \`${memoryDir}\`；引用记忆时只取与当前任务相关的内容。`,
+    END_MARK,
+  ].join('\n');
+}
+
+/** 新建记忆目录时写入的 MEMORY.md；已有项目档案会直接登记进索引。 */
+export function renderMemoryIndex(memoryDir, projectFiles = []) {
+  const rows = projectFiles.map((name) => `| ${name} | — | [projects/${name}.md](projects/${name}.md) |`);
+  return [
+    '# AI Shared Memory',
+    '',
+    `> 本目录 \`${memoryDir}\` 是各 AI 工具共同读写的共享记忆真相源，由 Agent Board 初始化。`,
+    '> **严禁**把任何密码、Token、OAuth 凭证、完整 API Key 或敏感连接串写入本目录。',
+    '',
+    '## 1. 用户画像与全局偏好',
+    '',
+    '- **语言偏好**：默认使用简体中文进行对话、编写实现计划、任务清单和代码解释。',
+    '- **事实与推断分离**：动手前先核对仓库、分支和环境；区分「已验证」「推测 / 建议」与「未验证 / 待办」。',
+    '',
+    '## 2. 项目记忆索引',
+    '',
+    '切换项目或开始新对话时，按当前工作目录加载对应的项目档案。项目档案一个项目一个文件，放在 `projects/` 下，',
+    '依次包含：架构基线与核心边界、最新代码与分支状态、未验证与待办事项、交接日志。',
+    '',
+    '<!-- 表格每行：| 项目 / 主题 | 本地主要路径 | [projects/<name>.md](projects/<name>.md) | -->',
+    '',
+    '| 项目 / 主题 | 本地主要路径 | 共享记忆文件 |',
+    '| :--- | :--- | :--- |',
+    ...(rows.length ? rows : []),
+    '',
+    '## 3. 跨工具记忆同步约定',
+    '',
+    '- **开始任务前**：先读取本文件与当前项目对应的 `projects/<name>.md`。',
+    '- **阶段完成 / 准备切换软件前**：更新对应项目档案的当前状态、已验证 / 未验证事项与下一步待办。',
+    '- 在项目档案底部的「交接日志」追加一条带日期、来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和关键结论的简明记录。',
+    '- 定期合并过时状态，保持每个项目档案精炼可读。',
+    '',
+    '## 4. 交接日志',
+    '',
+    '<!-- 全局记录写在这里：- `YYYY-MM-DD` `[工具]`：结论 -->',
+    '',
+  ].join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 标记块：定位、判断、幂等替换
+// ---------------------------------------------------------------------------
+const START_TOKEN = /<!--[ \t]*ai-memory:start[ \t]*-->/g;
+const END_TOKEN = /<!--[ \t]*ai-memory:end[ \t]*-->/g;
+
+/** 标记必须成对且按 start → end 出现；出现嵌套、落单时视为损坏并拒绝改动。 */
+export function locateBlocks(text) {
+  const tokens = [];
+  for (const match of text.matchAll(START_TOKEN)) tokens.push({ kind: 'start', at: match.index, end: match.index + match[0].length });
+  for (const match of text.matchAll(END_TOKEN)) tokens.push({ kind: 'end', at: match.index, end: match.index + match[0].length });
+  tokens.sort((a, b) => a.at - b.at);
+  const blocks = [];
+  let open = null;
+  for (const token of tokens) {
+    if (token.kind === 'start') {
+      if (open) return { blocks: [], broken: true };
+      open = token;
+    } else if (open) {
+      blocks.push({ start: open.at, end: token.end });
+      open = null;
+    } else {
+      return { blocks: [], broken: true };
+    }
+  }
+  return { blocks, broken: Boolean(open) };
+}
+
+/** 标记独占一行时把范围扩到整行（含行尾换行）；标记与其他内容同行时只取标记本身。 */
+function expandToLines(text, block) {
+  let { start } = block;
+  const lineStart = text.lastIndexOf('\n', start - 1) + 1;
+  if (!text.slice(lineStart, start).trim()) start = lineStart;
+  let { end } = block;
+  let cursor = end;
+  while (cursor < text.length && (text[cursor] === ' ' || text[cursor] === '\t' || text[cursor] === '\r')) cursor += 1;
+  if (cursor < text.length && text[cursor] === '\n') end = cursor + 1;
+  else if (cursor >= text.length) end = cursor;
+  return { start, end };
+}
+
+/** absent：没有约定；manual：手工写过约定但没有标记块（不改动）；managed：由标记块托管。 */
+export function inspectInstruction(text, memoryDir) {
+  const { blocks, broken } = locateBlocks(text);
+  if (broken) return { state: 'broken', upToDate: false };
+  if (blocks.length) {
+    const current = normalizeEol(text.slice(blocks[0].start, blocks[0].end)).trim();
+    const upToDate = blocks.length === 1 && current === normalizeEol(renderConventionBlock(memoryDir)).trim();
+    return { state: 'managed', upToDate };
+  }
+  return CONVENTION_RE.test(text) ? { state: 'manual', upToDate: false } : { state: 'absent', upToDate: false };
+}
+
+/** 把 block 写入 text：已有标记块就原位替换（多余的重复块一并去掉），没有就追加到末尾；换行符跟随原文件。 */
+export function applyBlock(text, block) {
+  const { blocks, broken } = locateBlocks(text);
+  if (broken) throw new UserError('标记块不成对（缺少 ai-memory:start 或 ai-memory:end），已中止，请先手动修复');
+  const eol = text.includes('\r\n') ? '\r\n' : '\n';
+  const body = block.replace(/\n/g, eol);
+  if (!blocks.length) {
+    const head = text.replace(/\s+$/, '');
+    return head ? `${head}${eol}${eol}${body}${eol}` : `${body}${eol}`;
+  }
+  const ranges = blocks.map((item) => expandToLines(text, item)).sort((a, b) => a.start - b.start);
+  let out = text;
+  for (let index = ranges.length - 1; index >= 0; index--) out = out.slice(0, ranges[index].start) + out.slice(ranges[index].end);
+  return out.slice(0, ranges[0].start) + body + eol + out.slice(ranges[0].start);
+}
+
+function atomicWrite(file, data, mode) {
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.tmp-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+  try {
+    fs.writeFileSync(tmp, data, { mode });
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* 临时文件尚未生成 */ }
+    throw err;
+  }
+}
+
+/**
+ * 把指令文件更新为 next。内容相同则不写；首次修改已有文件前留一份 .bak，
+ * 之后的修改不再覆盖备份，让 .bak 始终是工具介入前的原文。
+ */
+export function commitInstruction(file, next) {
+  const before = lstat(file);
+  const prev = before ? fs.readFileSync(file, 'utf8') : null;
+  if (prev === next) return { outcome: 'unchanged', backup: null };
+  let backup = null;
+  if (prev !== null) {
+    const mode = before.mode & 0o777;
+    const bak = `${file}.bak`;
+    try {
+      fs.writeFileSync(bak, prev, { mode, flag: 'wx' });
+      backup = bak;
+    } catch (err) {
+      if (err.code !== 'EEXIST') throw err;
+    }
+  }
+  atomicWrite(file, next, prev !== null ? before.mode & 0o777 : 0o644);
+  return { outcome: prev === null ? 'created' : 'updated', backup };
+}
+
+// ---------------------------------------------------------------------------
+// 路径白名单
+// ---------------------------------------------------------------------------
+function createPathPolicy(home) {
+  let realHome;
+  try { realHome = fs.realpathSync.native(home); } catch { realHome = path.resolve(home); }
+
+  // 展示、落盘与读写都用用户填写的主目录形式；真实路径只用于安全校验
+  const parseInput = (raw) => {
+    if (typeof raw !== 'string') return { ok: false, reason: '路径格式不正确' };
+    let text = raw.trim();
+    if (text === '~' || text.startsWith('~/')) text = path.join(home, text.slice(1));
+    if (!text) return { ok: false, reason: '路径不能为空' };
+    if (text.length > 1024 || text.includes('\0')) return { ok: false, reason: '路径过长或包含非法字符' };
+    if (!path.isAbsolute(text)) return { ok: false, reason: '必须填写绝对路径' };
+    if (text.split('/').some((part) => part === '..')) return { ok: false, reason: '路径不能包含「..」' };
+    const clean = path.resolve(text);
+    if (clean === '/') return { ok: false, reason: '不能使用根目录' };
+    return { ok: true, path: clean };
+  };
+
+  const checkReal = (real) => {
+    const rel = path.relative(realHome, real);
+    if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return { ok: false, reason: '路径必须位于当前用户主目录内' };
+    const hit = rel.split(path.sep).find((part) => SENSITIVE_COMPONENTS.has(part));
+    if (hit) return { ok: false, reason: `不允许使用目录：${hit}` };
+    return { ok: true };
+  };
+
+  /** 找到第一个存在的上级并解析真实路径，再判断它是否仍在主目录内（符号链接指到外面也会被拦下）。 */
+  const resolve = (clean, allowCreate) => {
+    let cursor = clean;
+    const missing = [];
+    for (;;) {
+      if (fs.existsSync(cursor)) break;
+      const parent = path.dirname(cursor);
+      if (parent === cursor) return { ok: false, reason: '无法访问该路径' };
+      missing.unshift(path.basename(cursor));
+      cursor = parent;
+    }
+    let realBase;
+    try { realBase = fs.realpathSync.native(cursor); } catch { return { ok: false, reason: '无法解析真实路径' }; }
+    const real = missing.length ? path.join(realBase, ...missing) : realBase;
+    const check = checkReal(real);
+    if (!check.ok) return check;
+    if (!missing.length) return { ok: true, path: clean, real, exists: true };
+    if (!allowCreate) return { ok: false, reason: '目录不存在' };
+    if (missing.length > 1) return { ok: false, reason: '上级目录不存在，请先创建它' };
+    return { ok: true, path: clean, real, exists: false };
+  };
+
+  const canWrite = (dir) => {
+    try { fs.accessSync(dir, fs.constants.W_OK); return true; } catch { return false; }
+  };
+
+  return {
+    realHome,
+    parseInput,
+    canWrite,
+    checkReal,
+
+    resolveMemoryDir(raw) {
+      const parsed = parseInput(raw);
+      if (!parsed.ok) return parsed;
+      const res = resolve(parsed.path, true);
+      if (!res.ok) return res;
+      if (res.exists && !fs.statSync(res.path).isDirectory()) return { ok: false, reason: '该路径不是目录' };
+      return { ...res, writable: canWrite(res.exists ? res.path : path.dirname(res.path)) };
+    },
+
+    /** trusted：来自 ZCode 最近项目 / 任务工作区的目录，免查项目标志；手动填写的必须带有标志。 */
+    resolveProjectDir(raw, trusted = false) {
+      const parsed = parseInput(raw);
+      if (!parsed.ok) return parsed;
+      const res = resolve(parsed.path, false);
+      if (!res.ok) return res;
+      if (!fs.statSync(res.path).isDirectory()) return { ok: false, reason: '该路径不是目录' };
+      let marker = null;
+      try {
+        const entries = fs.readdirSync(res.path, { withFileTypes: true }).slice(0, 300);
+        const isMarker = (name) => PROJECT_MARKERS.includes(name) || /\.sln$|\.csproj$/i.test(name);
+        const direct = entries.find((entry) => isMarker(entry.name));
+        if (direct) marker = direct.name;
+        else {
+          for (const entry of entries) {
+            if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+            let child;
+            try { child = fs.readdirSync(path.join(res.path, entry.name)); } catch { continue; }
+            const hit = child.find(isMarker);
+            if (hit) { marker = `${entry.name}/${hit}`; break; }
+          }
+        }
+      } catch { marker = null; }
+      if (!marker && !trusted) return { ok: false, reason: '未识别为项目目录：根目录或一级子目录需包含 .git、package.json、AGENTS.md 等标志' };
+      return { ...res, marker };
+    },
+
+    instructionFile(projectReal, fileName) {
+      const file = path.join(projectReal, fileName);
+      const st = lstat(file);
+      if (st?.isSymbolicLink()) return { ok: false, file, reason: '文件是符号链接，不改动' };
+      if (st && !st.isFile()) return { ok: false, file, reason: '不是普通文件' };
+      if (st && st.size > MAX_INSTRUCTION_BYTES) return { ok: false, file, reason: '文件超过 2MB，不改动' };
+      return { ok: true, file };
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 配置中心
+// ---------------------------------------------------------------------------
+/**
+ * @param {object} options
+ * @param {string} options.home 用户主目录
+ * @param {string} options.boardDir 本看板目录（config.json 所在处）
+ * @param {(file: string) => void} [options.readGuard] 读取前的统一拦截（拒绝疑似凭据文件）
+ * @param {() => string[]} [options.taskWorkspaces] 任务索引里出现过的项目目录
+ * @param {() => void} [options.onMemoryDirChanged] 记忆目录切换后的回调（清缓存等）
+ */
+export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskWorkspaces = () => [], onMemoryDirChanged = () => {} }) {
+  const policy = createPathPolicy(home);
+  const skillsInstaller = createSkillsInstaller({ home });
+  const settingsFile = path.join(boardDir, 'config.json');
+  const defaultMemoryDir = path.join(home, '.ai-memory');
+  let memoryDir = defaultMemoryDir;
+  let settingsError = null;
+
+  const readText = (file) => {
+    readGuard(file);
+    return fs.readFileSync(file, 'utf8');
+  };
+
+  try {
+    const saved = JSON.parse(readText(settingsFile)).memoryDir;
+    const res = policy.resolveMemoryDir(saved);
+    if (!res.ok) settingsError = `config.json 里的记忆目录无效（${res.reason}），已回退到默认目录`;
+    else memoryDir = res.path;
+  } catch (err) {
+    if (err.code !== 'ENOENT') settingsError = 'config.json 无法解析，已回退到默认目录';
+  }
+
+  function saveSettings(dir) {
+    atomicWrite(settingsFile, `${JSON.stringify({ memoryDir: dir }, null, 2)}\n`, 0o644);
+  }
+
+  function describeFile(file) {
+    const st = lstat(file);
+    const base = { path: file, exists: Boolean(st), sizeBytes: st?.size ?? 0, mtimeMs: st?.mtimeMs ?? null };
+    if (!st) return { ...base, state: 'absent', upToDate: false };
+    if (st.isSymbolicLink()) return { ...base, state: 'symlink', upToDate: false, note: '文件是符号链接，不改动' };
+    if (!st.isFile()) return { ...base, state: 'notfile', upToDate: false, note: '不是普通文件' };
+    if (st.size > MAX_INSTRUCTION_BYTES) return { ...base, state: 'toolarge', upToDate: false, note: '文件超过 2MB，不改动' };
+    try {
+      return { ...base, ...inspectInstruction(readText(file), memoryDir) };
+    } catch (err) {
+      return { ...base, state: 'unreadable', upToDate: false, note: `无法读取：${err.message}` };
+    }
+  }
+
+  // write：文件不存在；update：托管块与当前模板不一致；adopt：已有手工写的约定，可在保留原文的前提下追加托管块
+  const actionOf = (info) => (info.state === 'absent' ? 'write' : info.state === 'manual' ? 'adopt' : info.state === 'managed' && !info.upToDate ? 'update' : null);
+
+  /** ZCode 设置里只取项目路径；其余字段解析后即丢弃，不输出。 */
+  function readSettingProjects() {
+    const file = path.join(home, '.zcode', 'v2', 'setting.json');
+    const st = lstat(file);
+    if (!st || st.size > SETTING_MAX_BYTES) return { file, exists: Boolean(st), items: [], error: null };
+    let data;
+    try { data = JSON.parse(readText(file)); } catch (err) {
+      return { file, exists: true, items: [], error: `无法解析：${err.message}` };
+    }
+    const items = [];
+    const push = (value, source) => {
+      if (typeof value !== 'string' || !path.isAbsolute(value) || items.some((item) => item.path === value)) return;
+      items.push({ path: path.resolve(value), source });
+    };
+    if (Array.isArray(data?.recentProjects)) for (const value of data.recentProjects) push(value, 'recentProjects');
+    if (Array.isArray(data?.lastWorkspaceSession)) for (const entry of data.lastWorkspaceSession) if (entry && typeof entry === 'object') push(entry.workspacePath, 'session');
+    return { file, exists: true, items, error: null };
+  }
+
+  /** 最近项目候选：setting.json 的 recentProjects / lastWorkspaceSession + 任务索引里出现过的目录，去重。 */
+  function knownProjects() {
+    const setting = readSettingProjects();
+    const items = [...setting.items];
+    for (const value of taskWorkspaces()) {
+      if (typeof value !== 'string' || !path.isAbsolute(value) || items.some((item) => item.path === path.resolve(value))) continue;
+      items.push({ path: path.resolve(value), source: 'tasks' });
+    }
+    return { setting, items };
+  }
+
+  function describeProjects(known) {
+    // 候选项目（最近项目 / 任务工作区）免查项目标志；手动输入的必须带有标志
+    const trusted = new Set(known.items.filter((item) => item.source !== 'manual').map((item) => item.path));
+    return known.items.map((item) => {
+      const res = policy.resolveProjectDir(item.path, trusted.has(item.path));
+      const base = { path: item.path, source: item.source, valid: res.ok, reason: res.ok ? null : res.reason };
+      if (!res.ok) return { ...base, files: null };
+      return {
+        ...base,
+        marker: res.marker,
+        files: Object.fromEntries(Object.entries(PROJECT_FILES).map(([kind, fileName]) => {
+          const target = policy.instructionFile(res.path, fileName);
+          const info = target.ok ? describeFile(target.file) : { path: target.file, exists: Boolean(lstat(target.file)), state: 'refused', note: target.reason, upToDate: false };
+          return [kind, { ...info, action: actionOf(info) }];
+        })),
+      };
+    });
+  }
+
+  /** @param {string[]} extraProjects 页面上手动输入的项目路径（仅接受绝对路径），只做检测，不保存 */
+  function inspect(extraProjects = []) {
+    const dirRes = policy.resolveMemoryDir(memoryDir);
+    const memoryMd = path.join(memoryDir, 'MEMORY.md');
+    const projectsDir = path.join(memoryDir, 'projects');
+    const dirOk = dirRes.ok && dirRes.exists;
+    const missing = [];
+    if (!dirOk) missing.push('dir');
+    if (!lstat(memoryMd)?.isFile()) missing.push('memoryMd');
+    if (!lstat(projectsDir)?.isDirectory()) missing.push('projects');
+    const gemini = path.join(home, GLOBAL_TARGETS.antigravity.dir, GLOBAL_TARGETS.antigravity.file);
+    const codex = path.join(home, GLOBAL_TARGETS.codex.dir, GLOBAL_TARGETS.codex.file);
+    const plugin = path.join(home, '.gemini', ...PLUGIN_RULE);
+    const pluginStat = lstat(plugin);
+    let pluginHas = false;
+    if (pluginStat?.isFile() && pluginStat.size <= MAX_INSTRUCTION_BYTES) {
+      try { pluginHas = CONVENTION_RE.test(readText(plugin)); } catch { pluginHas = false; }
+    }
+    const pluginEnabled = Boolean(pluginStat?.isFile()) && pluginHas;
+    const geminiInfo = describeFile(gemini);
+    const codexInfo = describeFile(codex);
+    const zcodeGlobal = path.join(home, '.zcode', 'AGENTS.md');
+    const zcodeGlobalText = lstat(zcodeGlobal)?.isFile() && lstat(zcodeGlobal).size <= MAX_INSTRUCTION_BYTES ? safeRead(zcodeGlobal) : null;
+    const known = knownProjects();
+    for (const raw of extraProjects.slice(0, MAX_MANUAL_PROJECTS)) {
+      const parsed = policy.parseInput(raw);
+      if (!parsed.ok || known.items.some((item) => item.path === parsed.path)) continue;
+      known.items.push({ path: parsed.path, source: 'manual' });
+    }
+
+    return {
+      memoryDir,
+      defaultMemoryDir,
+      isDefault: memoryDir === defaultMemoryDir,
+      settingsFile,
+      settingsError,
+      memory: {
+        dir: memoryDir,
+        exists: dirOk,
+        writable: dirRes.ok ? dirRes.writable : false,
+        invalidReason: dirRes.ok ? null : dirRes.reason,
+        missing,
+        memoryMd: { path: memoryMd, exists: Boolean(lstat(memoryMd)?.isFile()), mtimeMs: lstat(memoryMd)?.mtimeMs ?? null },
+        projects: { path: projectsDir, exists: Boolean(lstat(projectsDir)?.isDirectory()) },
+      },
+      targets: {
+        antigravity: {
+          plugin: { path: plugin, exists: Boolean(pluginStat?.isFile()), hasConvention: pluginHas, enabled: pluginEnabled },
+          gemini: { ...geminiInfo, action: pluginEnabled && geminiInfo.state === 'absent' ? null : actionOf(geminiInfo), needed: !pluginEnabled },
+        },
+        codex: { ...codexInfo, action: actionOf(codexInfo) },
+        zcode: { global: { path: zcodeGlobal, exists: zcodeGlobalText !== null, hasConvention: zcodeGlobalText !== null && CONVENTION_RE.test(zcodeGlobalText) } },
+      },
+      projects: {
+        setting: { path: known.setting.file, exists: known.setting.exists, error: known.setting.error },
+        items: describeProjects(known),
+      },
+      skills: skillsInstaller.inspect(memoryDir),
+      blockPreview: renderConventionBlock(memoryDir),
+    };
+  }
+
+  function safeRead(file) {
+    try { return readText(file); } catch { return null; }
+  }
+
+  function normalizeAction(body) {
+    const action = body.action;
+    if (action === 'set-memory-dir') {
+      if (typeof body.dir !== 'string') throw new UserError('缺少目录路径');
+      return { action, dir: body.dir };
+    }
+    if (action === 'init-memory') return { action };
+    if (action === 'write-global') {
+      if (!Object.hasOwn(GLOBAL_TARGETS, body.target)) throw new UserError('未知的写入目标');
+      return { action, target: body.target };
+    }
+    if (action === 'write-projects') {
+      if (!Array.isArray(body.projects) || !body.projects.length || body.projects.length > 20) throw new UserError('请选择 1–20 个项目');
+      const files = [...new Set((Array.isArray(body.files) ? body.files : []).filter((kind) => Object.hasOwn(PROJECT_FILES, kind)))];
+      if (!files.length) throw new UserError('请选择要写入的文件（AGENTS.md / CLAUDE.md）');
+      const projects = [...new Set(body.projects.filter((item) => typeof item === 'string'))];
+      if (!projects.length) throw new UserError('项目路径格式不正确');
+      return { action, projects, files };
+    }
+    if (action === 'install-skills') {
+      if (!Array.isArray(body.items) || !body.items.length || body.items.length > 10) throw new UserError('请选择要安装的技能包');
+      const items = [...new Set(body.items.filter((item) => typeof item === 'string'))];
+      if (!items.length) throw new UserError('技能包参数格式不正确');
+      return { action, items, overwrite: Boolean(body.overwrite) };
+    }
+    throw new UserError('未知的操作');
+  }
+
+  function writeGlobal(file) {
+    const info = describeFile(file);
+    if (info.state === 'broken') return { file, outcome: 'failed', message: '标记块不成对，已中止，请先手动修复' };
+    if (['symlink', 'notfile', 'toolarge', 'unreadable'].includes(info.state)) return { file, outcome: 'skipped', message: info.note };
+    if (!info.exists) fs.mkdirSync(path.dirname(file), { recursive: true });
+    const next = applyBlock(info.exists ? readText(file) : '', renderConventionBlock(memoryDir));
+    const result = commitInstruction(file, next);
+    return { file, ...result, message: result.outcome === 'unchanged' ? '内容已是最新，未写入' : null };
+  }
+
+  function apply(body) {
+    const action = normalizeAction(body);
+    const results = [];
+    if (action.action === 'set-memory-dir') {
+      const res = policy.resolveMemoryDir(action.dir);
+      if (!res.ok) throw new UserError(res.reason);
+      if (res.path === memoryDir) results.push({ action: action.action, file: memoryDir, outcome: 'unchanged', message: '与当前目录相同' });
+      else {
+        saveSettings(res.path);
+        memoryDir = res.path;
+        settingsError = null;
+        onMemoryDirChanged();
+        results.push({ action: action.action, file: memoryDir, outcome: 'updated', message: res.exists ? '已切换记忆目录' : '已切换记忆目录（目录尚不存在，可初始化标准模板）' });
+      }
+      return results;
+    }
+    if (action.action === 'init-memory') {
+      const res = policy.resolveMemoryDir(memoryDir);
+      if (!res.ok) throw new UserError(res.reason);
+      if (!res.exists) {
+        fs.mkdirSync(memoryDir);
+        results.push({ action: action.action, file: memoryDir, outcome: 'created', message: '已创建目录' });
+      }
+      const projectsDir = path.join(memoryDir, 'projects');
+      if (!lstat(projectsDir)?.isDirectory()) {
+        fs.mkdirSync(projectsDir);
+        results.push({ action: action.action, file: projectsDir, outcome: 'created', message: '已创建 projects/ 目录' });
+      }
+      const memoryMd = path.join(memoryDir, 'MEMORY.md');
+      if (!lstat(memoryMd)?.isFile()) {
+        const existing = (fs.readdirSync(projectsDir).filter((name) => name.endsWith('.md') && lstat(path.join(projectsDir, name))?.isFile())).map((name) => name.replace(/\.md$/, ''));
+        atomicWrite(memoryMd, renderMemoryIndex(memoryDir, existing), 0o644);
+        results.push({ action: action.action, file: memoryMd, outcome: 'created', message: '已写入标准模板' });
+      }
+      if (!results.length) results.push({ action: action.action, file: memoryDir, outcome: 'unchanged', message: '目录结构已完整，未写入' });
+      onMemoryDirChanged();
+      return results;
+    }
+    if (action.action === 'write-global') {
+      const { dir, file } = GLOBAL_TARGETS[action.target];
+      results.push({ action: action.action, target: action.target, ...writeGlobal(path.join(home, dir, file)) });
+      return results;
+    }
+    if (action.action === 'install-skills') {
+      try {
+        return skillsInstaller.install({ items: action.items, overwrite: action.overwrite, memoryDir });
+      } catch (err) {
+        if (err instanceof SkillsError) throw new UserError(err.message);
+        throw err;
+      }
+    }
+    // write-projects
+    const known = knownProjects();
+    const trusted = new Set(known.items.map((item) => item.path));
+    for (const raw of action.projects) {
+      const res = policy.resolveProjectDir(raw, trusted.has(path.resolve(raw)));
+      if (!res.ok) {
+        results.push({ action: action.action, file: raw, outcome: 'skipped', message: res.reason });
+        continue;
+      }
+      for (const kind of action.files) {
+        const target = policy.instructionFile(res.path, PROJECT_FILES[kind]);
+        if (!target.ok) {
+          results.push({ action: action.action, file: target.file, outcome: 'skipped', message: target.reason });
+          continue;
+        }
+        results.push({ action: action.action, project: res.path, file: target.file, ...writeGlobal(target.file) });
+      }
+    }
+    return results;
+  }
+
+  return {
+    memoryDir: () => memoryDir,
+    memoryIndexPath: () => path.join(memoryDir, 'MEMORY.md'),
+    projectsIndexPath: () => path.join(memoryDir, 'projects'),
+    settingsFile,
+    inspect,
+    apply,
+    /** 供自测使用：路径白名单的各个校验。 */
+    policy,
+  };
+}

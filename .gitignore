@@ -1,0 +1,6 @@
+.DS_Store
+*.bak
+*.log
+config.json
+node_modules/
+desktop/macos/AgentBoard.app/
