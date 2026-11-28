@@ -165,7 +165,13 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 </plist>
 EOF
 
-# 3. 编译 Swift 原生可执行文件
+# 3. 内置服务端核心文件到 Contents/Resources/board/，保证 Release 分发包开箱即用
+BUNDLED_BOARD="$RESOURCES_DIR/board"
+mkdir -p "$BUNDLED_BOARD"
+cp "$BOARD_DIR/server.mjs" "$BOARD_DIR/usage.mjs" "$BOARD_DIR/memory-config.mjs" "$BOARD_DIR/skills-installer.mjs" "$BUNDLED_BOARD/"
+cp -R "$BOARD_DIR/public" "$BUNDLED_BOARD/public"
+
+# 4. 编译 Swift 原生可执行文件
 swiftc -O \
   -framework AppKit \
   -framework WebKit \

@@ -16,8 +16,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     private var baseURLString: String { "http://127.0.0.1:\(port)" }
     private var boardDir: String {
+        let fm = FileManager.default
         if let envDir = ProcessInfo.processInfo.environment["AGENT_BOARD_DIR"], !envDir.isEmpty { return envDir }
-        if let plistDir = Bundle.main.object(forInfoDictionaryKey: "AgentBoardDir") as? String, !plistDir.isEmpty { return plistDir }
+        if let plistDir = Bundle.main.object(forInfoDictionaryKey: "AgentBoardDir") as? String,
+           !plistDir.isEmpty,
+           fm.fileExists(atPath: plistDir + "/server.mjs") {
+            return plistDir
+        }
+        if let resPath = Bundle.main.resourcePath {
+            let bundled = resPath + "/board"
+            if fm.fileExists(atPath: bundled + "/server.mjs") { return bundled }
+        }
         return NSHomeDirectory() + "/.gemini/antigravity/scratch/agent-board"
     }
 
