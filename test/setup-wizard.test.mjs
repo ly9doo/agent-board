@@ -127,7 +127,11 @@ test('向导：装了三个 Agent 且派发技能齐全——推荐 Antigravity 
   assert.deepEqual(agents.map((agent) => [agent.installed, agent.usedBefore, agent.desktopApp.exists]), [[true, true, false], [true, true, true], [true, true, true]]);
   assert.deepEqual([byKey.codex.cli.source, byKey.zcode.cli.source, byKey.antigravity.cli], ['bundle', 'bundle', null]);
   assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: true, targets: ['codex', 'zcode'] });
-  assert.deepEqual([byKey.codex.dispatch, byKey.zcode.dispatch], [null, null]);
+  // 三端都能当派发方：可派发的对象不含自己；skillsReady 只装了 Antigravity 插件目录那一份，Codex / ZCode 读取技能的目录里还没装
+  assert.deepEqual([byKey.codex.dispatch, byKey.zcode.dispatch], [
+    { skillsInstalled: false, targets: ['zcode'] },
+    { skillsInstalled: false, targets: ['codex'] },
+  ]);
   const recommended = wizard.recommendPrimary(agents);
   assert.equal(recommended.key, 'antigravity');
   assert.ok(recommended.reasons.some((reason) => /可以把任务直接派给 Codex、ZCode 的命令行/.test(reason)), recommended.reasons.join('|'));
@@ -175,9 +179,9 @@ test('向导：只有 ZCode 时推荐它并说明原因；用户选的主 Agent 
   assert.deepEqual([wizard.recommendPrimary(agents).key, wizard.recommendPrimary(agents).reasons], ['zcode', ['本机只检测到 ZCode 这一个 Agent', '已安装桌面应用']]);
   const info = wizard.inspect({ skills: skillsReady });
   assert.deepEqual([info.recommended.key, info.primary, info.planFor], ['zcode', 'zcode', 'zcode']);
-  assert.equal(info.plan.dispatch.length, 4, 'ZCode 没有派发技能：第一步锁定，其余三步都由它自己执行');
+  assert.equal(info.plan.dispatch.length, 4, '没有可派发的对象：第一步锁定，其余三步都由它自己执行');
   assert.ok(info.plan.dispatch.slice(1).every((row) => row.agentKey === 'zcode' && row.canChangeAgent === false));
-  assert.match(info.plan.dispatch[1].why, /没有派发技能/);
+  assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
   assert.equal(info.plan.alerts.length, 0);
   // 选了但没装：给出提醒
   const gone = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'codex' }).wizard.inspect().plan.alerts;
@@ -425,9 +429,57 @@ test('向导 + 记忆配置中心：选过的主 Agent 重新打开还在，向�
   assert.equal(wizard.inspect().primary, null);
   memoryConfig.apply({ action: 'set-primary-agent', agent: 'codex' });
   const info = wizard.inspect();
-  assert.deepEqual([info.primary, info.planFor, info.recommended.key, info.plan.dispatch[1].agent], ['codex', 'codex', 'antigravity', 'Codex']);
-  assert.match(info.plan.dispatch[1].why, /把主 Agent 换成 Antigravity/);
+  // 主 Agent 是 Codex：可以把任务派给 ZCode（Antigravity 没有命令行，不能被派发）；派发技能还没装进 Codex / ZCode 技能目录，写明「装了才生效」
+  assert.deepEqual([info.primary, info.planFor, info.recommended.key, info.plan.dispatch[1].agent], ['codex', 'codex', 'antigravity', 'ZCode']);
+  assert.match(info.plan.dispatch[1].why, /派发技能包还没装进 Codex \/ ZCode 技能目录/);
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '没有命令行，不能被派发'],
+    ['codex', true, null],
+    ['zcode', true, null],
+  ]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')).primaryAgent, 'codex');
+});
+
+test('向导：Codex / ZCode 也能当派发方——派发技能装在 Codex / ZCode 技能目录里才算装好；可派发的对象不含自己，也不含没有命令行的 Antigravity', () => {
+  const home = tempDir('agent-board-wizard-');
+  const skillsBoth = [
+    { id: 'delegate-to-codex', status: 'up-to-date', agents: { status: 'up-to-date' } },
+    { id: 'delegate-to-zcode', status: 'up-to-date', agents: { status: 'up-to-date' } },
+  ];
+  const { wizard, paths, apps } = build({ home, primaryAgent: 'zcode' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const byKey = Object.fromEntries(wizard.scanAgents({ skills: skillsBoth }).map((agent) => [agent.key, agent]));
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: true, targets: ['codex', 'zcode'] }, 'Antigravity 只认插件目录里那一份');
+  assert.deepEqual(byKey.codex.dispatch, { skillsInstalled: true, targets: ['zcode'] });
+  assert.deepEqual(byKey.zcode.dispatch, { skillsInstalled: true, targets: ['codex'] }, '派给自己的那个包不算');
+  const info = wizard.inspect({ skills: skillsBoth });
+  assert.deepEqual([info.planFor, info.dispatchBlocked], ['zcode', null]);
+  assert.deepEqual(info.plan.dispatch.map((row) => [row.agentKey, row.canChangeAgent]), [['zcode', false], ['codex', true], ['codex', true], ['codex', true]]);
+  assert.ok(info.plan.dispatch.slice(1).every((row) => !/派发技能包还没装/.test(row.why)), '技能装好了就不再提示「装了才生效」');
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '没有命令行，不能被派发'],
+    ['codex', true, null],
+    ['zcode', true, null],
+  ]);
+  // 推荐：三端都能派发，Antigravity 可派发的对象最多
+  assert.equal(info.recommended.key, 'antigravity');
+  assert.ok(info.recommended.reasons.some((reason) => reason.startsWith('Antigravity 装有派发技能')), info.recommended.reasons.join('|'));
+});
+
+test('向导：没有可派发的对象时，下拉锁定的原因写的是「没有可派发的对象」，不再一律写成「主 Agent 无派发技能」', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths } = build({ home, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  const info = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual([info.dispatchBlocked?.kind, /没有可派发的对象/.test(info.dispatchBlocked?.text ?? ''), /「1\. 环境扫描」/.test(info.dispatchBlocked?.text ?? '')], ['no-targets', true, true], '原因写的是「没有可派发的对象」，并指向环境扫描里的办法');
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '没有可派发的对象，主 Agent 自己执行'],
+    ['codex', false, '未安装'],
+    ['zcode', false, '未安装'],
+  ]);
+  assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
 });
 
 test('向导：四步结构——orchestrate 锁定不可编辑，其余三步可调配；agentOptions 标出可选项与效果说明', () => {
@@ -491,18 +543,20 @@ test('向导：保存了 dispatchPlan 时按任务套用并标记 customized；�
   assert.deepEqual([rows.implement.recommended.agentKey, rows.implement.recommended.model], ['zcode', 'glm-x-fast']);
   assert.ok(plan.notes.some((line) => /已经保存了分工配置/.test(line)));
 
-  // 主 Agent 切成 Codex（无派发技能）：跨端调配安全回退，why 写明原因，下拉不可换 Agent
-  const downgraded = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'codex', dispatchPlan: () => saved }).wizard.inspect({ skills: skillsReady });
-  const dgRows = Object.fromEntries(downgraded.plan.dispatch.map((row) => [row.id, row]));
-  assert.deepEqual(dgRows.implement.agentKey, 'codex');
-  assert.equal(dgRows.implement.customized, false);
-  assert.equal(dgRows.implement.canChangeAgent, false);
-  assert.match(dgRows.implement.why, /已保存的调配（这一步给 ZCode）当前不可用：当前主 Agent Codex 无派发技能，派不出去，先按默认推荐执行/);
-  assert.deepEqual(downgraded.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
-    ['antigravity', false, '当前主 Agent Codex 本身没有派发技能，派不出去'],
-    ['codex', false, '这个 Agent 本身没有派发技能，任务由它自己执行'],
-    ['zcode', false, '当前主 Agent Codex 本身没有派发技能，派不出去'],
+  // 主 Agent 切成 Codex：它只能派给 ZCode（Antigravity 没有命令行，不能被派发）。派给 ZCode 的调配照常生效，
+  // 派给主 Agent 自己的调配在新主 Agent 下仍合法，派给 Antigravity 的（现在既不是主 Agent 也不是可派发的对象）安全回退
+  const switched = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'codex', dispatchPlan: () => saved }).wizard.inspect({ skills: skillsReady });
+  const swRows = Object.fromEntries(switched.plan.dispatch.map((row) => [row.id, row]));
+  assert.deepEqual([swRows.implement.agentKey, swRows.implement.model, swRows.implement.customized], ['zcode', 'glm-x-think', true]);
+  assert.deepEqual([swRows.review.agentKey, swRows.review.customized], ['codex', true]);
+  assert.deepEqual([swRows.debug.agentKey, swRows.debug.customized], ['zcode', false]);
+  assert.match(swRows.debug.why, /已保存的调配（这一步给 Antigravity）当前不可用：Antigravity 的命令行现在不可用，先按默认推荐执行/);
+  assert.deepEqual(switched.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '没有命令行，不能被派发'],
+    ['codex', true, null],
+    ['zcode', true, null],
   ]);
+  assert.equal(switched.dispatchBlocked, null);
 
   // 主 Agent 是 Antigravity 但 ZCode 没装（命令行不可用）：回退并写明该端命令行不可用（换个干净 home，避免上面装过的 ZCode 还在）
   const goneHome = tempDir('agent-board-wizard-');
@@ -518,19 +572,31 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
   const optionsOf = (info) => info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, option.cliHelp]);
   const optionsBrief = (info) => info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, Boolean(option.cliHelp)]);
 
-  // ① 主 Agent 是 ZCode：它本身没有派发技能，其它端的命令行可不可用都派不出去
+  // ① 主 Agent 是 ZCode：三端都能当派发方，它可以把任务派给 Codex；Antigravity 没有命令行，不能被派发
   const skilled = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'zcode' });
   installAntigravity(skilled.paths);
   installCodexBundle(skilled.apps);
   installZcodeBundle(skilled.apps);
   let info = skilled.wizard.inspect({ skills: skillsReady });
   assert.deepEqual(optionsOf(info), [
-    ['antigravity', false, '当前主 Agent ZCode 本身没有派发技能，派不出去', null],
-    ['codex', false, '当前主 Agent ZCode 本身没有派发技能，派不出去', null],
-    ['zcode', false, '这个 Agent 本身没有派发技能，任务由它自己执行', null],
+    ['antigravity', false, '没有命令行，不能被派发', null],
+    ['codex', true, null, null],
+    ['zcode', true, null, null],
   ]);
-  assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-skill', '当前主 Agent ZCode 本身没有派发技能，任务由它自己执行；仍可调配它用的模型；把主 Agent 换成 Antigravity 就能把任务派出去']);
+  assert.equal(info.dispatchBlocked, null, '能派发时没有整段的说明');
   assert.deepEqual(info.cliHints, {}, '命令行都找得到时不给提示');
+
+  // ①b 主 Agent 自己没有派发能力（这一端没有安装）：原因写明，并提示换成能派发的那一端
+  const gone = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'codex' });
+  installAntigravity(gone.paths);
+  installZcodeBundle(gone.apps);
+  info = gone.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-skill', '当前主 Agent Codex 本身没有派发技能，任务由它自己执行；仍可调配它用的模型；把主 Agent 换成 Antigravity 就能把任务派出去']);
+  assert.deepEqual(optionsBrief(info), [
+    ['antigravity', false, '当前主 Agent Codex 本身没有派发技能，派不出去', false],
+    ['codex', false, '未安装', false],
+    ['zcode', false, '当前主 Agent Codex 本身没有派发技能，派不出去', false],
+  ]);
 
   // ② 主 Agent 是 Antigravity（支持派发），但其它端装过却找不到命令行：没有可派发的对象，并写明怎么让命令行能被找到
   const bare = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'antigravity' });
@@ -539,9 +605,9 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
   installZcodeHistory(bare.paths);
   info = bare.wizard.inspect({ skills: skillsReady });
   assert.deepEqual(optionsBrief(info), [
-    ['antigravity', false, '支持派发，但本机没有可派发的对象，任务由它自己执行', false],
-    ['codex', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
-    ['zcode', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+    ['antigravity', false, '没有可派发的对象，主 Agent 自己执行', false],
+    ['codex', false, '当前主 Agent 派不出去', true],
+    ['zcode', false, '当前主 Agent 派不出去', true],
   ]);
   assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-targets', 'Antigravity 支持派发，但本机没有可派发的对象（其它 Agent 未安装或命令行不可用），任务由它自己执行；仍可调配它用的模型；让命令行能被找到的办法见「1. 环境扫描」各端卡片下方的提示']);
   assert.deepEqual(Object.keys(info.cliHints), ['codex', 'zcode']);
@@ -584,9 +650,9 @@ test('向导（Windows）：ZCode 的入口在安装根目录下、Codex 认 PAT
   installZcodeHistory(empty.paths);
   info = empty.wizard.inspect({ skills: skillsReady });
   assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, Boolean(option.cliHelp)]), [
-    ['antigravity', false, '支持派发，但本机没有可派发的对象，任务由它自己执行', false],
-    ['codex', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
-    ['zcode', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+    ['antigravity', false, '没有可派发的对象，主 Agent 自己执行', false],
+    ['codex', false, '当前主 Agent 派不出去', true],
+    ['zcode', false, '当前主 Agent 派不出去', true],
   ]);
   assert.equal(info.dispatchBlocked.kind, 'no-targets');
   assert.match(info.cliHints.codex, /%APPDATA%\\npm/);

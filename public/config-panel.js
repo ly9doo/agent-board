@@ -311,16 +311,17 @@
     return list;
   }
 
-  /** 这一端在协作里能扮演的角色。 */
+  /** 这一端在协作里能扮演的角色。三端都能当派发方；Antigravity 没有命令行，只能当派发方、不能被派发。 */
   function scanRole(agent) {
     const parts = [];
     if (agent.dispatch) {
       const targets = agent.dispatch.targets.map((key) => AGENT_META[key].name).join('、');
-      if (!targets) parts.push('支持安装派发技能，但其它 Agent 的命令行都不可用，暂时没有可派发的对象');
+      if (!targets) parts.push('其它 Agent 的命令行都不可用，暂时没有可派发的对象');
       else if (agent.dispatch.skillsInstalled) parts.push(`装有派发技能：可以把任务派给 ${targets} 的命令行`);
       else parts.push(`支持安装派发技能：装上后可以把任务派给 ${targets} 的命令行`);
     }
     if (agent.canReceiveDispatch) parts.push('命令行可被派发任务');
+    else if (agent.installed && agent.cli === null) parts.push('没有命令行，不能被派发（只能当派发方，或手动打开使用）');
     return parts.length ? `${parts.join('；')}。` : '只能手动打开使用：不能派发任务，也不能被派发。';
   }
 
@@ -411,7 +412,7 @@
     }
     const badge = primaryStatus();
     sectionHead(section, 'cpu', 'cfg-h-primary', '2. 选择主 Agent', chip(badge.label, badge.tone));
-    section.append(note('主 Agent 负责理解需求、拆分任务、验收结果，并把进展写回共享记忆；其它 Agent 作为被派发的对象。推荐只是按本机情况给出的建议，由你决定，随时可以改。'));
+    section.append(note('主 Agent 负责理解需求、拆分任务、验收结果，并把进展写回共享记忆；它可以把任务直接派给其它 Agent 的命令行。三端都能当主 Agent，装好派发技能后即可派发（Antigravity 没有命令行，只能当派发方、不能被派发）；派发只允许一层，被派发出去的会话是执行者，不能再派发。推荐只是按本机情况给出的建议，由你决定，随时可以改。'));
     const installed = wizard.agents.filter((agent) => agent.installed);
     if (!installed.length) {
       section.append(note('没有检测到任何 Agent。装好任意一端后点「重新检测」。', 'error'));
@@ -781,23 +782,24 @@
     return actions;
   }
 
-  /** 保存分工配置会动到的文件：看板设置文件 + 插件根的 dispatch-plan.json 镜像（装了技能包且有事可写时）。 */
+  /** 保存分工配置会动到的文件：看板设置文件 + 各安装位置的 dispatch-plan.json 镜像（装了技能包且有事可写时）。 */
   function planWriteTargets(plan) {
     const skills = state.config?.skills;
-    const planFile = skills?.dispatchPlanFile ?? null;
     const installed = (skills?.items ?? []).some((item) => item.status !== 'missing');
-    return [state.config.settingsFile, ...((planFile && installed && (wizardOf()?.primary || Object.keys(plan).length)) ? [planFile.path] : [])];
+    const hasContent = Boolean(wizardOf()?.primary) || Object.keys(plan).length > 0;
+    const mirrors = skills?.dispatchPlanFiles?.map((file) => file.path) ?? (skills?.dispatchPlanFile ? [skills.dispatchPlanFile.path] : []);
+    return [state.config.settingsFile, ...(installed && hasContent ? mirrors : [])];
   }
 
   function planConfirm() {
     const { plan } = state.pending;
-    const planFile = state.config?.skills?.dispatchPlanFile ?? null;
-    const stale = planFile?.exists && !planFile.used;
+    const planFiles = state.config?.skills?.dispatchPlanFiles ?? (state.config?.skills?.dispatchPlanFile ? [state.config.skills.dispatchPlanFile] : []);
+    const stale = planFiles.some((file) => file.exists && !file.used);
     const entries = Object.keys(plan);
     const removed = Object.keys(savedPlan()).filter((task) => !plan[task]);
     const mirror = planWriteTargets(plan).length > 1;
     return confirmBlock(
-      `将保存分工配置${entries.length ? `：${entries.map((task) => TASK_NAME[task] ?? task).join('、')}按你的调配执行` : '（全部恢复为默认推荐）'}。看板记在自己的设置文件里${mirror ? '；已安装派发技能包时在插件根目录镜像一份 dispatch-plan.json（只有各任务派给哪端、用什么模型的路由信息，绝无凭据）' : '（派发技能包还没装：安装后保存时会自动镜像到插件目录）'}。${removed.length ? `原先保存的${removed.map((task) => TASK_NAME[task] ?? task).join('、')}的调配将恢复默认推荐。` : ''}${stale ? '已安装的技能文件是旧版，不会读取 dispatch-plan.json：在「6. 安装技能包」勾选「覆盖已有自定义文件」重新安装后才生效。' : ''}`,
+      `将保存分工配置${entries.length ? `：${entries.map((task) => TASK_NAME[task] ?? task).join('、')}按你的调配执行` : '（全部恢复为默认推荐）'}。看板记在自己的设置文件里${mirror ? '；已安装派发技能包时在各安装位置镜像一份 dispatch-plan.json（只有各任务派给哪端、用什么模型的路由信息，绝无凭据）' : '（派发技能包还没装：安装后保存时会自动镜像到技能包里）'}。${removed.length ? `原先保存的${removed.map((task) => TASK_NAME[task] ?? task).join('、')}的调配将恢复默认推荐。` : ''}${stale ? '已安装的技能文件是旧版，不会读取 dispatch-plan.json：在「6. 安装技能包」勾选「覆盖已有自定义文件」重新安装后才生效。' : ''}`,
       planWriteTargets(plan),
       () => send({ action: 'set-dispatch-plan', plan }),
       'save-plan',
@@ -1306,9 +1308,10 @@
     }
 
     section.append(
-      text('p', 'cfg__desc', '把共享记忆规则、同步技能和 Codex / ZCode 派发技能装进 Antigravity 的插件目录，让主 Agent（Antigravity）能把任务直接派给其它 Agent 的命令行；换机或重装时不用手动配置。这些是 Antigravity 的技能包，Codex 与 ZCode 不安装：它们靠各自的全局指令文件遵循共享记忆（见「Agent 接入」）。'),
-      fileLine('folder', skills.pluginDir, '插件目录：'),
+      text('p', 'cfg__desc', '把共享记忆规则、同步技能和 Codex / ZCode 派发技能装进 Antigravity 的插件目录；两个派发技能同时装进 Codex 与 ZCode 读取技能的用户级技能目录，这样无论主 Agent 选哪一端，都能把任务直接派给其它 Agent 的命令行。派发只允许一层：被派发出去的会话是执行者，不能再派发（派发脚本会拒绝）。换机或重装时不用手动配置。Codex 与 ZCode 不装共享记忆规则和同步技能：它们靠各自的全局指令文件遵循共享记忆（见「Agent 接入」）。'),
+      fileLine('folder', skills.pluginDir, 'Antigravity 插件目录：'),
     );
+    if (skills.agentsDir) section.append(fileLine('folder', skills.agentsDir, 'Codex / ZCode 技能目录：'));
 
     // 派发脚本运行时要找的三个可执行文件：都按当前用户的主目录与应用包位置查找，找不到时对应技能运行会报错
     const deps = skills.dependencies ?? {};
@@ -1341,27 +1344,37 @@
       const st = SKILL_STATUS[item.status] ?? { label: item.status, tone: 'idle' };
       const body = el('div', 'cfg__project-body');
       const titleRow = el('div', 'cfg__project-top');
-      titleRow.append(text('span', 'cfg__project-name', item.name), chip(st.label, st.tone));
+      // 派发技能包有两个安装位置，各自的状态分别显示
+      titleRow.append(text('span', 'cfg__project-name', item.name), chip(st.label, st.tone, item.agents ? 'Antigravity 插件目录里的那一份' : ''));
+      if (item.agents) {
+        const agentSt = SKILL_STATUS[item.agents.status] ?? { label: item.agents.status, tone: 'idle' };
+        titleRow.append(chip(`Codex / ZCode 技能目录：${agentSt.label}`, agentSt.tone, 'Codex 与 ZCode 读取技能的位置里的那一份'));
+      }
       body.append(titleRow, text('p', 'cfg__file', item.summary));
-      // 派发技能包：偏好文件有没有人读、是不是看板维护的，直接写在包的下面
-      const pref = item.preferenceFile;
+      // 派发技能包：偏好文件有没有人读、是不是看板维护的，直接写在包的下面（两个安装位置各查一遍）
       const warn = (message) => {
         const line = text('span', 'cfg__note', message);
         line.dataset.tone = 'blocked';
         body.append(line);
       };
-      if (pref && item.status !== 'missing' && !pref.used) warn('已安装的派发脚本与当前模板不一致（旧版或缺文件），不会读取派发偏好文件：勾选下方「覆盖已有自定义文件」重新安装后才生效。');
-      if (pref?.exists && !pref.owned) warn(`已有同名文件 ${pref.rel} 不是看板维护的，看板不会覆盖它；派发偏好只保存在看板的设置里。`);
+      for (const [pref, status, where] of [
+        [item.preferenceFile, item.status, 'Antigravity 插件目录'],
+        [item.agentsPreferenceFile, item.agents?.status, 'Codex / ZCode 技能目录'],
+      ]) {
+        if (!pref) continue;
+        if (status !== 'missing' && !pref.used) warn(`${where}里的派发脚本与当前模板不一致（旧版或缺文件），不会读取派发偏好文件和分工路由：勾选下方「覆盖已有自定义文件」重新安装后才生效。`);
+        if (pref.exists && !pref.owned) warn(`已有同名文件 ${pref.rel} 不是看板维护的，看板不会覆盖它；派发偏好只保存在看板的设置里。`);
+      }
       label.append(box, body);
       row.append(label);
       list.append(row);
     }
     section.append(list);
     // 旧版技能文件不读分工路由：提示重装后才生效
-    const planFile = skills.dispatchPlanFile;
-    if (planFile?.exists && !planFile.used) {
-      const warnNote = note('已安装的技能文件是旧版，不会读取插件根的 dispatch-plan.json（分工路由）：勾选下方「覆盖已有自定义文件」重新安装后才生效。', 'blocked');
-      section.append(warnNote);
+    const planFiles = skills.dispatchPlanFiles ?? (skills.dispatchPlanFile ? [skills.dispatchPlanFile] : []);
+    const staleRoots = planFiles.filter((file) => file.exists && !file.used).map((file) => (file.root === 'agents' ? 'Codex / ZCode 技能目录' : 'Antigravity 插件目录')).filter((value, index, all) => all.indexOf(value) === index);
+    if (staleRoots.length) {
+      section.append(note(`已安装的技能文件是旧版，不会读取分工路由 dispatch-plan.json（${staleRoots.join('、')}）：勾选下方「覆盖已有自定义文件」重新安装后才生效。`, 'blocked'));
     }
 
     const overwriteLabel = el('label', 'cfg__check cfg__opt');
@@ -1387,7 +1400,7 @@
     selectMissingBtn.addEventListener('click', () => {
       let added = 0;
       for (const item of skills.items ?? []) {
-        if (item.status !== 'up-to-date' && !state.skillSelected.has(item.id)) {
+        if (!item.upToDate && !state.skillSelected.has(item.id)) {
           state.skillSelected.add(item.id);
           added += 1;
         }
@@ -1403,18 +1416,25 @@
 
     if (state.pending?.action === 'install-skills') {
       const pending = state.pending;
-      const targetFiles = (skills.items ?? [])
-        .filter((item) => pending.items.includes(item.id))
-        .flatMap((item) => [
-          ...item.files.map((f) => `${skills.pluginDir}/${f.rel}`),
-          // 派发技能包装到与模板一致时会一并写入派发偏好文件（里面只有模型名）
-          ...(item.preferenceFile && savedModels()[item.preferenceFile.agent]?.length ? [item.preferenceFile.path] : []),
-        ]);
-      // 装技能包时还会把「3. 模型与分工」的分工路由镜像到插件根（选过主 Agent 或调配过才会写）
-      const planFile = skills.dispatchPlanFile;
-      if (planFile && (wizardOf()?.primary || Object.keys(savedPlan()).length)) targetFiles.push(planFile.path);
+      const selected = (skills.items ?? []).filter((item) => pending.items.includes(item.id));
+      const targetFiles = selected.flatMap((item) => [
+        ...item.files.map((f) => `${skills.pluginDir}/${f.rel}`),
+        // 派发技能包在 Codex / ZCode 技能目录里还有一份
+        ...(item.agents?.files ?? []).map((f) => f.path),
+        // 派发技能包装到与模板一致时会一并写入派发偏好文件（里面只有模型名）
+        ...[item.preferenceFile, item.agentsPreferenceFile].filter((pref) => pref && savedModels()[pref.agent]?.length).map((pref) => pref.path),
+      ]);
+      // 装技能包时还会把「3. 模型与分工」的分工路由镜像到各安装位置（选过主 Agent 或调配过才会写）
+      if (wizardOf()?.primary || Object.keys(savedPlan()).length) {
+        for (const file of planFiles) targetFiles.push(file.path);
+        // 这次装到 Codex / ZCode 技能目录的派发技能包，装好后也会各带一份
+        for (const item of selected) {
+          if (item.agents) targetFiles.push(`${item.agents.dir}/${item.id}/scripts/dispatch-plan.json`);
+        }
+      }
       const modeText = pending.overwrite ? '（覆盖模式：更新前自动留 .bak 备份）' : '（安全模式：仅写入缺失文件，跳过已有自定义文件）';
-      section.append(confirmBlock(`将安装 ${pending.items.length} 个技能/规则包到 Antigravity 插件目录${modeText}：`, targetFiles, () => send({ action: 'install-skills', items: pending.items, overwrite: pending.overwrite }), 'install-skills'));
+      const toAgents = selected.some((item) => item.agents);
+      section.append(confirmBlock(`将安装 ${pending.items.length} 个技能/规则包${toAgents ? '（Antigravity 插件目录与 Codex / ZCode 技能目录）' : '到 Antigravity 插件目录'}${modeText}：`, targetFiles, () => send({ action: 'install-skills', items: pending.items, overwrite: pending.overwrite }), 'install-skills'));
     }
     return section;
   }

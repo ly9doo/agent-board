@@ -32,9 +32,16 @@ const TASK_STEP = Object.freeze({
   debug: '查问题 · 解决 bug：复现、定位根因、修复、回归验证',
   review: '只读排查 · 代码评审',
 });
-/** 看板只给 Antigravity 提供了派发技能包（每个目标一个包）；其它两端是被派发的目标。 */
-const DISPATCH_SOURCE = 'antigravity';
+/**
+ * 派发技能包（每个目标一个包）。三端都能当派发方：目标 = 除自己以外命令行可用的端（Antigravity 没有命令行，只能当派发方）。
+ * 派发技能各端从自己读取技能的位置装：Antigravity 读插件目录，Codex 与 ZCode 读用户级技能目录（见 skills-installer.mjs）。
+ */
 const DISPATCH_PACKAGE = Object.freeze({ codex: 'delegate-to-codex', zcode: 'delegate-to-zcode' });
+const DISPATCH_HOME_LABEL = Object.freeze({
+  antigravity: 'Antigravity 插件目录',
+  codex: 'Codex / ZCode 技能目录（~/.agents/skills）',
+  zcode: 'Codex / ZCode 技能目录（~/.agents/skills）',
+});
 /** 技能包的这两种状态算可用：与模板一致，或用户改过但文件齐全。 */
 const PACKAGE_USABLE = new Set(['up-to-date', 'custom']);
 const CLI_SOURCE_LABEL = Object.freeze({ env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', installed: '常见安装位置', home: '用户目录' });
@@ -200,7 +207,12 @@ export function createSetupWizard({
    * 每个 Agent 一行：装没装、装在哪、能不能被派发；能派发的那一端多一个 dispatch（目标是谁、派发技能装没装）。
    */
   function scanAgents({ skills = [] } = {}) {
-    const usable = new Set(skills.filter((item) => PACKAGE_USABLE.has(item.status)).map((item) => item.id));
+    /** 某一端读得到的那一份派发技能包（Antigravity 读插件目录，Codex / ZCode 读用户级技能目录）装好没有。 */
+    const installedFor = (source, id) => {
+      const item = skills.find((entry) => entry.id === id);
+      if (!item) return false;
+      return PACKAGE_USABLE.has(source === 'antigravity' ? item.status : item.agents?.status);
+    };
     const rows = AGENT_KEYS.map((key) => {
       const configDir = configDirOf[key]();
       const cli = cliOf[key]();
@@ -219,10 +231,11 @@ export function createSetupWizard({
       };
     });
     for (const row of rows) {
-      row.dispatch = row.installed && row.key === DISPATCH_SOURCE
+      // 三端都能当派发方：目标 = 除自己以外命令行可用的端；派发技能只看派给别的端的那些包（派给自己的用不上）
+      row.dispatch = row.installed
         ? {
-          skillsInstalled: Object.values(DISPATCH_PACKAGE).some((id) => usable.has(id)),
-          targets: rows.filter((other) => other.canReceiveDispatch).map((other) => other.key),
+          skillsInstalled: Object.entries(DISPATCH_PACKAGE).some(([target, id]) => target !== row.key && installedFor(row.key, id)),
+          targets: rows.filter((other) => other.key !== row.key && other.canReceiveDispatch).map((other) => other.key),
         }
         : null;
     }
@@ -240,16 +253,14 @@ export function createSetupWizard({
     const targets = targetsOf(pick);
     const targetLabel = targets.map((key) => AGENT_LABEL[key]).join('、');
     const reasons = [];
-    if (pick.dispatch && targets.length) {
-      reasons.push(pick.dispatch.skillsInstalled
-        ? `只有 ${pick.label} 装有派发技能，可以把任务直接派给 ${targetLabel} 的命令行`
-        : `只有 ${pick.label} 支持安装派发技能（现在还没装）；装上后可以把任务直接派给 ${targetLabel} 的命令行`);
-    } else if (pick.dispatch) {
-      reasons.push(`${pick.label} 支持安装派发技能，但本机其它 Agent 的命令行都不可用，暂时没有可派发的对象`);
-    } else if (installed.length === 1) {
+    if (installed.length === 1) {
       reasons.push(`本机只检测到 ${pick.label} 这一个 Agent`);
+    } else if (targets.length) {
+      reasons.push(pick.dispatch.skillsInstalled
+        ? `${pick.label} 装有派发技能，可以把任务直接派给 ${targetLabel} 的命令行`
+        : `${pick.label} 支持安装派发技能（现在还没装）；装上后可以把任务直接派给 ${targetLabel} 的命令行`);
     } else {
-      reasons.push(`几个 Agent 都不能直接派发任务，按使用记录与安装情况选了 ${pick.label}`);
+      reasons.push(`本机其它 Agent 的命令行都不可用，暂时没有可派发的对象，${pick.label} 只能自己执行`);
     }
     if (pick.usedBefore) reasons.push('这台机器上用过（有历史会话）');
     if (pick.desktopApp.exists === true) reasons.push('已安装桌面应用');
@@ -518,7 +529,9 @@ export function createSetupWizard({
       const used = usedMostOf(target.key);
       return used ? { model: used, why: `日志里没有速度数据；${used.id} ${usedText(used)}，是${target.label}近期用得最多的` } : { model: null, why: '' };
     };
-    const notInstalled = canDispatch && !primaryDef.dispatch.skillsInstalled ? '（派发技能包还没装：在「6. 安装技能包」里安装后生效）' : '';
+    const notInstalled = canDispatch && !primaryDef.dispatch.skillsInstalled
+      ? `（派发技能包还没装进 ${DISPATCH_HOME_LABEL[primary]}：在「6. 安装技能包」里安装后生效）`
+      : '';
     const volumeOf = (key) => models.filter((model) => model.agent === key).reduce((sum, model) => sum + usedOf(model), 0);
     const cliNote = (target) => `命令行可用（${CLI_SOURCE_LABEL[target.cli?.source] ?? '应用包内置'}）`;
     // 主 Agent 自己执行时用哪个模型：有偏好就写上第一个（只能在它自己的界面里切换，看板无法代切）
@@ -612,8 +625,8 @@ export function createSetupWizard({
             why: `已按你保存的分工配置执行：这一步${saved.agent === primary ? `由 ${savedLabel} 自己执行` : `派给 ${savedLabel}`}${saved.model ? `、用 ${saved.model}` : '（不指定模型，沿用该端默认）'}${saved.effort ? `，推理强度 ${saved.effort}` : ''}；默认推荐是 ${def.agent}${def.model ? ` 用 ${def.model}` : ''}（${def.why}）`,
           };
         } else {
-          // 两种原因分开写：主 Agent 本身没有派发技能，还是支持派发但没有可派发的对象
-          const reason = canDispatch ? `${savedLabel} 的命令行现在不可用` : primaryDef.dispatch ? `当前主 Agent ${primaryLabel} 没有可派发的对象` : `当前主 Agent ${primaryLabel} 无派发技能，派不出去`;
+          // 两种原因分开写：这一端自己没有派发技能，还是支持派发但没有可派发的对象
+          const reason = canDispatch ? `${savedLabel} 的命令行现在不可用` : primaryDef.dispatch ? `当前主 Agent ${primaryLabel} 派不出去（没有可派发的对象）` : `当前主 Agent ${primaryLabel} 无派发技能，派不出去`;
           applied = { ...def, customized: false, why: `${def.why}；已保存的调配（这一步给 ${savedLabel}）当前不可用：${reason}，先按默认推荐执行` };
         }
       }
@@ -680,8 +693,8 @@ export function createSetupWizard({
     const planDef = agents.find((agent) => agent.key === planFor) ?? null;
     const planTargets = (planDef?.dispatch?.targets ?? []).map((key) => agents.find((agent) => agent.key === key)).filter((agent) => agent?.canReceiveDispatch);
     const planCanDispatch = Boolean(planDef?.dispatch && planTargets.length);
-    // 不能换执行 Agent 有三种原因，分开说：主 Agent 本身没有派发技能（Codex / ZCode 当主 Agent）；支持派发但没有可派发的对象
-    // （其它端未安装或命令行不可用）；主 Agent 能派发，但某个目标自己的命令行不可用
+    // 不能换执行 Agent 的原因，分开说：还没选主 Agent；主 Agent 自己没有派发技能；支持派发但没有可派发的对象
+    // （其它端未安装或命令行不可用）；主 Agent 能派发，但某个目标自己不能被派发（没有命令行，或命令行不可用）
     const planBlocked = !planFor ? 'no-primary' : !planDef?.dispatch ? 'no-skill' : planCanDispatch ? null : 'no-targets';
     const platform = locator.platform;
     const agentOptions = agents.map((agent) => {
@@ -695,8 +708,10 @@ export function createSetupWizard({
         else if (planBlocked === 'no-primary') disabledReason = '还没选主 Agent';
         else if (planBlocked === 'no-skill') disabledReason = isPrimary ? '这个 Agent 本身没有派发技能，任务由它自己执行' : `当前主 Agent ${planDef.label} 本身没有派发技能，派不出去`;
         else if (planBlocked === 'no-targets') {
-          disabledReason = isPrimary ? '支持派发，但本机没有可派发的对象，任务由它自己执行' : '当前主 Agent 没有可派发的对象：这一端的命令行不可用';
-          if (!isPrimary) cliHelp = cliLookupHelp(agent.key, platform);
+          disabledReason = isPrimary ? '没有可派发的对象，主 Agent 自己执行' : '当前主 Agent 派不出去';
+          if (!isPrimary && agent.cli !== null) cliHelp = cliLookupHelp(agent.key, platform);
+        } else if (agent.cli === null) {
+          disabledReason = '没有命令行，不能被派发';
         } else {
           disabledReason = '命令行不可用';
           cliHelp = cliLookupHelp(agent.key, platform);
@@ -720,12 +735,11 @@ export function createSetupWizard({
       home, node: locator.node(), agents, recommended, primary, planFor, models, plan,
       // 每个 Agent 可用的模型（自带目录 ∪ 近期用过），以及用户保存的派发偏好
       catalog, preference,
-      // 已保存的分工配置（覆盖项），以及各端能否被选作执行 Agent（selectable / disabledReason；cliHelp 是这一端命令行不可用时怎么让它能被找到）
+      // 已保存的分工配置（覆盖项），各端能否被选作执行 Agent（selectable / disabledReason；cliHelp 是这一端命令行不可用时怎么让它能被找到），
+      // 不能调配时的原因（dispatchBlocked，能调配时为 null），以及装了但找不到命令行的端的提示
       dispatchPlan: { ...savedPlan },
       agentOptions,
-      // 现在不能换执行 Agent 的原因与说明（能换时为 null）
       dispatchBlocked: planBlocked ? { kind: planBlocked, text: blockedText[planBlocked] } : null,
-      // 装了但找不到命令行的端 → 提示
       cliHints,
       // 读了多少个会话文件；capped 为真表示文件太多没读全
       history: { days: history.days, files: history.files, capped: history.capped },
