@@ -329,7 +329,8 @@ node server.mjs
   - **Windows 上的派发用 PowerShell 脚本**：技能包里带 bash（macOS / Linux）与 PowerShell（`codex-dispatch.ps1` / `zcode-dispatch.ps1`，仅 Windows 安装）两版派发脚本，子命令、参数与取值优先级相同，都不依赖 python3。Windows 版只用假的 `codex` / `node` 桩做过测试，**真实的 Antigravity → Codex / ZCode 派发还没有在 Windows 上跑过**。与 bash 版的几点差异：
     - 经 `powershell -NoProfile -ExecutionPolicy Bypass -File` 调用时不要传单独的 `-`（宿主不接受这个参数），省略提示词即从标准输入读取；提示词含中文时建议作为参数传入——Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码。
     - ZCode 派发不建软链接（Windows 上要管理员权限）：`zcode.cjs` 按入口文件的真实路径找不到内置提供方模板，脚本改为启动前设置 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 指向安装目录内置的模板；用户自己的提供方配置仍由 ZCode 自己读取，脚本不读也不传。
-    - 提示词是经参数传给 `zcode.cjs` 的，Windows 命令行有约 32K 字符的上限，超过时脚本直接报错。
+    - Codex 派发时任务说明（连同前言）不作为命令行参数，而是按 UTF-8 写进 Codex 的标准输入让它自己读。`CODEX_BIN` 是 npm 装出来的 `codex.cmd` 这类 `.cmd` / `.bat` 包装时，参数要经过 `cmd.exe` 重新解析：参数里的换行会被截断（多行的任务说明只剩下第一行）、`%变量%` 会被展开，而且命令行有约 32K 字符的上限；标准输入没有这些问题。
+    - ZCode 的提示词只能经参数传给 `zcode.cjs`：Windows 命令行有约 32K 字符的上限，超过时脚本直接报错；`AGENT_BOARD_NODE` 指向 `.cmd` / `.bat` 包装的 Node（例如 ZCode 自己的 node-fallback）而任务说明又有多行时，同样会被 `cmd.exe` 在换行处截断，脚本直接报错而不是让任务悄悄丢掉——这时请把 `AGENT_BOARD_NODE` 指向 `node.exe`。
     - Antigravity 在 Windows 上用 PowerShell 执行命令（依据是其程序文件里只有 `powershell.exe` / `pwsh.exe` / `COMSPEC` 的字符串、没有 bash；没有在真实派发中验证）。
     - 派发技能在 Windows 上能否被 Antigravity 读到插件目录 `~/.gemini/config/plugins`：这个目录是 Antigravity 自己在首次运行时创建的，与 macOS 相同，但没有验证它是否加载了其中的技能。
   - 三端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从 `~/.agents/skills/` 读取。共享记忆规则与同步技能只有 Antigravity 的版本，Codex 与 ZCode 靠各自的全局指令文件遵循共享记忆。Antigravity 没有命令行，只能当派发方。派发只允许一层（见「防循环派发」）。
