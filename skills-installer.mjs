@@ -619,7 +619,10 @@ if (Test-Path -LiteralPath $planFile -PathType Leaf) {
   try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
 }
 if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
-# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发。
+# 先把当前会话带进来的标记值记下来：下面就要覆盖 $env:AGENT_BOARD_DISPATCHED（那是传给子进程用的），
+# 后面的防循环检查看的是带进来的值，而不是自己刚设的——否则每次派发都会被自己拒绝
+$dispatchedInbound = $env:AGENT_BOARD_DISPATCHED
 $env:AGENT_BOARD_DISPATCHED = $dispatchSource
 $dispatchDepth = 0
 [void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
@@ -689,6 +692,19 @@ function Test-InsideGitWorkTree([string]$dir) {
   }
 }
 
+# 启动 codex 并传入任务说明。Windows 上任务说明不走命令行参数，而是按 UTF-8 写进标准输入、让 codex 自己读（参数位置传 -）：
+# CODEX_BIN 是 .cmd / .bat 包装（npm 全局安装的 codex.cmd 就是）时，参数要经过 cmd.exe 重新解析——参数里的换行会被截断
+# （多行的任务说明只剩下第一行）、%变量% 会被展开；而且命令行有约 32K 字符的上限。标准输入没有这些问题。
+function Invoke-Codex([string[]]$codexArgs, [string]$promptText) {
+  if (-not $promptText) { & $codexBin @codexArgs '-' }
+  else {
+    # 字符串写进原生命令的标准输入时按 $OutputEncoding 编码：UTF-8、不带 BOM
+    $previousEncoding = $OutputEncoding
+    $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+    try { $promptText | & $codexBin @codexArgs '-' } finally { $OutputEncoding = $previousEncoding }
+  }
+}
+
 function Show-Usage {
 $usage = @'
 Usage:
@@ -710,8 +726,8 @@ $subcmd = [string]$args[0]
 $rest = @($args | Select-Object -Skip 1)
 
 # 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-threads 是只读查询，不受限制
-if ($env:AGENT_BOARD_DISPATCHED -and $subcmd -ne 'list-threads') {
-  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$($env:AGENT_BOARD_DISPATCHED)），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
+if ($dispatchedInbound -and $subcmd -ne 'list-threads') {
+  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$dispatchedInbound），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
   exit 1
 }
 
@@ -800,7 +816,7 @@ switch ($subcmd) {
     } else {
       $promptText = ''
     }
-    if ($promptText) { & $codexBin @codexArgs $promptText } else { & $codexBin @codexArgs '-' }
+    Invoke-Codex $codexArgs $promptText
     exit $LASTEXITCODE
   }
 
@@ -856,7 +872,7 @@ switch ($subcmd) {
     } else {
       $promptText = ''
     }
-    if ($promptText) { & $codexBin @codexArgs $promptText } else { & $codexBin @codexArgs '-' }
+    Invoke-Codex $codexArgs $promptText
     exit $LASTEXITCODE
   }
 
@@ -876,8 +892,8 @@ switch ($subcmd) {
       }
     }
     Set-Location -LiteralPath $cwd
-    # 没给提示词且标准输入不是终端时，让 codex 从标准输入读
-    if ($promptArg) { & $codexBin review @modeArgs $promptArg }
+    # 没给提示词且标准输入不是终端时，让 codex 从标准输入读；给了提示词也经标准输入传进去（原因见 Invoke-Codex）
+    if ($promptArg) { Invoke-Codex (@('review') + $modeArgs) $promptArg }
     elseif ([Console]::IsInputRedirected) { & $codexBin review @modeArgs '-' }
     else { & $codexBin review @modeArgs }
     exit $LASTEXITCODE
@@ -1195,7 +1211,10 @@ if (Test-Path -LiteralPath $planFile -PathType Leaf) {
   try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
 }
 if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
-# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发。
+# 先把当前会话带进来的标记值记下来：下面就要覆盖 $env:AGENT_BOARD_DISPATCHED（那是传给子进程用的），
+# 后面的防循环检查看的是带进来的值，而不是自己刚设的——否则每次派发都会被自己拒绝
+$dispatchedInbound = $env:AGENT_BOARD_DISPATCHED
 $env:AGENT_BOARD_DISPATCHED = $dispatchSource
 $dispatchDepth = 0
 [void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
@@ -1271,6 +1290,13 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
     [Console]::Error.WriteLine('Error: prompt is too long for a Windows command line (over 30000 characters); put the details in a file and reference it instead')
     exit 1
   }
+  # Node 是 .cmd / .bat 包装时，参数要经过 cmd.exe 重新解析，多行的任务说明会在第一个换行处被截断（只剩前言）。
+  # zcode.cjs 的提示词只能经参数传入，所以这种组合下直接报错，而不是让任务悄悄丢掉
+  $nodeExtension = [System.IO.Path]::GetExtension($nodeBin).ToLowerInvariant()
+  if ($promptText.Contains([string][char]10) -and ($nodeExtension -eq '.cmd' -or $nodeExtension -eq '.bat')) {
+    [Console]::Error.WriteLine('Error: a multi-line prompt cannot be passed through a .cmd / .bat wrapper of node (cmd.exe cuts it at the first line break); point AGENT_BOARD_NODE at node.exe instead')
+    exit 1
+  }
   $zcodeArgs = @($zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--locale', 'zh-CN', '--no-color')
   if ($maxTurns) { $zcodeArgs += @('--max-turns', $maxTurns) }
   $zcodeArgs += $resumeArgs
@@ -1298,8 +1324,8 @@ $subcmd = [string]$args[0]
 $rest = @($args | Select-Object -Skip 1)
 
 # 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-sessions 是只读查询，不受限制
-if ($env:AGENT_BOARD_DISPATCHED -and $subcmd -ne 'list-sessions') {
-  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$($env:AGENT_BOARD_DISPATCHED)），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
+if ($dispatchedInbound -and $subcmd -ne 'list-sessions') {
+  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$dispatchedInbound），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
   exit 1
 }
 
