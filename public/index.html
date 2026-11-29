@@ -61,7 +61,7 @@
           <svg class="icon" aria-hidden="true"><use href="#i-gauge"/></svg>
           <span>用量</span>
         </button>
-        <button class="btn" id="configBtn" type="button" aria-haspopup="dialog" aria-controls="configModal" aria-label="记忆配置" title="记忆配置：检测并一键对齐三端的共享记忆约定">
+        <button class="btn" id="configBtn" type="button" aria-haspopup="dialog" aria-controls="configModal" aria-label="记忆配置" title="记忆配置：环境扫描、主 Agent、共享记忆与 Agent 接入">
           <svg class="icon" aria-hidden="true"><use href="#i-settings"/></svg>
           <span>记忆配置</span>
         </button>
@@ -105,7 +105,7 @@
         <button class="btn" type="button" id="reloadBtn" hidden>刷新页面</button>
       </span>
     </div>
-    <section class="board" id="board" aria-label="三端任务看板">
+    <section class="board" id="board" aria-label="多 Agent 任务看板">
       <section class="col" id="col-antigravity" aria-labelledby="h-antigravity">
         <header class="col__head">
           <h2 class="col__title" id="h-antigravity"><span class="agent-mark" data-agent="antigravity" aria-hidden="true">A</span>Antigravity</h2>
@@ -175,7 +175,7 @@
     <header class="modal__head">
       <div class="modal__heading">
         <h2 class="modal__title" id="configTitle" tabindex="-1">记忆配置</h2>
-        <p class="modal__sub" id="configSub">检测 Antigravity / Codex / ZCode（智谱）是否接入共享记忆，并一键写入约定</p>
+        <p class="modal__sub" id="configSub">换新机器时按 1 → 7 走一遍：扫描本机的 Agent 与模型、选主 Agent、建立共享记忆，让各端遵循同一套规则</p>
       </div>
       <button class="btn btn--icon" id="configClose" type="button" aria-label="关闭记忆配置" title="关闭（Esc）">
         <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>

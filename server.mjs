@@ -13,8 +13,12 @@
  *  - 用量看板（usage.mjs）同样只读：从上述三类日志提取每次模型调用的耗时、token 用量、模型名与限额
  *    数字，并只读 Antigravity 的 language_server.log 尾部里「额度用尽 … 多久后重置」的时间戳与时长。
  *    日志里没有的限额 / 重置时间如实留空，不用任何密钥去查询余额。
+ *  - 模型目录（model-catalog.mjs）同样只读：Codex 客户端缓存的模型清单（~/.codex/models_cache.json）、
+ *    ZCode 与 Antigravity 应用包内置的模型清单。只取模型名、推理档位、上下文窗口、提供方模板名；
+ *    清单里的账号标识等其余字段解析后即丢弃，不输出。目录里有不等于账号一定能用，含凭据的配置一律不读。
  *  - 会写文件的只有「记忆配置中心」（memory-config.mjs）：只写白名单路径，只改动标记块，
- *    首次修改前留 .bak。写接口在 Host / Origin / Sec-Fetch-Site 之外还要求同源标识、
+ *    首次修改前留 .bak。派发偏好写在本看板的 config.json，并镜像到已安装的派发技能包里看板自己维护的
+ *    dispatch-models.json（派发脚本运行时读它决定默认模型）。写接口在 Host / Origin / Sec-Fetch-Site 之外还要求同源标识、
  *    JSON 请求体与进程级随机数，并限制请求体大小。
  *  - 发往前端的全部字符串经 redact() 脱敏。
  *
@@ -31,11 +35,13 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { createMemoryConfig, UserError } from './memory-config.mjs';
 import { createUsageCollector } from './usage.mjs';
+import { createProcessInspector } from './processes.mjs';
+import { createSetupWizard } from './setup-wizard.mjs';
 
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.4.0';
+const VERSION = '1.5.0';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -85,7 +91,7 @@ const LOG_DIR = process.platform === 'darwin' ? path.join(HOME, 'Library', 'Logs
 
 // ---- 代码指纹：启动后文件有改动时，前端提示重启服务 / 刷新页面 ----------------------
 const CODE_FILES = [
-  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'usage.mjs']],
+  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs']],
   ['assets', ['public/index.html', 'public/app.js', 'public/style.css', 'public/config-panel.js']],
 ];
 function fingerprintOf(files) {
@@ -113,7 +119,7 @@ function intEnv(name, fallback, lo, hi) {
   const raw = process.env[name];
   if (raw == null || raw === '') return fallback;
   const n = Number(raw);
-  return Number.isInteger(n) && n >= lo && n <= hi ? n : fallback;
+  return Number.isInteger(n) && n >= lo && (hi == null || n <= hi) ? n : fallback;
 }
 
 function resolvePort() {
@@ -464,25 +470,9 @@ const ZCODE_GROUPS_SQL = `
   FROM task_group_members m JOIN task_groups g ON g.group_id = m.group_id`;
 
 const zcodeState = { dbSig: null, queriedAt: 0, rows: null, groups: new Map(), growth: new Map(), runs: new Map(), titles: new Map() };
-let cliProcCache = { at: 0, zcodeAlive: null, codexAlive: null };
-
-function inspectCliProcesses() {
-  const t = now();
-  if (t - cliProcCache.at < 3000 && cliProcCache.zcodeAlive !== null) return cliProcCache;
-  let zcodeAlive = null;
-  let codexAlive = null;
-  if (process.platform !== 'win32') {
-    try {
-      const res = spawnSync('ps', ['-eo', 'command='], { encoding: 'utf8', timeout: 1000 });
-      if (res.status === 0 && typeof res.stdout === 'string') {
-        zcodeAlive = /zcode-entry\.cjs|zcode\.cjs/.test(res.stdout);
-        codexAlive = /\bcodex\b.*\bexec\b/.test(res.stdout);
-      }
-    } catch {}
-  }
-  cliProcCache = { at: t, zcodeAlive, codexAlive };
-  return cliProcCache;
-}
+const inspectCliProcesses = createProcessInspector();
+/** 派发的 ZCode CLI 启动后这么久还没有任何模型调用记录，就不再算运行中（多半停在初始化或等待输入）。 */
+const ZCODE_CLI_PENDING_MAX_MS = intEnv('AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS', 5 * 60_000, 10_000, 30 * 60_000);
 
 function extractPromptTitle(raw) {
   const lines = String(raw || '').split('\n').map((l) => l.trim()).filter(Boolean);
@@ -946,6 +936,7 @@ function collectZCode() {
   }
 
   const stamp = now();
+  const zcodeRuns = new Map();
   const items = zcodeState.rows.map((row) => {
     const indexStatus = ['running', 'completed', 'error'].includes(row.task_status) ? row.task_status : 'idle';
     const indexUpdatedAt = toMs(row.updated_at, 0);
@@ -955,6 +946,7 @@ function collectZCode() {
     const rolloutInfo = rollout.get(row.task_id) ?? null;
     const tracker = rolloutInfo ? trackZcodeRun(row.task_id, rolloutInfo) : null;
     const run = tracker?.current ?? null;
+    if (run) zcodeRuns.set(row.task_id, { run, indexRunning: indexStatus === 'running' });
 
     let status = indexStatus;
     let basis = ZCODE_BASIS[status];
@@ -1018,6 +1010,7 @@ function collectZCode() {
     if (indexedIds.has(taskId)) continue;
     const tracker = trackZcodeRun(taskId, rolloutInfo);
     const run = tracker?.current ?? null;
+    if (run) zcodeRuns.set(taskId, { run, indexRunning: false });
     const lastAt = Math.max(run?.lastAt ?? 0, rolloutInfo.mtimeMs || 0);
     let active = Boolean(run && !run.closed && stamp - run.lastAt <= ZCODE_RUN_STALE_MS) || (stamp - rolloutInfo.mtimeMs <= ACTIVE_WINDOW_MS);
     let status = active ? 'running' : 'completed';
@@ -1073,7 +1066,63 @@ function collectZCode() {
   const liveIds = new Set(items.map((item) => item.id));
   for (const cache of [zcodeState.growth, zcodeState.runs]) for (const key of cache.keys()) if (!liveIds.has(key)) cache.delete(key);
 
+  items.push(...provisionalZcodeItems(zcodeRuns, stamp));
+
   return finishAgent('zcode', sortItems(items).slice(0, LIMITS.zcode), { total: items.length });
+}
+
+/**
+ * 日志里还没有记录的 ZCode CLI 进程，各占一张「刚启动」的卡片（见 processes.mjs 文件头）。
+ * 一个进程只对应一个会话：本轮起点不早于进程启动时间的会话认领它，其余进程才需要占位。
+ */
+function provisionalZcodeItems(zcodeRuns, stamp) {
+  const procs = inspectCliProcesses().dispatched;
+  if (!procs.length) return [];
+  const takers = [...zcodeRuns]
+    .filter(([, { run, indexRunning }]) => !indexRunning && run.sinceMs > 0)
+    .map(([taskId, { run }]) => ({ taskId, sinceMs: run.sinceMs }))
+    .sort((a, b) => a.sinceMs - b.sinceMs);
+  const claimed = new Set();
+  const items = [];
+  for (const proc of [...procs].sort((a, b) => a.startMs - b.startMs)) {
+    const taker = takers.find((taker) => !claimed.has(taker.taskId) && taker.sinceMs >= proc.startMs - 2000);
+    if (taker) {
+      claimed.add(taker.taskId);
+      continue;
+    }
+    const elapsed = stamp - proc.startMs;
+    const pending = elapsed <= ZCODE_CLI_PENDING_MAX_MS;
+    items.push({
+      id: `zcode-cli-${proc.pid}`,
+      title: pending ? 'ZCode CLI 会话 · 刚启动' : 'ZCode CLI 会话 · 没有模型调用记录',
+      status: pending ? 'running' : 'idle',
+      basis: pending
+        ? '本机检测到刚启动的 ZCode CLI 进程，日志里还没有它的模型调用记录（按进程启动时间先计入运行中）'
+        : 'ZCode CLI 进程仍在运行，但启动后一直没有模型调用记录（可能停在初始化、权限确认或等待输入）',
+      workspace: null,
+      model: null,
+      mode: 'cli',
+      thoughtLevel: null,
+      pinned: false,
+      group: null,
+      createdAt: proc.startMs,
+      updatedAt: proc.startMs,
+      lastActivityMs: proc.startMs,
+      progress: pending ? { sinceMs: proc.startMs, partial: false, pending: false, calls: null, toolCalls: null, compactions: null, outputTokens: null, contextTokens: null, lastTools: [], lastDurationMs: null, lastAtMs: null } : null,
+      summary: null,
+      summaryKind: null,
+      phase: pending
+        ? phaseField({
+            key: 'thinking', label: PHASE_LABELS.thinking, sinceMs: proc.startMs, inferred: true,
+            detail: 'CLI 进程已启动，等待第一条模型调用记录',
+            note: 'ZCode CLI 在第一次模型调用结束前不写任何日志：这里按本机进程的启动时间显示，日志里出现它的记录后换成正式卡片',
+          }, stamp, proc.startMs)
+        : null,
+      rollout: null,
+      provisional: { pid: proc.pid },
+    });
+  }
+  return items;
 }
 
 // ---------------------------------------------------------------------------
@@ -1086,9 +1135,26 @@ const CODEX_ITEM_LABELS = {
 };
 const CODEX_SOURCE_LABELS = [[/^exec$/i, 'CLI 派发'], [/vscode|editor/i, '编辑器'], [/app|desktop|gui/i, '桌面端']];
 const codexState = {
-  indexSig: null, threads: new Map(), files: null, filesAt: 0, meta: new Map(), tails: new Map(),
+  indexSig: null, threads: new Map(), files: null, filesAt: 0, daySig: null, meta: new Map(), tails: new Map(),
   summariesSig: null, summariesAt: 0, summaries: new Map(), dispatch: new Map(), phases: new Map(),
 };
+
+/**
+ * Codex 的新会话会把 rollout 直接建在按日期命名的目录里。整棵 sessions 目录每 15 秒才重列一次，
+ * 这里每拍只看「今天」这一个目录（本地日期与 UTC 日期各算一次：目录按哪个时区命名并不确定），
+ * 它一有变化就立刻触发重列，新会话不必再等下一次兜底刷新。
+ */
+function codexDaySignature(t) {
+  const local = new Date(t);
+  const dayDir = (year, month, day) => path.join(PATHS.codexSessions, String(year), String(month).padStart(2, '0'), String(day).padStart(2, '0'));
+  const dirs = new Set([
+    dayDir(local.getFullYear(), local.getMonth() + 1, local.getDate()),
+    dayDir(local.getUTCFullYear(), local.getUTCMonth() + 1, local.getUTCDate()),
+  ]);
+  let sig = '';
+  for (const dir of dirs) sig += `${dir}:${sigOfStat(statSafe(dir))}|`;
+  return sig;
+}
 
 function parseCodexIndex(text) {
   const threads = new Map();
@@ -1411,7 +1477,10 @@ function collectCodex() {
     codexState.indexSig = indexSig;
     codexState.threads = indexStat ? parseCodexIndex(readTextSync(PATHS.codexSessionIndex, 16 << 20)) : new Map();
   }
-  if (!codexState.files || t - codexState.filesAt > 15_000) {
+  // 先记签名再重列：重列途中新建的文件下一拍还会再触发一次重列，不会漏掉
+  const daySig = codexDaySignature(t);
+  if (!codexState.files || daySig !== codexState.daySig || t - codexState.filesAt > 15_000) {
+    codexState.daySig = daySig;
     codexState.files = listCodexRollouts(PATHS.codexSessions, 0, []);
     codexState.filesAt = t;
   }
@@ -1888,6 +1957,49 @@ function finishAgent(key, items, extra, allItems = items) {
 // 模型用量（速度、今日消耗、上下文余量、限额与重置）：与上面的采集器共用同一套只读入口
 const usage = createUsageCollector({ paths: PATHS, readRange, statSafe, readdirSafe });
 
+// 新机器向导（环境扫描 / 主 Agent 推荐 / 模型分工建议）：只用存在性检查、上面的用量登记簿、近 7 天会话日志里的模型名与任务索引里的模型计数
+const ZCODE_MODELS_SQL = `
+  SELECT model, provider, count(*) AS tasks, max(updated_at) AS lastAt
+  FROM tasks WHERE deleted = 0
+  GROUP BY model, provider
+  ORDER BY tasks DESC
+  LIMIT 40`;
+const zcodeModelCache = { sig: null, at: 0, rows: [] };
+/** 任务索引里按模型分组的历史计数（只读查询，库文件没变时 15 秒内复用上一次的结果）。 */
+function zcodeModelUsage() {
+  const db = statSafe(PATHS.zcodeDb);
+  if (!db) return [];
+  const sig = `${sigOfStat(db)}|${sigOfStat(statSafe(`${PATHS.zcodeDb}-wal`))}`;
+  if (zcodeModelCache.sig === sig && now() - zcodeModelCache.at < 15_000) return zcodeModelCache.rows;
+  try {
+    zcodeModelCache.rows = queryZcode(ZCODE_MODELS_SQL);
+    zcodeModelCache.sig = sig;
+    zcodeModelCache.at = now();
+  } catch {
+    return [];
+  }
+  return zcodeModelCache.rows;
+}
+// 用量采集要分拍读完今天的日志才完整：没读完时登记簿里的今日次数与速度不全，向导据此如实说明
+let usageScanning = { antigravity: true, codex: true, zcode: true };
+const setupWizard = createSetupWizard({
+  home: HOME, paths: PATHS, memoryConfig, usage, zcodeModels: zcodeModelUsage, scanning: () => usageScanning,
+  readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(),
+});
+/** 「记忆配置」弹窗的一次完整检测结果（只读）：记忆配置 + 环境扫描（复用前面查到的技能包状态，不重复扫描）。
+ *  环境扫描单独兜底：它出错不影响记忆配置本身，页面上照常给出重试所需的令牌。 */
+function memoryConfigPayload(projects) {
+  const config = memoryConfig.inspect(projects);
+  let wizard = null;
+  let wizardError = null;
+  try {
+    wizard = setupWizard.inspect({ skills: config.skills?.items ?? [] });
+  } catch (err) {
+    wizardError = redact(err?.message ?? String(err));
+  }
+  return { ...config, wizard, wizardError };
+}
+
 const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity };
 const lastGood = new Map();
 const health = new Map();
@@ -1901,12 +2013,16 @@ function buildSnapshot() {
       health.set(key, { ok: false, error: clip(redact(err?.message ?? String(err)), 300) });
     }
   }
+  const usageNow = usage.collect();
+  usageScanning = Object.fromEntries(Object.entries(usageNow.agents).map(([key, value]) => [key, Boolean(value?.scanning)]));
   return sanitize({
     server: { name: 'agent-board', version: VERSION, host: HOST, port: PORT, home: HOME, pid: process.pid, startedAt: STARTED_AT, now: now(), tickMs: TICK_MS, activeWindowMs: ACTIVE_WINDOW_MS, node: process.version, managed: MANAGED ? 'launchd' : 'standalone' },
     agents: Object.fromEntries(AGENT_KEYS.map((key) => [key, lastGood.get(key) ?? finishAgent(key, [], {}, [])])),
-    usage: usage.collect(),
+    usage: usageNow,
     memory: lastGood.get('memory') ?? { available: false, projects: [], recentHandoffs: [] },
     sources: Object.fromEntries(health),
+    // 首页上隐藏的 Agent（「记忆配置 → 5. Agent 接入 → 首页展示」里的设置）：首页与用量看板据此隐藏对应的列
+    hiddenAgents: memoryConfig.hiddenAgents(),
     // 启动后代码是否有改动：服务端改动需重启，页面改动需刷新
     update: codeUpdate(),
   });
@@ -2047,12 +2163,12 @@ const server = http.createServer((req, res) => {
   }
   if (method === 'GET' && pathname === '/api/memory-config') {
     // ?project=<绝对路径>：把手动输入的项目一并检测（只读；路径同样走白名单校验）
-    try { return sendJson(res, 200, { ...memoryConfig.inspect(url.searchParams.getAll('project')), nonce: WRITE_NONCE }); } catch (err) {
+    try { return sendJson(res, 200, { ...memoryConfigPayload(url.searchParams.getAll('project')), nonce: WRITE_NONCE }); } catch (err) {
       return sendJson(res, 500, { error: redact(err?.message ?? String(err)) });
     }
   }
   if (method === 'POST' && pathname === '/api/memory-config/apply') {
-    return handleWrite(req, res, (body) => sendJson(res, 200, { results: memoryConfig.apply(body), config: memoryConfig.inspect() }));
+    return handleWrite(req, res, (body) => sendJson(res, 200, { results: memoryConfig.apply(body), config: memoryConfigPayload() }));
   }
   if (method === 'POST' && pathname === '/api/restart') return handleWrite(req, res, () => sendJson(res, 202, restart()));
   if (method === 'POST' && pathname === '/api/refresh') {
@@ -2091,7 +2207,8 @@ function broadcast() {
   try {
     const snapshot = buildSnapshot();
     latestSnapshot = snapshot;
-    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update });
+    // hiddenAgents 跟着每一拍走：在弹窗里改了首页展示之后，已打开的首页（含其它标签页）跟着变
+    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update, hiddenAgents: snapshot.hiddenAgents });
     // 用量单独成一个事件并按内容去重：没有新记录时不推送，也不牵动上面的 update
     const usagePayload = JSON.stringify(snapshot.usage);
     const tick = sseFrame('tick', { now: snapshot.server.now });

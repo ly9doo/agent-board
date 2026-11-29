@@ -8,6 +8,12 @@ APP_BUNDLE="$SCRIPT_DIR/${APP_NAME}.app"
 CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+# 版本号只有一个来源：server.mjs 里的 VERSION，「简介」里显示的版本必须与看板一致
+APP_VERSION="$(sed -nE "s/^const VERSION = '([^']+)';/\1/p" "$BOARD_DIR/server.mjs")"
+if [[ -z "$APP_VERSION" ]]; then
+  echo "Error: 无法从 server.mjs 读取 VERSION" >&2
+  exit 1
+fi
 
 if ! command -v swiftc >/dev/null 2>&1; then
   echo "Error: swiftc 未安装，请先安装 Xcode Command Line Tools（xcode-select --install）" >&2
@@ -146,9 +152,9 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
   <key>CFBundleIdentifier</key>
   <string>com.local.agent-board.app</string>
   <key>CFBundleVersion</key>
-  <string>1.2.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.2.0</string>
+  <string>${APP_VERSION}</string>
   <key>CFBundleExecutable</key>
   <string>${APP_NAME}</string>
   <key>CFBundlePackageType</key>
@@ -166,9 +172,10 @@ cat > "$CONTENTS_DIR/Info.plist" <<EOF
 EOF
 
 # 3. 内置服务端核心文件到 Contents/Resources/board/，保证 Release 分发包开箱即用
+#    根目录下的 .mjs 全是运行时模块（server.mjs 逐个 import，少拷一个桌面版就起不来）；测试在 test/，不打包
 BUNDLED_BOARD="$RESOURCES_DIR/board"
 mkdir -p "$BUNDLED_BOARD"
-cp "$BOARD_DIR/server.mjs" "$BOARD_DIR/usage.mjs" "$BOARD_DIR/memory-config.mjs" "$BOARD_DIR/skills-installer.mjs" "$BUNDLED_BOARD/"
+cp "$BOARD_DIR"/*.mjs "$BUNDLED_BOARD/"
 cp -R "$BOARD_DIR/public" "$BUNDLED_BOARD/public"
 
 # 4. 编译 Swift 原生可执行文件
@@ -180,6 +187,8 @@ swiftc -O \
   -o "$MACOS_DIR/$APP_NAME"
 
 chmod +x "$MACOS_DIR/$APP_NAME"
+# 链接器留下的签名只盖住可执行文件，整包再签一次（ad-hoc，不需要开发者证书），否则 codesign 校验报资源清单缺失
+codesign --force --sign - "$APP_BUNDLE" >/dev/null
 echo "已生成桌面应用：$APP_BUNDLE"
 
 if [[ "${1:-}" == "--install" ]]; then
