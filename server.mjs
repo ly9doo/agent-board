@@ -41,7 +41,7 @@ import { createSetupWizard } from './setup-wizard.mjs';
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);

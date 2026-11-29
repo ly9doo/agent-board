@@ -138,7 +138,7 @@ node server.mjs
 
 三端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从用户级技能目录 `~/.agents/skills/` 读取，所以两个派发技能在两处各装一份。
 
-**防循环派发**：派发只在「主 Agent → 执行者」这一层生效。派发脚本启动被派发的会话时设置环境变量 `AGENT_BOARD_DISPATCHED`（值是分工路由里记的主 Agent）与 `AGENT_BOARD_DISPATCH_DEPTH`，并在任务说明前加一段「你是被派发的执行者，只完成本任务，不要再派发」的前言；环境里已经有 `AGENT_BOARD_DISPATCHED` 的会话再调用任何派发脚本都会被直接拒绝（只读的 `list-*` 除外）。技能说明与共享记忆规则里也写明「只有主 Agent 发起派发」。 PowerShell 版派发脚本（仅 Windows 安装）同样有这道拦截与环境标记；前言在 Windows 上对单行的任务说明用空格接上、多行的空一行（经 npm 装出来的 `.cmd` 包装会让多行参数被截断）。PowerShell 版的拦截与环境标记只写了用例、还没有在 Windows 上实际运行过，合并后需在 Windows 上跑一遍 `node --test` 确认。
+**防循环派发**：派发只在「主 Agent → 执行者」这一层生效。派发脚本启动被派发的会话时设置环境变量 `AGENT_BOARD_DISPATCHED`（值是分工路由里记的主 Agent）与 `AGENT_BOARD_DISPATCH_DEPTH`，并在任务说明前加一段「你是被派发的执行者，只完成本任务，不要再派发」的前言；环境里已经有 `AGENT_BOARD_DISPATCHED` 的会话再调用任何派发脚本都会被直接拒绝（只读的 `list-*` 除外）。技能说明与共享记忆规则里也写明「只有主 Agent 发起派发」。 PowerShell 版派发脚本（仅 Windows 安装）同样有这道拦截与环境标记；前言在 Windows 上对单行的任务说明用空格接上、多行的空一行。PowerShell 版已在 Windows 上用假的 `codex` / `node` 桩验证通过（Windows 10、Windows PowerShell 5.1）；真实的派发仍没有在 Windows 上跑过。
 
 切换执行 Agent 时，模型下拉会自动预选该端在这一任务下的推荐模型（服务端按「实现取最快、查问题取推理最强、评审取用得最多」计算），可继续改选。旧版按 Agent 勾选的「派发偏好」（`dispatchModels`）仍被读取：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的），并继续镜像到各派发技能包的 `scripts/dispatch-models.json`。
 
@@ -343,4 +343,5 @@ node server.mjs
   - 今天的记录是分拍补齐的：页面连上后要过十几拍才读完（本机当天日志约 10 拍），期间今日数字偏小并标注「正在统计今日记录…」；本轮起点早于已读范围时，已用时与次数带「≥」。没有任何页面连着时不读取用量日志。
   - ZCode 单条记录超过 4MB 时跳过，不计入统计（实测单条不超过几 MB）。
 - 从 v1.0.0 升级到带更新提示条的版本时，已打开的旧页面不会出现提示条，需要手动刷新一次。
+- 从 v1.5.0 及更早的版本升级到 v1.6.0：已装过派发技能包的机器，需要在「记忆配置 → 6. 安装技能包」勾选「覆盖已有自定义文件」重装一次——技能说明与派发脚本都换了新版，Codex / ZCode 当主 Agent 时用的那一份要装进新位置 `~/.agents/skills/`。
 - 后台托管与「添加到程序坞」都没有代为安装：`./start.sh --install-launchd` 会写入 `~/Library/LaunchAgents/`，是否启用由你决定。
