@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import path from 'node:path';
 import { createUsageCollector } from '../usage.mjs';
 
 /**
@@ -20,6 +21,8 @@ const at = (day, h, m = 0, s = 0, ms = 0) => new Date(2026, 10, day, h, m, s, ms
 const iso = (ms) => new Date(ms).toISOString();
 const MIN = 60_000;
 
+/** 合成日志的路径一律用 / 写；采集器传进来的是本机 path.join 拼出的路径，Windows 上是 \，进假文件系统前先归一化（类 Unix 上等价于不变）。 */
+const key = (p) => p.split(path.sep).join('/');
 /** 内存文件系统：只实现采集器用到的三个只读入口，并记下读过的路径。 */
 function sandbox(paths = PATHS) {
   const nodes = new Map();
@@ -37,23 +40,25 @@ function sandbox(paths = PATHS) {
       nodes.set(path, { content: Buffer.from(text), mtimeMs });
     },
     append(path, text) {
-      const node = nodes.get(path);
+      const node = nodes.get(key(path));
       node.content = Buffer.concat([node.content, Buffer.from(text)]);
       node.mtimeMs = clock.value;
     },
     readRange(path, start, end) {
-      reads.push(path);
-      const node = nodes.get(path);
+      const name = key(path);
+      reads.push(name);
+      const node = nodes.get(name);
       if (!node || node.dir) return Buffer.alloc(0);
       return node.content.subarray(Math.max(0, start), Math.max(0, Math.min(end, node.content.length)));
     },
     statSafe(path) {
-      const node = nodes.get(path);
+      const node = nodes.get(key(path));
       return node && !node.dir ? { size: node.content.length, mtimeMs: node.mtimeMs } : null;
     },
     readdirSafe(path) {
-      if (api.failList === path) throw new Error(`EACCES: permission denied, scandir '${path}'`);
-      const prefix = `${path}/`;
+      const name = key(path);
+      if (api.failList === name) throw new Error(`EACCES: permission denied, scandir '${name}'`);
+      const prefix = `${name}/`;
       return [...nodes]
         .filter(([p]) => p.startsWith(prefix) && !p.slice(prefix.length).includes('/'))
         .map(([p, node]) => ({ name: p.slice(prefix.length), isFile: () => !node.dir, isDirectory: () => Boolean(node.dir) }));

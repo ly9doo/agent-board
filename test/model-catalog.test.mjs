@@ -156,3 +156,30 @@ test('model-catalog: Antigravity 的模型从应用包的程序文件里取，id
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('model-catalog（Windows）：ZCode 与 Antigravity 的内置清单都在安装目录下读，路径由 locate.mjs 给出', () => {
+  const home = tempDir('agent-board-catalog-');
+  try {
+    const local = path.join(home, 'Local');
+    const programs = path.join(local, 'Programs');
+    const zcodeBuiltin = path.join(programs, 'ZCode', 'resources', 'config', 'provider', 'zcode-builtin.json');
+    writeFile(path.join(programs, 'ZCode', 'resources', 'glm', 'zcode.cjs'), '// stub\n');
+    writeFile(zcodeBuiltin, JSON.stringify({
+      revision: 3,
+      config: {
+        modelConfigRules: { templateModelRules: [{ modelId: 'glm-5.4', templateId: 't-plan' }] },
+        providerConfigRules: { templateRules: [{ templateId: 't-plan', templateNameMap: { 'zh-CN': '智谱 Coding Plan' } }] },
+      },
+    }));
+    const bin = path.join(programs, 'Antigravity', 'resources', 'bin', 'language_server.exe');
+    writeFile(bin, ['xx Gemini 4 Hydrogen (High) yy', 'Claude Opus 5.5 (Max)', '\0gemini-4-hydrogen-high\0'].join('\0'));
+    const catalog = createModelCatalog({ home, locator: createLocator({ home, platform: 'win32', env: { LOCALAPPDATA: local } }) });
+    assert.deepEqual([catalog.zcode().models.map((model) => [model.id, model.origins]), catalog.zcode().source.path, catalog.zcode().error], [[['glm-5.4', ['智谱 Coding Plan']]], zcodeBuiltin, null]);
+    assert.deepEqual([catalog.antigravity().models.map((model) => model.id), catalog.antigravity().source.path, catalog.antigravity().error], [['gemini-4-hydrogen-high'], bin, null], '程序文件里不存在的 id（claude-opus-5-5-max）不列');
+    // 安装目录不存在时如实为空，不报错
+    const empty = createModelCatalog({ home, locator: createLocator({ home, platform: 'win32', env: {} }) });
+    assert.deepEqual([empty.zcode(), empty.antigravity()], [{ source: null, error: null, models: [] }, { source: null, error: null, models: [] }]);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

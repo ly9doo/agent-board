@@ -17,8 +17,8 @@ agent-board/
 ├── memory-config.mjs     # 记忆配置：路径白名单、状态检测、标记块幂等替换、标准模板
 ├── setup-wizard.mjs      # 新机器向导：环境扫描、主 Agent 推荐、各 Agent 可用的模型与分工建议（只读）
 ├── model-catalog.mjs     # 各 Agent 自带的模型目录：Codex 客户端缓存的清单、ZCode 与 Antigravity 应用包内置的清单（只读，只取模型名一类元数据）
-├── locate.mjs            # 可执行文件定位：各端的命令行入口与 Node（只做存在性检查，不执行任何命令）
-├── skills-installer.mjs  # Antigravity 技能包：共享记忆规则、同步技能与派发技能的生成、检测与安装
+├── locate.mjs            # 可执行文件定位：各端的命令行入口与 Node（只做存在性检查，不执行任何命令；macOS 找应用包，Windows 找安装目录）
+├── skills-installer.mjs  # Antigravity 技能包：共享记忆规则、同步技能与派发技能的生成、检测与安装（派发脚本有 bash 与 PowerShell 两版）
 ├── start.sh              # 启动 / 后台托管 / 状态查看 / 平滑重启
 ├── README.md
 ├── test/                 # 模块自测：node --test test/
@@ -93,9 +93,9 @@ node server.mjs
 
 | 步骤 | 做什么 | 依据（全部只读） |
 | :--- | :--- | :--- |
-| **1. 环境扫描** | 各端一张卡片：数据目录、桌面应用（仅 macOS）、命令行入口、有没有历史会话；并写明这一端能把任务派给谁、能不能被派发 | 目录与文件的存在性检查。可执行文件按「环境变量指定 → 应用包内置 → 用户目录 → `PATH`」查找，找不到如实显示「未找到」 |
+| **1. 环境扫描** | 各端一张卡片：数据目录、桌面应用（仅 macOS）、命令行入口、有没有历史会话；并写明这一端能把任务派给谁、能不能被派发；装了但找不到命令行的端，卡片下方写明怎么让它能被找到（按这台机器的平台：装在哪、用哪个环境变量指定） | 目录与文件的存在性检查。可执行文件按「环境变量指定 → 应用包内置 → 用户目录 → `PATH`」查找（Windows 上 Codex 在 `PATH` 之后还补查 npm 全局目录与 WinGet 的 Links 目录），找不到如实显示「未找到」 |
 | **2. 选择主 Agent** | 推荐一个主 Agent 并列出理由，也可以自己选；点「保存为主 Agent」生效，随时可改 | 上一步的结果：能不能派发、可派发的对象有几个、用过没有、有没有桌面应用。只有 Antigravity 有派发技能包，所以通常推荐它 |
-| **3. 模型与分工** | 顶部徽章显示「使用默认推荐」或「已自定义分工（N 项）」。四张任务步骤卡片：①理解需求 · 拆分任务 · 验收结果 · 写回共享记忆——锁定给主 Agent（虚线卡片，不可调配）；②实现类任务；③查问题 · 解决 bug；④只读排查 · 代码评审——后三步各有「执行 Agent / 使用模型 / 推理强度」三个下拉，可按任务调配：执行 Agent 可选主 Agent 亲自执行或可被派发的目标（不可用的端显示原因），模型随所选端联动（近期用过的带速度 / 次数 / 强度元数据，目录里没有的单独标注），推理强度只在模型有多个档位时出现。改完点「保存分工配置」；与默认推荐不同的步骤标「已调配」并可单独「恢复默认」 | 各 Agent 自带的模型目录，加上本机日志里出现过的模型元数据：模型名、推理强度、次数、速度、最近使用时间（见下方「模型清单是怎么来的」）；默认推荐按固定规则计算并写明依据 |
+| **3. 模型与分工** | 顶部徽章显示「使用默认推荐」或「已自定义分工（N 项）」。四张任务步骤卡片：①理解需求 · 拆分任务 · 验收结果 · 写回共享记忆——锁定给主 Agent（虚线卡片，不可调配）；②实现类任务；③查问题 · 解决 bug；④只读排查 · 代码评审——后三步各有「执行 Agent / 使用模型 / 推理强度」三个下拉，可按任务调配：执行 Agent 可选主 Agent 亲自执行或可被派发的目标（不可选的原因分三种写明：主 Agent 本身没有派发技能、本机没有可派发的对象、这一端的命令行不可用，后两种附「怎么让命令行能被找到」的办法），模型随所选端联动（近期用过的带速度 / 次数 / 强度元数据，目录里没有的单独标注），推理强度只在模型有多个档位时出现。改完点「保存分工配置」；与默认推荐不同的步骤标「已调配」并可单独「恢复默认」 | 各 Agent 自带的模型目录，加上本机日志里出现过的模型元数据：模型名、推理强度、次数、速度、最近使用时间（见下方「模型清单是怎么来的」）；默认推荐按固定规则计算并写明依据 |
 | **4. 建立共享记忆** | 检测记忆目录（默认 `~/.ai-memory`：`MEMORY.md` + `projects/`）是否就绪，缺了点「初始化标准模板」；也可以改成主目录内的其它目录 | 目录存在性 |
 | **5. Agent 接入** | 四张卡片（Antigravity、Codex、ZCode、Claude Code）同一种样式：状态 → 生效的文件 → 需要你做的事。按钮只有四种：写入约定 / 追加托管块 / 更新托管块 / 更新规则文件。Claude Code 只在这一步接入约定：全局指令文件是 `~/.claude/CLAUDE.md`，没有这个文件时显示「未接入」；它不能选作主 Agent，也不参与分工与派发，看板不监控它的会话。卡片下方的「首页展示」用来勾选哪些 Agent 在首页占一栏（至少留一个）：只改看板自己的 `config.json`，点「保存首页展示」即生效，不需要确认 | 指令文件里有没有约定、托管块与当前模板是否一致；Antigravity 另看技能包里的规则文件；Claude Code 只看 `~/.claude/CLAUDE.md` 这一个文件，`~/.claude` 下的其它文件不读 |
 | **6. 安装技能包（可选）** | 把共享记忆规则、同步技能、Codex / ZCode 派发技能装进 Antigravity 的插件目录，让主 Agent 能把任务直接派给其它两端的命令行 | 技能包里的文件与模板比对；派发脚本要用的 Codex / ZCode 命令行与 Node 是否找得到 |
@@ -119,8 +119,8 @@ node server.mjs
 | 自带目录 | 读什么 | 取什么 | 口径 |
 | :--- | :--- | :--- | :--- |
 | Codex | `~/.codex/models_cache.json`（Codex 客户端从服务端拉取后缓存的模型清单） | 模型名、显示名、默认与可选的推理强度档位、上下文窗口、优先级；清单的更新时间一并显示 | 标记为隐藏的不列出；文件里其余字段（含账号标识）解析后即丢弃，不输出 |
-| ZCode | ZCode 应用包内置的提供方模板清单（`ZCode.app/Contents/Resources/config/provider/zcode-builtin.json`） | 模型名、提供它的模板名、清单版本 | 这是安装包自带的全量清单，不是你在 ZCode 里实际配置的提供方——那份配置含凭据，看板不读；清单里停用的不列出 |
-| Antigravity | 没有清单文件：从应用包的程序文件（`Contents/Resources/bin/language_server`）里取「模型显示名（档位）」，按命名规则推出模型名 | 模型名、档位 | 分段读取，每次只在内存里放一小段；程序文件里确实存在这个模型名才列出。应用包找不到时只列近期用过的模型 |
+| ZCode | ZCode 应用包内置的提供方模板清单（macOS：`ZCode.app/Contents/Resources/config/provider/zcode-builtin.json`；Windows：安装目录下的 `resources\config\provider\zcode-builtin.json`） | 模型名、提供它的模板名、清单版本 | 这是安装包自带的全量清单，不是你在 ZCode 里实际配置的提供方——那份配置含凭据，看板不读；清单里停用的不列出 |
+| Antigravity | 没有清单文件：从应用包的程序文件（macOS：`Contents/Resources/bin/language_server`；Windows：安装目录下的 `resources\bin\language_server.exe`）里取「模型显示名（档位）」，按命名规则推出模型名 | 模型名、档位 | 分段读取，每次只在内存里放一小段；程序文件里确实存在这个模型名才列出。应用包找不到时只列近期用过的模型 |
 
 看板不读取任何模型或凭据配置（见「安全模型」），所以目录里有某个模型，不等于当前账号一定能用，以各 Agent 自己的界面为准。你自己添加的提供方（例如中转）的模型不在自带目录里，用过之后才会出现。
 
@@ -272,9 +272,9 @@ node server.mjs
 | `AGENT_BOARD_ACTIVE_WINDOW_MS` | `120000` | 判定「运行中」的写入时间窗（≥1000，毫秒） |
 | `AGENT_BOARD_ZCODE_LIMIT` / `AGENT_BOARD_CODEX_LIMIT` / `AGENT_BOARD_ANTIGRAVITY_LIMIT` | `10 / 8 / 8` | 每栏最多展示的卡片数（统计数字仍按全部记录计算） |
 | `AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS` | `300000` | 被派发的 ZCode CLI 启动后多久之内算「刚启动」（显示为运行中）；超过后仍没有模型调用记录的改判为空闲（10000–1800000，毫秒） |
-| `AGENT_BOARD_NODE` | 未设置 | 运行 ZCode 命令行要用的 Node（`start.sh`、环境扫描与派发技能包共用）。不设置时依次找 `~/.local/bin/node`、`PATH` 上的 `node` |
-| `CODEX_BIN` | 未设置 | Codex 命令行（环境扫描与派发技能包使用）。不设置时先找 ChatGPT.app 内置的那份，再找 `PATH` 上的 `codex` |
-| `AGENT_BOARD_ZCODE_APP` | 未设置 | ZCode 桌面应用的位置（命令行入口在它的 `Contents/Resources/glm/zcode.cjs`）。不设置时在 `/Applications`、`~/Applications` 下找 `ZCode.app` |
+| `AGENT_BOARD_NODE` | 未设置 | 运行 ZCode 命令行要用的 Node（`start.sh`、环境扫描与派发技能包共用）。不设置时依次找 `~/.local/bin/node`、`PATH` 上的 `node`（Windows 上没有扩展名的文件执行不了，只找 `PATH` 上的 `node.exe` / `.cmd` / `.bat`） |
+| `CODEX_BIN` | 未设置 | Codex 命令行（环境扫描与派发技能包使用）。不设置时 macOS 先找 ChatGPT.app 内置的那份，再找 `PATH` 上的 `codex`；Windows 先找 `PATH` 上的 `codex`（`.exe` / `.cmd` / `.bat`），再找 npm 全局目录（`%APPDATA%\npm`）与 WinGet 的 Links 目录（`%LOCALAPPDATA%\Microsoft\WinGet\Links`）。Codex 桌面版（商店应用）自带的引擎不是独立安装的命令行，不在自动查找范围内，需要时用这个变量指定 |
+| `AGENT_BOARD_ZCODE_APP` | 未设置 | ZCode 桌面应用的位置。macOS 指 `ZCode.app`（命令行入口在它的 `Contents/Resources/glm/zcode.cjs`），不设置时在 `/Applications`、`~/Applications` 下找；Windows 指安装根目录（含 `resources\` 的那一层，入口在 `resources\glm\zcode.cjs`），不设置时在 `%LOCALAPPDATA%\Programs\ZCode`、`%ProgramFiles%\ZCode` 下找 |
 | `AGENT_BOARD_LAUNCHD_LABEL` | `com.local.agent-board` | 仅 `start.sh` 使用：LaunchAgent 的服务名与 plist 文件名（沙箱测试时用来区分，平时不用改） |
 | `AGENT_BOARD_MANAGED` | 未设置 | 由 `--install-launchd` 写进 plist，标记进程由 launchd 托管；此时「重启」= 退出后由 launchd 拉起。不需要手动设置 |
 
@@ -321,7 +321,13 @@ node server.mjs
   - 看板升级前安装的派发技能包不读偏好文件：面板会提示，在「6. 安装技能包」里勾选「覆盖已有自定义文件」重新安装后才生效。
   - Antigravity 日志里不带推理强度字段，面板上的强度取自模型名后缀（`-high`、`-medium` 等），并标注「取自模型名」；日志格式变了会取不到，届时只显示次数。
   - 可用模型的速度只在日志里带耗时时才有；没有任何速度数据时，分工按用得多不多排序。
-  - 应用包查找只针对 macOS（`/Applications`、`~/Applications`）。Windows / Linux 上「桌面应用」一栏显示「此系统不检测」，派发技能包生成的是 bash 脚本，还没有在这两类系统上验证过。
+  - 应用包查找：macOS 在 `/Applications`、`~/Applications` 下找应用包，Windows 在 `%LOCALAPPDATA%\Programs`、`%ProgramFiles%` 下找安装目录（ZCode 与 Antigravity 的内置模型清单也从安装目录里读）；「桌面应用」一栏只对 macOS 检测，Windows / Linux 显示「此系统不检测」。Linux 上派发技能包生成的是 bash 脚本，还没有验证过。
+  - **Windows 上的派发用 PowerShell 脚本**：技能包里带 bash（macOS / Linux）与 PowerShell（`codex-dispatch.ps1` / `zcode-dispatch.ps1`，仅 Windows 安装）两版派发脚本，子命令、参数与取值优先级相同，都不依赖 python3。Windows 版只用假的 `codex` / `node` 桩做过测试，**真实的 Antigravity → Codex / ZCode 派发还没有在 Windows 上跑过**。与 bash 版的几点差异：
+    - 经 `powershell -NoProfile -ExecutionPolicy Bypass -File` 调用时不要传单独的 `-`（宿主不接受这个参数），省略提示词即从标准输入读取；提示词含中文时建议作为参数传入——Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码。
+    - ZCode 派发不建软链接（Windows 上要管理员权限）：`zcode.cjs` 按入口文件的真实路径找不到内置提供方模板，脚本改为启动前设置 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 指向安装目录内置的模板；用户自己的提供方配置仍由 ZCode 自己读取，脚本不读也不传。
+    - 提示词是经参数传给 `zcode.cjs` 的，Windows 命令行有约 32K 字符的上限，超过时脚本直接报错。
+    - Antigravity 在 Windows 上用 PowerShell 执行命令（依据是其程序文件里只有 `powershell.exe` / `pwsh.exe` / `COMSPEC` 的字符串、没有 bash；没有在真实派发中验证）。
+    - 派发技能在 Windows 上能否被 Antigravity 读到插件目录 `~/.gemini/config/plugins`：这个目录是 Antigravity 自己在首次运行时创建的，与 macOS 相同，但没有验证它是否加载了其中的技能。
   - 派发技能包只有 Antigravity 能装；Codex 与 ZCode 只靠全局指令文件遵循共享记忆。
   - 刚启动或重启后，今天的使用次数与速度要等用量采集读完当天日志才补全，期间页面会提示「用量登记还在读取」。
 - **「刚启动」占位卡片靠进程名识别**：ZCode CLI 一启动会把进程名改成 `zcode-cli`（旧版不改名的按入口脚本名识别）。被派发的 CLI 会话因此能在约 2 秒内出现在看板上，不用等第一条模型调用结束；卡片上写明「CLI 进程已启动，等待第一条模型调用记录」。ZCode 桌面端自己托管的会话、以及用别的方式启动的进程不在识别范围内，仍要等日志里出现记录。

@@ -408,8 +408,10 @@ test('向导：输出里只有元数据——不带数据目录里的文件名�
   writeFile(path.join(home, '.codex', 'other-config.toml'), 'token = "SHOULD-NOT-LEAK-9c1d"');
   const text = JSON.stringify(wizard.inspect({ skills: skillsReady }));
   assert.equal(/SHOULD-NOT-LEAK|SECRET-SESSION-NAME/.test(text), false);
-  assert.equal(text.includes(path.join(home, '.zcode', 'v2', 'other-config.json')), false);
-  assert.ok(text.includes(path.join(home, '.zcode')), '数据目录的路径要给出来');
+  // 输出是 JSON：路径里的反斜杠在 Windows 上会被转义，按 JSON 里的写法比对
+  const jsonText = (value) => JSON.stringify(value).slice(1, -1);
+  assert.equal(text.includes(jsonText(path.join(home, '.zcode', 'v2', 'other-config.json'))), false);
+  assert.ok(text.includes(jsonText(path.join(home, '.zcode'))), '数据目录的路径要给出来');
 });
 
 test('向导 + 记忆配置中心：选过的主 Agent 重新打开还在，向导按它算分工', () => {
@@ -497,9 +499,9 @@ test('向导：保存了 dispatchPlan 时按任务套用并标记 customized；�
   assert.equal(dgRows.implement.canChangeAgent, false);
   assert.match(dgRows.implement.why, /已保存的调配（这一步给 ZCode）当前不可用：当前主 Agent Codex 无派发技能，派不出去，先按默认推荐执行/);
   assert.deepEqual(downgraded.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
-    ['antigravity', false, '当前主 Agent 无派发技能'],
-    ['codex', false, '主 Agent 无派发技能，由它自己执行'],
-    ['zcode', false, '当前主 Agent 无派发技能'],
+    ['antigravity', false, '当前主 Agent Codex 本身没有派发技能，派不出去'],
+    ['codex', false, '这个 Agent 本身没有派发技能，任务由它自己执行'],
+    ['zcode', false, '当前主 Agent Codex 本身没有派发技能，派不出去'],
   ]);
 
   // 主 Agent 是 Antigravity 但 ZCode 没装（命令行不可用）：回退并写明该端命令行不可用（换个干净 home，避免上面装过的 ZCode 还在）
@@ -510,4 +512,84 @@ test('向导：保存了 dispatchPlan 时按任务套用并标记 customized；�
   const goneRows = Object.fromEntries(gone.wizard.inspect({ skills: skillsReady }).plan.dispatch.map((row) => [row.id, row]));
   assert.deepEqual([goneRows.implement.agentKey, goneRows.implement.customized], ['codex', false]);
   assert.match(goneRows.implement.why, /已保存的调配（这一步给 ZCode）当前不可用：ZCode 的命令行现在不可用，先按默认推荐执行/);
+});
+
+test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没有派发技能 / 没有可派发的对象 / 某个目标命令行不可用；找不到命令行时给出办法', () => {
+  const optionsOf = (info) => info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, option.cliHelp]);
+  const optionsBrief = (info) => info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, Boolean(option.cliHelp)]);
+
+  // ① 主 Agent 是 ZCode：它本身没有派发技能，其它端的命令行可不可用都派不出去
+  const skilled = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'zcode' });
+  installAntigravity(skilled.paths);
+  installCodexBundle(skilled.apps);
+  installZcodeBundle(skilled.apps);
+  let info = skilled.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(optionsOf(info), [
+    ['antigravity', false, '当前主 Agent ZCode 本身没有派发技能，派不出去', null],
+    ['codex', false, '当前主 Agent ZCode 本身没有派发技能，派不出去', null],
+    ['zcode', false, '这个 Agent 本身没有派发技能，任务由它自己执行', null],
+  ]);
+  assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-skill', '当前主 Agent ZCode 本身没有派发技能，任务由它自己执行；仍可调配它用的模型；把主 Agent 换成 Antigravity 就能把任务派出去']);
+  assert.deepEqual(info.cliHints, {}, '命令行都找得到时不给提示');
+
+  // ② 主 Agent 是 Antigravity（支持派发），但其它端装过却找不到命令行：没有可派发的对象，并写明怎么让命令行能被找到
+  const bare = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'antigravity' });
+  installAntigravity(bare.paths);
+  installCodexHistory(bare.paths);
+  installZcodeHistory(bare.paths);
+  info = bare.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(optionsBrief(info), [
+    ['antigravity', false, '支持派发，但本机没有可派发的对象，任务由它自己执行', false],
+    ['codex', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+    ['zcode', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+  ]);
+  assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-targets', 'Antigravity 支持派发，但本机没有可派发的对象（其它 Agent 未安装或命令行不可用），任务由它自己执行；仍可调配它用的模型；让命令行能被找到的办法见「1. 环境扫描」各端卡片下方的提示']);
+  assert.deepEqual(Object.keys(info.cliHints), ['codex', 'zcode']);
+  assert.match(info.cliHints.codex, /CODEX_BIN/);
+  assert.match(info.cliHints.zcode, /AGENT_BOARD_ZCODE_APP/);
+  assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
+
+  // ③ 主 Agent 能派发，Codex 的命令行可用、ZCode 的不可用：只有 ZCode 不可选，原因是它自己的命令行
+  const partial = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'antigravity' });
+  installAntigravity(partial.paths);
+  installCodexBundle(partial.apps);
+  installZcodeHistory(partial.paths);
+  info = partial.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(optionsOf(info), [
+    ['antigravity', true, null, null],
+    ['codex', true, null, null],
+    ['zcode', false, '命令行不可用', '让看板找到 ZCode 命令行：安装 ZCode 桌面版（/Applications 或 ~/Applications 下的 ZCode.app），或把环境变量 AGENT_BOARD_ZCODE_APP 设成 ZCode.app 的路径；设置后重启看板'],
+  ]);
+  assert.equal(info.dispatchBlocked, null, '能派发时没有整段的说明');
+  assert.deepEqual(info.cliHints, { zcode: info.agentOptions[2].cliHelp });
+});
+
+test('向导（Windows）：ZCode 的入口在安装根目录下、Codex 认 PATH 上的 .cmd；找不到时按 Windows 的查找规则提示', () => {
+  const local = path.join(tempDir('agent-board-wizard-'), 'Local');
+  // PATH 上的 codex.cmd 与 %LOCALAPPDATA%\Programs\ZCode 下的入口：两端都可被派发
+  const win = build({ home: tempDir('agent-board-wizard-'), platform: 'win32', primaryAgent: 'antigravity', env: { PATH: path.join(local, 'bin'), LOCALAPPDATA: local } });
+  installAntigravity(win.paths);
+  writeFile(path.join(local, 'bin', 'codex.cmd'), '@echo off\n');
+  writeFile(path.join(local, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'), '// stub\n');
+  let info = win.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(info.agents.filter((agent) => agent.cli).map((agent) => [agent.key, agent.canReceiveDispatch, agent.cli.source]), [['codex', true, 'path'], ['zcode', true, 'bundle']]);
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [['antigravity', true, null], ['codex', true, null], ['zcode', true, null]]);
+  assert.equal(info.dispatchBlocked, null);
+
+  // 都找不到（换一个空的 LOCALAPPDATA，上面装的 ZCode 不在里面）：原因是「没有可派发的对象」
+  const emptyLocal = path.join(tempDir('agent-board-wizard-'), 'Local');
+  const empty = build({ home: tempDir('agent-board-wizard-'), platform: 'win32', primaryAgent: 'antigravity', env: { PATH: path.join(emptyLocal, 'no-bin'), LOCALAPPDATA: emptyLocal } });
+  installAntigravity(empty.paths);
+  installCodexHistory(empty.paths);
+  installZcodeHistory(empty.paths);
+  info = empty.wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason, Boolean(option.cliHelp)]), [
+    ['antigravity', false, '支持派发，但本机没有可派发的对象，任务由它自己执行', false],
+    ['codex', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+    ['zcode', false, '当前主 Agent 没有可派发的对象：这一端的命令行不可用', true],
+  ]);
+  assert.equal(info.dispatchBlocked.kind, 'no-targets');
+  assert.match(info.cliHints.codex, /%APPDATA%\\npm/);
+  assert.match(info.cliHints.codex, /%LOCALAPPDATA%\\Microsoft\\WinGet\\Links/);
+  assert.match(info.cliHints.zcode, /%LOCALAPPDATA%\\Programs\\ZCode/);
 });
