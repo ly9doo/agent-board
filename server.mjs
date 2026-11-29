@@ -952,10 +952,11 @@ function collectZCode() {
     let basis = ZCODE_BASIS[status];
     if (status !== 'running' && run && !run.closed) {
       const pendingCompact = run.lastSource === 'compact';
-      // 任务索引在一轮结束时写入：它的更新时间晚于最后一条记录，说明这一轮确实结束了
-      const endedByIndex = !pendingCompact && indexUpdatedAt + 250 >= run.lastAt;
+      // 任务索引帮不上忙（2026-11-29 实测）：一轮进行中 task_status 仍是 completed，updated_at 只在每次模型调用结束
+      // 和工具执行期间更新，都说明不了这一轮有没有结束。只看日志：模型还在请求工具调用、且超时之内有过记录，就算运行中。
+      // 在工具执行途中点停止不会留下结束记录，这种卡片会显示运行中直到超时
       const limit = pendingCompact ? ZCODE_COMPACT_PENDING_MS : ZCODE_RUN_STALE_MS;
-      if (!endedByIndex && stamp - run.lastAt <= limit) {
+      if (stamp - run.lastAt <= limit) {
         status = 'running';
         basis = pendingCompact ? '上下文刚压缩，等待续跑的模型回复（任务索引未标记运行中）' : '模型持续请求工具调用，轮次进行中（任务索引未标记运行中）';
       }
