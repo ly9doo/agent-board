@@ -209,6 +209,27 @@ export function createUsageCollector({ paths, readRange, statSafe, readdirSafe, 
     };
   }
   let state = fresh(0);
+  // 用过的模型登记簿：跨天不清空（上面的 state 每天从头统计），供「记忆配置」里的模型分工建议使用
+  const registry = new Map();
+
+  function noteRegistry(model, atMs, output, ms) {
+    const key = `${model.agent}\u0000${model.id}`;
+    let entry = registry.get(key);
+    if (!entry) {
+      entry = { agent: model.agent, id: model.id, provider: null, effort: null, calls: 0, output: 0, firstAtMs: atMs, lastAtMs: 0, durations: [] };
+      registry.set(key, entry);
+    }
+    entry.provider = model.provider ?? entry.provider;
+    entry.effort = model.effort ?? entry.effort;
+    entry.calls += 1;
+    entry.output += output;
+    entry.firstAtMs = Math.min(entry.firstAtMs, atMs);
+    entry.lastAtMs = Math.max(entry.lastAtMs, atMs);
+    if (ms > 0) {
+      entry.durations.push(ms);
+      if (entry.durations.length > 200) entry.durations.shift();
+    }
+  }
 
   /** 跨天（或首次调用）：今日统计从头再来。 */
   function rollover(t) {
@@ -236,6 +257,7 @@ export function createUsageCollector({ paths, readRange, statSafe, readdirSafe, 
   /** 记下一次调用：最近半小时内的调用进入速度样本与每分钟产出。 */
   function noteCall(model, { atMs, output, ms }, t) {
     model.lastAtMs = Math.max(model.lastAtMs, atMs);
+    noteRegistry(model, atMs, output, num(ms));
     if (t - atMs > RATE_WINDOW_MIN * MINUTE || output <= 0) return;
     const minute = Math.floor(atMs / MINUTE) * MINUTE;
     model.perMin.set(minute, (model.perMin.get(minute) ?? 0) + output);
@@ -859,7 +881,21 @@ export function createUsageCollector({ paths, readRange, statSafe, readdirSafe, 
 
   function reset() {
     state = fresh(now());
+    registry.clear();
   }
 
-  return { collect, reset };
+  /** 登记簿视图：只含模型名、提供方、推理强度、次数、产出与耗时等元数据，按最近使用排序。 */
+  function registryView() {
+    return [...registry.values()].map((entry) => {
+      const sorted = [...entry.durations].sort((a, b) => a - b);
+      const avgMs = sorted.length ? sorted.reduce((sum, ms) => sum + ms, 0) / sorted.length : null;
+      return {
+        agent: entry.agent, id: entry.id, provider: entry.provider, effort: entry.effort,
+        calls: entry.calls, outputTokens: entry.output, firstAtMs: entry.firstAtMs, lastAtMs: entry.lastAtMs,
+        durationSamples: sorted.length, p50DurationMs: sorted.length ? sorted[Math.floor(sorted.length / 2)] : null, avgDurationMs: avgMs,
+      };
+    }).sort((a, b) => b.lastAtMs - a.lastAtMs);
+  }
+
+  return { collect, reset, registryView };
 }

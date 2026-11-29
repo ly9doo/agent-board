@@ -9,11 +9,17 @@
 #   ./start.sh --restart                平滑重启：端口不长时间中断，已打开的页面自动重连
 #   ./start.sh --status                 查看运行方式、进程与待生效的代码更新
 #   AGENT_BOARD_PORT=18800 ./start.sh   换端口
-#   AGENT_BOARD_NODE=/path/to/node ./start.sh   指定 Node 可执行文件
+#   AGENT_BOARD_NODE=/path/to/node ./start.sh   指定 Node 可执行文件（默认依次找 ~/.local/bin/node、PATH 上的 node）
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-NODE_BIN="${AGENT_BOARD_NODE:-/Users/lingyi/.local/bin/node}"
+# Node 的查找顺序与看板里的派发脚本一致：AGENT_BOARD_NODE → 当前用户主目录下的 ~/.local/bin/node → PATH 上的 node
+NODE_BIN="${AGENT_BOARD_NODE:-}"
+if [[ -z "$NODE_BIN" ]]; then
+  if [[ -x "${HOME}/.local/bin/node" ]]; then NODE_BIN="${HOME}/.local/bin/node"
+  else NODE_BIN="$(command -v node || true)"
+  fi
+fi
 PORT="${AGENT_BOARD_PORT:-18765}"
 export AGENT_BOARD_PORT="$PORT"
 URL="http://127.0.0.1:${PORT}"
@@ -44,8 +50,8 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   exit 2
 fi
 
-if [[ ! -x "$NODE_BIN" ]]; then
-  echo "找不到 Node 可执行文件：${NODE_BIN}（用 AGENT_BOARD_NODE 指定）" >&2
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  echo "找不到 Node 可执行文件（需要 v22.13 及以上）：当前找的是「${NODE_BIN:-未找到}」。请把 node 装到 ~/.local/bin/node 或 PATH 上的目录，或用 AGENT_BOARD_NODE 指定" >&2
   exit 1
 fi
 # launchd 里没有当前目录的概念，Node 路径必须是绝对路径
@@ -111,11 +117,19 @@ open_page() {
 # ---- launchd 后台托管 ---------------------------------------------------------
 write_plist() { # $1：输出文件
   local extra="" name value
-  for name in AGENT_BOARD_TICK_MS AGENT_BOARD_ACTIVE_WINDOW_MS AGENT_BOARD_ZCODE_LIMIT AGENT_BOARD_CODEX_LIMIT AGENT_BOARD_ANTIGRAVITY_LIMIT; do
+  for name in AGENT_BOARD_TICK_MS AGENT_BOARD_ACTIVE_WINDOW_MS AGENT_BOARD_ZCODE_LIMIT AGENT_BOARD_CODEX_LIMIT AGENT_BOARD_ANTIGRAVITY_LIMIT AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS; do
     value="${!name:-}"
     [[ -n "$value" ]] || continue
     if ! [[ "$value" =~ ^[0-9]+$ ]]; then echo "${name} 需为整数：$value" >&2; exit 2; fi
     extra+="    <key>${name}</key><string>${value}</string>"$'\n'
+  done
+  # 环境扫描与派发脚本按这几个变量找可执行文件。launchd 里没有当前 shell 的环境：
+  # 启动服务用的 Node 原样带过去，另外两个装了再带，否则托管实例会与前台启动时的检测结果不一致
+  extra+="    <key>AGENT_BOARD_NODE</key><string>$(xml_escape "$NODE_BIN")</string>"$'\n'
+  for name in CODEX_BIN AGENT_BOARD_ZCODE_APP; do
+    value="${!name:-}"
+    [[ -n "$value" ]] || continue
+    extra+="    <key>${name}</key><string>$(xml_escape "$value")</string>"$'\n'
   done
   cat > "$1" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

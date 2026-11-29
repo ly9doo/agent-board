@@ -172,11 +172,126 @@ test('write-projects：按项目 × 文件逐项反馈，不可写的目标跳�
   const mixed = config.apply({ action: 'write-projects', projects: [path.join(home, 'plain'), '/etc', 'proj/../plain'], files: ['agents'] });
   assert.deepEqual(mixed.map((item) => item.outcome), ['skipped', 'skipped', 'skipped']);
   assert.throws(() => config.apply({ action: 'write-projects', projects: [proj], files: ['config.toml'] }), UserError);
-  assert.throws(() => config.apply({ action: 'write-global', target: 'zcode' }), UserError);
+  assert.throws(() => config.apply({ action: 'write-global', target: 'nope' }), UserError);
   assert.throws(() => config.apply({ action: 'format-disk' }), UserError);
 });
 
-test('inspect：三端检测、最近项目，且只输出 setting.json 里的项目路径', () => {
+test('write-global claude：Claude Code 的全局指令文件 ~/.claude/CLAUDE.md，与其它端同一套规则；同目录其它文件不碰，也不检测', () => {
+  const home = sandbox();
+  const { config } = setup(home);
+  assert.deepEqual([config.inspect().targets.claude.state, config.inspect().targets.claude.path], ['absent', path.join(home, '.claude', 'CLAUDE.md')]);
+  assert.deepEqual(config.inspect().agents.claude, { channel: 'file', state: 'absent', upToDate: false, action: 'write', note: null, file: { path: path.join(home, '.claude', 'CLAUDE.md'), exists: false, mtimeMs: null } }, '没装过 = 未接入，按钮是「写入约定」');
+  assert.deepEqual(Object.keys(config.inspect().agents), ['antigravity', 'codex', 'zcode', 'claude']);
+  assert.equal(exists(path.join(home, '.claude')), false);
+  // 目录不存在：连同 ~/.claude 一起创建
+  const [result] = config.apply({ action: 'write-global', target: 'claude' });
+  assert.deepEqual([result.outcome, result.backup, result.file], ['created', null, path.join(home, '.claude', 'CLAUDE.md')]);
+  assert.ok(fs.readFileSync(path.join(home, '.claude', 'CLAUDE.md'), 'utf8').endsWith(`${END_MARK}\n`));
+  assert.deepEqual([config.inspect().agents.claude.state, config.inspect().agents.claude.action], ['managed', null]);
+  assert.equal(config.apply({ action: 'write-global', target: 'claude' })[0].outcome, 'unchanged');
+
+  // 已有手写规则：原文保留、先备份、只追加托管块；同目录其它文件（含凭据）原样不动，内容也不出现在检测结果里
+  const other = sandbox();
+  fs.mkdirSync(path.join(other, '.claude', 'projects'), { recursive: true });
+  fs.writeFileSync(path.join(other, '.claude', 'CLAUDE.md'), '# 我的规则\n\n回答尽量简短。\n');
+  const untouched = JSON.stringify({ token: 'SHOULD-NOT-LEAK' });
+  fs.writeFileSync(path.join(other, '.claude', 'credentials.json'), untouched);
+  const second = setup(other).config;
+  assert.deepEqual([second.inspect().targets.claude.state, second.inspect().targets.claude.action], ['absent', 'write']);
+  assert.equal(second.inspect().agents.claude.file.exists, true);
+  assert.deepEqual(second.apply({ action: 'write-global', target: 'claude' }).map((item) => [item.outcome, item.backup]), [['updated', path.join(other, '.claude', 'CLAUDE.md.bak')]]);
+  const after = fs.readFileSync(path.join(other, '.claude', 'CLAUDE.md'), 'utf8');
+  assert.ok(after.startsWith('# 我的规则\n\n回答尽量简短。\n\n'), '原文原样保留');
+  assert.ok(after.endsWith(`${END_MARK}\n`));
+  assert.equal(fs.readFileSync(path.join(other, '.claude', 'credentials.json'), 'utf8'), untouched);
+  assert.equal(JSON.stringify(second.inspect()).includes('SHOULD-NOT-LEAK'), false);
+  second.apply({ action: 'write-global', target: 'codex' });
+  const blockOf = (file) => { const text = fs.readFileSync(file, 'utf8'); return text.slice(text.indexOf(START_MARK)); };
+  assert.equal(blockOf(path.join(other, '.claude', 'CLAUDE.md')), blockOf(path.join(other, '.codex', 'AGENTS.md')), '各端写入的是同一段约定');
+});
+
+test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字段；顺序无关且去重；全部隐藏与非法值拒绝；坏掉的字段不影响启动', () => {
+  const home = sandbox();
+  const { config, boardDir } = setup(home);
+  assert.deepEqual([config.inspect().hiddenAgents, config.hiddenAgents(), config.inspect().hiddenAgentsError], [[], [], null], '没保存过 = 全部展示');
+  config.apply({ action: 'set-primary-agent', agent: 'codex' });
+  const [result] = config.apply({ action: 'set-hidden-agents', agents: ['codex'] });
+  assert.deepEqual([result.outcome, result.file, result.message], ['updated', path.join(boardDir, 'config.json'), '首页已隐藏 1 个 Agent']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'codex', hiddenAgents: ['codex'] }, '不覆盖主 Agent 等其它字段');
+  assert.deepEqual([config.hiddenAgents(), config.inspect().hiddenAgents], [['codex'], ['codex']]);
+  assert.equal(config.apply({ action: 'set-hidden-agents', agents: ['codex'] })[0].outcome, 'unchanged');
+  assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: ['zcode', 'codex', 'zcode'] }).map((item) => [item.outcome, item.message]), [['updated', '首页已隐藏 2 个 Agent']]);
+  assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode'], '按固定顺序去重');
+  const reloaded = setup(home, boardDir).config;
+  assert.deepEqual([reloaded.hiddenAgents(), reloaded.inspect().hiddenAgentsError, reloaded.inspect().settingsError], [['codex', 'zcode'], null, null], '重新打开还在');
+
+  // 全部隐藏会让首页一列不剩：拒绝，已保存的不受影响。不是数组、首页没有列的 Agent（claude）同样拒绝
+  for (const bad of [['antigravity', 'codex', 'zcode'], 'codex', null, {}, ['claude'], ['nope'], [1], ['codex', '']]) {
+    assert.throws(() => config.apply({ action: 'set-hidden-agents', agents: bad }), UserError, JSON.stringify(bad));
+  }
+  assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode']);
+  // 取消全部隐藏（恢复全部展示）：字段留空数组
+  assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: [] }).map((item) => [item.outcome, item.message]), [['updated', '首页已恢复全部展示']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'codex', hiddenAgents: [] });
+
+  // config.json 里的值坏了：能认的认，认不了的丢掉，不算错误；全部隐藏则回退到全部展示并说明
+  const write = (value) => { fs.writeFileSync(path.join(boardDir, 'config.json'), JSON.stringify({ hiddenAgents: value })); return setup(home, boardDir).config.inspect(); };
+  const lenient = write(['codex', 'nope', 'claude', 5, 'codex']);
+  assert.deepEqual([lenient.hiddenAgents, lenient.hiddenAgentsError, lenient.settingsError], [['codex'], null, null]);
+  assert.deepEqual(write('codex').hiddenAgents, []);
+  const allHidden = write(['antigravity', 'codex', 'zcode']);
+  assert.deepEqual([allHidden.hiddenAgents, allHidden.settingsError], [[], null]);
+  assert.match(allHidden.hiddenAgentsError, /已回退到全部展示/);
+});
+
+test('write-global zcode：与 Codex 同一套规则——保留原文、先备份、只动托管块；同目录其它文件不碰', () => {
+  const home = sandbox();
+  fs.mkdirSync(path.join(home, '.zcode', 'v2'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.zcode', 'AGENTS.md'), '# 全局规则\n\n完成后把进展写进交接日志。\n');
+  const untouched = JSON.stringify({ apiKey: 'SHOULD-NOT-LEAK' });
+  fs.writeFileSync(path.join(home, '.zcode', 'v2', 'other-config.json'), untouched);
+  const { config } = setup(home);
+  assert.deepEqual([config.inspect().targets.zcode.global.state, config.inspect().agents.zcode.action], ['absent', 'write'], '没提到共享记忆的文件按「写入约定」处理');
+  const [result] = config.apply({ action: 'write-global', target: 'zcode' });
+  assert.deepEqual([result.outcome, result.backup], ['updated', path.join(home, '.zcode', 'AGENTS.md.bak')]);
+  const after = fs.readFileSync(path.join(home, '.zcode', 'AGENTS.md'), 'utf8');
+  assert.ok(after.startsWith('# 全局规则\n\n完成后把进展写进交接日志。\n'), '原文原样保留');
+  assert.ok(after.includes(`${path.join(home, '.ai-memory')}/MEMORY.md`), '约定里的路径来自真实主目录');
+  assert.ok(after.endsWith(`${END_MARK}\n`));
+  assert.equal(fs.readFileSync(path.join(home, '.zcode', 'v2', 'other-config.json'), 'utf8'), untouched);
+  assert.equal(JSON.stringify(config.inspect()).includes('SHOULD-NOT-LEAK'), false);
+  assert.deepEqual([config.inspect().agents.zcode.state, config.inspect().agents.zcode.action, config.inspect().agents.zcode.channel], ['managed', null, 'file']);
+  // 各端写入的是同一段约定
+  config.apply({ action: 'write-global', target: 'codex' });
+  const block = (file) => fs.readFileSync(file, 'utf8').slice(fs.readFileSync(file, 'utf8').indexOf(START_MARK));
+  assert.equal(block(path.join(home, '.zcode', 'AGENTS.md')), block(path.join(home, '.codex', 'AGENTS.md')));
+});
+
+test('set-primary-agent：保存到 config.json 且不覆盖记忆目录；非法值拒绝；缺省字段不算错误', () => {
+  const home = sandbox();
+  const { config, boardDir } = setup(home);
+  assert.equal(config.inspect().primaryAgent, null);
+  const [result] = config.apply({ action: 'set-primary-agent', agent: 'antigravity' });
+  assert.deepEqual([result.outcome, config.inspect().primaryAgent], ['updated', 'antigravity']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'antigravity' });
+  const custom = path.join(home, 'mem');
+  config.apply({ action: 'set-memory-dir', dir: custom });
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'antigravity', memoryDir: custom });
+  config.apply({ action: 'set-primary-agent', agent: 'zcode' });
+  assert.equal(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')).memoryDir, custom, '改主 Agent 不覆盖记忆目录');
+  assert.equal(config.apply({ action: 'set-primary-agent', agent: 'zcode' })[0].outcome, 'unchanged');
+  assert.throws(() => config.apply({ action: 'set-primary-agent', agent: 'claude' }), UserError);
+  // 重新加载：两个字段都还在
+  const second = setup(home, boardDir);
+  assert.deepEqual([second.config.inspect().settingsError, second.config.inspect().primaryAgent, second.config.inspect().memoryDir], [null, 'zcode', custom]);
+  // 只写了 primaryAgent 的 config.json（新机器先选主 Agent、还没建记忆目录）：记忆目录回落到默认值，不报错
+  const freshBoard = tempDir('agent-board-board-');
+  fs.writeFileSync(path.join(freshBoard, 'config.json'), JSON.stringify({ primaryAgent: 'codex' }));
+  const third = setup(home, freshBoard).config.inspect();
+  assert.deepEqual([third.settingsError, third.primaryAgent, third.memoryDir, third.isDefault], [null, 'codex', path.join(home, '.ai-memory'), true]);
+});
+
+test('inspect：各端检测、最近项目，且只输出 setting.json 里的项目路径', () => {
   const home = sandbox();
   fs.mkdirSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'rules'), { recursive: true });
   fs.writeFileSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'), '读取 /Users/x/.ai-memory/MEMORY.md');
@@ -221,4 +336,132 @@ test('set-memory-dir：保存到 config.json、通知缓存失效；越界路径
   const fallback = setup(home, boardDir).config;
   assert.deepEqual([fallback.memoryDir(), fallback.inspect().isDefault], [path.join(home, '.ai-memory'), true]);
   assert.match(fallback.inspect().settingsError, /无效/);
+});
+
+test('set-dispatch-models：整份保存到 config.json、不覆盖其它字段；非法值整份拒绝；坏掉的字段不影响启动', () => {
+  const home = sandbox();
+  const { config, boardDir } = setup(home);
+  assert.deepEqual([config.inspect().dispatchModels, config.dispatchModels()], [{}, {}], '没保存过就是空对象');
+  config.apply({ action: 'set-primary-agent', agent: 'antigravity' });
+  const results = config.apply({ action: 'set-dispatch-models', models: { codex: ['gpt-6.1-sol', 'gpt-5.6-sol', 'gpt-6.1-sol'], antigravity: [], zcode: ['glm-5.4'] } });
+  // 派发技能包没装：只有保存到 config.json 这一条
+  assert.deepEqual(results.map((item) => [item.outcome, item.file, item.message]), [['updated', path.join(boardDir, 'config.json'), '已保存派发偏好']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), {
+    primaryAgent: 'antigravity', dispatchModels: { codex: ['gpt-6.1-sol', 'gpt-5.6-sol'], zcode: ['glm-5.4'] },
+  }, '按顺序去重，空清单不写，其它字段保留');
+  assert.deepEqual(config.inspect().dispatchModels, { codex: ['gpt-6.1-sol', 'gpt-5.6-sol'], zcode: ['glm-5.4'] });
+  assert.equal(config.apply({ action: 'set-dispatch-models', models: { zcode: ['glm-5.4'], codex: ['gpt-6.1-sol', 'gpt-5.6-sol'] } })[0].outcome, 'unchanged', '键的顺序不同也算没变');
+  const reloaded = setup(home, boardDir).config;
+  assert.deepEqual([reloaded.inspect().settingsError, reloaded.dispatchModels()], [null, { codex: ['gpt-6.1-sol', 'gpt-5.6-sol'], zcode: ['glm-5.4'] }], '重新打开还在');
+
+  // 非法值：整份拒绝（未知端、不是数组、模型名带空白 / 像参数 / 为空 / 不是字符串、超过上限），已保存的不受影响
+  for (const bad of [null, [], 'gpt', { claude: ['m'] }, { codex: 'gpt' }, { codex: ['gpt x'] }, { codex: ['-m'] }, { codex: [''] }, { codex: [1] }, { codex: Array.from({ length: 13 }, (_, index) => `m-${index}`) }]) {
+    assert.throws(() => config.apply({ action: 'set-dispatch-models', models: bad }), UserError, JSON.stringify(bad));
+  }
+  assert.deepEqual(config.dispatchModels(), { codex: ['gpt-6.1-sol', 'gpt-5.6-sol'], zcode: ['glm-5.4'] });
+
+  // config.json 里的派发偏好坏了：能认的认，认不了的丢掉，不算错误
+  fs.writeFileSync(path.join(boardDir, 'config.json'), JSON.stringify({ primaryAgent: 'codex', dispatchModels: { codex: 'nope', zcode: ['glm-5.4', 5, 'glm-5.4', 'has space'], claude: ['x'] } }));
+  const lenient = setup(home, boardDir).config;
+  assert.deepEqual([lenient.inspect().settingsError, lenient.dispatchModels()], [null, { zcode: ['glm-5.4'] }]);
+});
+
+test('set-dispatch-models：装了派发技能包时，偏好镜像进对应的包里；重新安装后也在', () => {
+  const home = sandbox();
+  const { config } = setup(home);
+  config.apply({ action: 'install-skills', items: ['delegate-to-codex', 'delegate-to-zcode'] });
+  const results = config.apply({ action: 'set-dispatch-models', models: { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-6.1-sol'], zcode: ['glm-5.4'] } });
+  const prefFile = (agent) => path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', `delegate-to-${agent}`, 'scripts', 'dispatch-models.json');
+  assert.deepEqual(results.map((item) => [item.outcome, item.agent ?? null, item.rel ?? null]), [
+    ['updated', null, null],
+    ['created', 'codex', 'skills/delegate-to-codex/scripts/dispatch-models.json'],
+    ['created', 'zcode', 'skills/delegate-to-zcode/scripts/dispatch-models.json'],
+  ]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(prefFile('codex'), 'utf8')), {
+    maintainedBy: 'agent-board', agent: 'codex', models: ['gpt-6.1-sol'], note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；models 里第一个是默认模型，其余是备选',
+  }, '每个包里只有自己这一端的模型名');
+  assert.deepEqual(JSON.parse(fs.readFileSync(prefFile('zcode'), 'utf8')).models, ['glm-5.4']);
+  assert.deepEqual(config.inspect().skills.items.filter((item) => item.preferenceFile).map((item) => [item.id, item.preferenceFile.exists, item.preferenceFile.owned, item.preferenceFile.used]), [
+    ['delegate-to-codex', true, true, true],
+    ['delegate-to-zcode', true, true, true],
+  ]);
+  assert.deepEqual(config.apply({ action: 'set-dispatch-models', models: { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-6.1-sol'], zcode: ['glm-5.4'] } }).map((item) => item.outcome), ['unchanged', 'unchanged', 'unchanged']);
+  // 先装技能包、后保存偏好：装的时候没有偏好不凭空建文件；保存后镜像进去
+  const second = sandbox();
+  const secondConfig = setup(second).config;
+  secondConfig.apply({ action: 'install-skills', items: ['delegate-to-codex'] });
+  assert.equal(exists(path.join(second, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-codex', 'scripts', 'dispatch-models.json')), false);
+  assert.deepEqual(secondConfig.apply({ action: 'set-dispatch-models', models: { codex: ['gpt-5.6-sol'] } }).map((item) => [item.outcome, item.agent ?? null]), [['updated', null], ['created', 'codex']]);
+});
+
+test('set-dispatch-plan：整份保存到 config.json、不覆盖其它字段；非法值整份拒绝；坏掉的字段不影响启动', () => {
+  const home = sandbox();
+  const { config, boardDir } = setup(home);
+  assert.deepEqual([config.inspect().dispatchPlan, config.dispatchPlan()], [{}, {}], '没保存过就是空对象');
+  config.apply({ action: 'set-primary-agent', agent: 'antigravity' });
+  // 没装技能包：只保存到 config.json（部分覆盖：只写调配过的任务）
+  const results = config.apply({ action: 'set-dispatch-plan', plan: {
+    implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' },
+    debug: { agent: 'zcode', model: '', effort: '' },
+  } });
+  assert.deepEqual(results.map((item) => [item.outcome, item.file, item.message]), [['updated', path.join(boardDir, 'config.json'), '已保存分工配置']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), {
+    primaryAgent: 'antigravity',
+    dispatchPlan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, debug: { agent: 'zcode', model: '', effort: '' } },
+  }, '不覆盖主 Agent 等其它字段；model / effort 为空串 = 不指定、沿用该端默认');
+  assert.deepEqual(config.inspect().dispatchPlan, { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, debug: { agent: 'zcode', model: '', effort: '' } });
+  assert.equal(config.apply({ action: 'set-dispatch-plan', plan: { debug: { agent: 'zcode', model: '', effort: '' }, implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } })[0].outcome, 'unchanged', '键的顺序不同也算没变');
+  // 重新打开还在
+  assert.deepEqual(setup(home, boardDir).config.dispatchPlan(), { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, debug: { agent: 'zcode', model: '', effort: '' } });
+  // 清空 = 全部恢复默认推荐
+  assert.equal(config.apply({ action: 'set-dispatch-plan', plan: {} })[0].outcome, 'updated');
+  assert.deepEqual(config.inspect().dispatchPlan, {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'antigravity', dispatchPlan: {} });
+
+  // 非法值：整份拒绝（orchestrate 固定、未知任务、未知端、非法模型名、非法推理强度、格式不对），已保存的不受影响
+  config.apply({ action: 'set-dispatch-plan', plan: { review: { agent: 'antigravity', model: 'gemini-4-hydrogen-high', effort: '' } } });
+  for (const bad of [null, [], 'gpt', 42, { orchestrate: { agent: 'codex', model: '', effort: '' } }, { unknown: { agent: 'codex' } }, { implement: { agent: 'claude' } }, { implement: { agent: 'codex', model: 'has space' } }, { implement: { agent: 'codex', model: '-m' } }, { implement: { agent: 'codex', effort: 'HIGH' } }, { implement: { agent: 'codex', effort: 'a'.repeat(25) } }, { implement: 'codex' }, { implement: { agent: 'codex', model: 5 } }]) {
+    assert.throws(() => config.apply({ action: 'set-dispatch-plan', plan: bad }), UserError, JSON.stringify(bad));
+  }
+  assert.deepEqual(config.dispatchPlan(), { review: { agent: 'antigravity', model: 'gemini-4-hydrogen-high', effort: '' } });
+
+  // config.json 里的分工配置坏了：能认的认，认不了的（含 orchestrate 与未知任务）丢掉，不算错误
+  fs.writeFileSync(path.join(boardDir, 'config.json'), JSON.stringify({ primaryAgent: 'codex', dispatchPlan: { orchestrate: { agent: 'codex' }, implement: { agent: 'nope' }, debug: { agent: 'zcode', model: 'glm-5.4', effort: '' }, review: 'x', unknown: { agent: 'codex' } } }));
+  const lenient = setup(home, boardDir).config;
+  assert.deepEqual([lenient.inspect().settingsError, lenient.dispatchPlan()], [null, { debug: { agent: 'zcode', model: 'glm-5.4', effort: '' } }]);
+});
+
+test('set-dispatch-plan：装了技能包时镜像到插件根 dispatch-plan.json；切换主 Agent 同步更新镜像；非看板文件不覆盖', () => {
+  const home = sandbox();
+  const { config } = setup(home);
+  config.apply({ action: 'install-skills', items: ['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode'] });
+  const planFile = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'dispatch-plan.json');
+  assert.equal(exists(planFile), false, '装了包但既没选主 Agent 也没调配：不凭空建文件');
+  // 保存主 Agent 的同时镜像出路由文件（文件里只有 primaryAgent 与 tasks，绝无凭据）
+  assert.deepEqual(config.apply({ action: 'set-primary-agent', agent: 'antigravity' }).map((item) => item.outcome), ['updated', 'created']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), {
+    maintainedBy: 'agent-board',
+    primaryAgent: 'antigravity',
+    tasks: { implement: null, debug: null, review: null },
+    note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认',
+  });
+  // 保存调配：路由文件跟着更新
+  const results = config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } });
+  assert.deepEqual(results.map((item) => [item.outcome, item.rel ?? null]), [['updated', null], ['updated', 'dispatch-plan.json']]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')).tasks, { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, debug: null, review: null });
+  assert.deepEqual(config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } }).map((item) => item.outcome), ['unchanged', 'unchanged']);
+  // 清空：tasks 全部为 null（文件不删）
+  config.apply({ action: 'set-dispatch-plan', plan: {} });
+  assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')).tasks, { implement: null, debug: null, review: null });
+  // 检测得到插件根路由文件的状态
+  assert.deepEqual((() => { const f = config.inspect().skills.dispatchPlanFile; return [f.rel, f.exists, f.owned, f.used]; })(), ['dispatch-plan.json', true, true, true]);
+  // 非看板维护的同名文件：保存照常落到 config.json，但镜像不覆盖
+  fs.writeFileSync(planFile, '{"tasks":{"implement":{"agent":"codex"}}}');
+  const skipped = config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } } });
+  assert.deepEqual(skipped.map((item) => [item.outcome, item.rel ?? null, item.message]), [
+    ['updated', null, '已保存分工配置'],
+    ['skipped', 'dispatch-plan.json', '已有同名文件不是看板维护的，未覆盖'],
+  ]);
+  assert.equal(fs.readFileSync(planFile, 'utf8'), '{"tasks":{"implement":{"agent":"codex"}}}');
+  assert.deepEqual(config.inspect().dispatchPlan, { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } });
 });

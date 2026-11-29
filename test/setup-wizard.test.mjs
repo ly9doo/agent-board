@@ -1,0 +1,513 @@
+/**
+ * setup-wizard.mjs 自测：node --test test/ （Node 内置测试器，零依赖）
+ * 全部在临时主目录里进行，并注入 platform / 应用目录 / PATH，不依赖跑测试的这台机器装了什么，
+ * 也不触碰真实的 ~/.codex、~/.gemini、~/.zcode、~/.ai-memory。
+ */
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createLocator } from '../locate.mjs';
+import { createMemoryConfig } from '../memory-config.mjs';
+import { createSetupWizard } from '../setup-wizard.mjs';
+
+const created = [];
+process.on('exit', () => { for (const dir of created) fs.rmSync(dir, { recursive: true, force: true }); });
+const tempDir = (prefix) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  created.push(dir);
+  return dir;
+};
+const writeFile = (file, content = '') => {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, content);
+  return file;
+};
+const writeExecutable = (file) => {
+  writeFile(file, '#!/bin/sh\n');
+  fs.chmodSync(file, 0o755);
+  return file;
+};
+const skillsReady = [{ id: 'delegate-to-codex', status: 'up-to-date' }, { id: 'delegate-to-zcode', status: 'custom' }, { id: 'sync-memory', status: 'missing' }];
+const skillsMissing = [{ id: 'delegate-to-codex', status: 'missing' }, { id: 'delegate-to-zcode', status: 'missing' }];
+const DAY = 1_766_966_400_000; // 2025-12-29，随便取一个固定时间，避免断言随「今天」变化
+
+/** 注入的「各端自带的模型目录」：不依赖跑测试的这台机器装了什么（真实的读取在 model-catalog.test.mjs 里测）。 */
+const fakeCatalog = {
+  antigravity: () => ({
+    source: { path: '/fake/Antigravity.app/Contents/Resources/bin/language_server', label: 'Antigravity 应用包内置的模型清单', at: null },
+    error: null,
+    models: [
+      { id: 'gemini-4-hydrogen-high', name: 'Gemini 4 Hydrogen (High)', effort: 'high', levels: ['high'], contextWindow: null, order: 1, origins: [] },
+      { id: 'claude-opus-5-5-max', name: 'Claude Opus 5.5 (Max)', effort: 'max', levels: ['max'], contextWindow: null, order: 2, origins: [] },
+    ],
+  }),
+  codex: () => ({
+    source: { path: '/fake/.codex/models_cache.json', label: 'Codex 客户端缓存的模型清单', at: DAY },
+    error: null,
+    models: [{ id: 'gpt-6.1-sol', name: 'GPT-6.1-Sol', effort: 'low', levels: ['low', 'medium', 'high', 'xhigh', 'max'], contextWindow: 500_000, order: 1, origins: [] }],
+  }),
+  zcode: () => ({
+    source: { path: '/fake/ZCode.app/Contents/Resources/config/provider/zcode-builtin.json', label: 'ZCode 应用包内置的模型清单', at: null, revision: 28 },
+    error: null,
+    models: [
+      { id: 'glm-x-think', name: 'glm-x-think', effort: null, levels: [], contextWindow: null, order: 1, origins: ['Z.ai Coding Plan', 'BigModel Coding Plan'] },
+      { id: 'kimi-k2', name: 'kimi-k2', effort: null, levels: [], contextWindow: null, order: 2, origins: ['Kimi'] },
+    ],
+  }),
+};
+
+function build({ home, env = {}, platform = 'darwin', primaryAgent = null, registry = [], index = [], scanning = () => ({}), memoryConfig, catalog = null, dispatchModels, dispatchPlan } = {}) {
+  const apps = path.join(home, 'Applications');
+  const paths = {
+    zcodeDb: path.join(home, '.zcode', 'v2', 'tasks-index.sqlite'),
+    zcodeRollout: path.join(home, '.zcode', 'cli', 'rollout'),
+    codexSessions: path.join(home, '.codex', 'sessions'),
+    brain: path.join(home, '.gemini', 'antigravity', 'brain'),
+  };
+  const wizard = createSetupWizard({
+    home,
+    paths,
+    memoryConfig: memoryConfig ?? { primaryAgent: () => primaryAgent },
+    usage: { registryView: () => registry },
+    zcodeModels: () => index,
+    scanning,
+    dispatchModels,
+    dispatchPlan,
+    catalog,
+    locator: createLocator({ home, env, platform, appRoots: [apps] }),
+  });
+  return { wizard, paths, apps };
+}
+const installAntigravity = (paths, sessionName = 'task-abc') => writeFile(path.join(paths.brain, sessionName, 'task.md'), 'x');
+const installCodexBundle = (apps) => writeExecutable(path.join(apps, 'ChatGPT.app', 'Contents', 'Resources', 'codex-cli', 'CodexCLI.app', 'Contents', 'MacOS', 'codex'));
+const installCodexHistory = (paths) => writeFile(path.join(paths.codexSessions, '2026', '11', '28', 'rollout-2026-11-28T17-30-01-abc.jsonl'), '{}\n');
+const installZcodeBundle = (apps) => writeFile(path.join(apps, 'ZCode.app', 'Contents', 'Resources', 'glm', 'zcode.cjs'), '// stub\n');
+const installZcodeHistory = (paths) => writeFile(paths.zcodeDb, 'not a real database; only existence matters');
+
+test('向导：全新机器上各端都未安装——不给推荐、没有模型，分工落到「未选择」，不报错', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard } = build({ home, platform: 'linux' });
+  const info = wizard.inspect();
+  assert.deepEqual(info.agents.map((agent) => [agent.key, agent.installed, agent.usedBefore, agent.canReceiveDispatch, agent.dispatch]), [
+    ['antigravity', false, false, false, null],
+    ['codex', false, false, false, null],
+    ['zcode', false, false, false, null],
+  ]);
+  assert.deepEqual(info.agents.map((agent) => agent.cli), [null, { path: null, source: null, ready: false }, { path: null, source: null, ready: false }]);
+  assert.deepEqual([info.recommended, info.primary, info.planFor, info.models, info.node.ready], [null, null, null, [], false]);
+  assert.deepEqual(info.plan.dispatch.map((row) => [row.id, row.step, row.agent, row.model, row.editable, row.canChangeAgent]), [
+    ['orchestrate', '理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', '（未选择）', null, false, false],
+    ['implement', '实现类任务：写代码、跑测试、批量修改', '（未选择）', null, true, false],
+    ['debug', '查问题 · 解决 bug：复现、定位根因、修复、回归验证', '（未选择）', null, true, false],
+    ['review', '只读排查 · 代码评审', '（未选择）', null, true, false],
+  ]);
+  assert.match(info.plan.dispatch[1].why, /还没有选主 Agent/);
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '未安装'],
+    ['codex', false, '未安装'],
+    ['zcode', false, '未安装'],
+  ]);
+  assert.deepEqual(info.dispatchPlan, {});
+  assert.ok(info.plan.notes.some((note) => /还没有模型使用记录/.test(note)));
+  assert.equal(info.home, home);
+});
+
+test('向导：装了三个 Agent 且派发技能齐全——推荐 Antigravity 当主 Agent，分工把实现和评审分给两个命令行', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths, apps } = build({ home });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installCodexHistory(paths);
+  installZcodeBundle(apps);
+  installZcodeHistory(paths);
+  const agents = wizard.scanAgents({ skills: skillsReady });
+  const byKey = Object.fromEntries(agents.map((agent) => [agent.key, agent]));
+  assert.deepEqual(agents.map((agent) => [agent.installed, agent.usedBefore, agent.desktopApp.exists]), [[true, true, false], [true, true, true], [true, true, true]]);
+  assert.deepEqual([byKey.codex.cli.source, byKey.zcode.cli.source, byKey.antigravity.cli], ['bundle', 'bundle', null]);
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: true, targets: ['codex', 'zcode'] });
+  assert.deepEqual([byKey.codex.dispatch, byKey.zcode.dispatch], [null, null]);
+  const recommended = wizard.recommendPrimary(agents);
+  assert.equal(recommended.key, 'antigravity');
+  assert.ok(recommended.reasons.some((reason) => /可以把任务直接派给 Codex、ZCode 的命令行/.test(reason)), recommended.reasons.join('|'));
+  assert.deepEqual(recommended.candidates.map((candidate) => candidate.key), ['antigravity', 'codex', 'zcode']);
+  assert.ok(recommended.candidates[0].score > recommended.candidates[1].score);
+
+  const info = wizard.inspect({ skills: skillsReady });
+  assert.equal(info.planFor, 'antigravity', '没选主 Agent 时按推荐的算');
+  // 实现、查问题解决 bug、评审三步分给两个命令行：实现给一个，查问题与评审给另一个
+  assert.deepEqual(info.plan.dispatch.map((row) => [row.step, row.agent]), [
+    ['理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', 'Antigravity'],
+    ['实现类任务：写代码、跑测试、批量修改', 'Codex'],
+    ['查问题 · 解决 bug：复现、定位根因、修复、回归验证', 'ZCode'],
+    ['只读排查 · 代码评审', 'ZCode'],
+  ]);
+  assert.match(info.plan.dispatch[1].why, /应用包内置/);
+  assert.deepEqual(info.plan.alerts, ['还没有选主 Agent：本区块的分工按推荐的 Antigravity 给出，在「2. 选择主 Agent」里选定后以你的选择为准'], '需要立刻看到的提醒单独给出（页面上直接显示），不和统计口径的说明混在一起');
+  assert.equal(info.plan.notes.some((line) => line.startsWith('还没有选主 Agent')), false);
+});
+
+test('向导：派发技能还没装时照常推荐，但明确写出「装了才生效」；只有 PATH 上的命令也算可派发', () => {
+  const home = tempDir('agent-board-wizard-');
+  const binDir = path.join(home, 'bin');
+  const onPath = writeExecutable(path.join(binDir, 'codex'));
+  const { wizard, paths, apps } = build({ home, env: { PATH: binDir } });
+  installAntigravity(paths);
+  installZcodeBundle(apps);
+  const agents = wizard.scanAgents({ skills: skillsMissing });
+  const byKey = Object.fromEntries(agents.map((agent) => [agent.key, agent]));
+  assert.deepEqual([byKey.codex.cli, byKey.codex.desktopApp], [{ path: onPath, source: 'path', ready: true }, { path: null, exists: false }]);
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: false, targets: ['codex', 'zcode'] });
+  const recommended = wizard.recommendPrimary(agents);
+  assert.ok(recommended.reasons.some((reason) => /支持安装派发技能（现在还没装）/.test(reason)));
+  const { plan } = wizard.inspect({ skills: skillsMissing });
+  assert.ok(plan.dispatch.slice(1).every((row) => /派发技能包还没装/.test(row.why)), JSON.stringify(plan.dispatch));
+  assert.match(plan.dispatch[1].why, /PATH 上的命令/);
+});
+
+test('向导：只有 ZCode 时推荐它并说明原因；用户选的主 Agent 优先于推荐，分工按用户的选择算', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths, apps } = build({ home, primaryAgent: 'zcode' });
+  installZcodeBundle(apps);
+  const agents = wizard.scanAgents({ skills: skillsReady });
+  assert.deepEqual(agents.filter((agent) => agent.installed).map((agent) => agent.key), ['zcode']);
+  assert.deepEqual([wizard.recommendPrimary(agents).key, wizard.recommendPrimary(agents).reasons], ['zcode', ['本机只检测到 ZCode 这一个 Agent', '已安装桌面应用']]);
+  const info = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual([info.recommended.key, info.primary, info.planFor], ['zcode', 'zcode', 'zcode']);
+  assert.equal(info.plan.dispatch.length, 4, 'ZCode 没有派发技能：第一步锁定，其余三步都由它自己执行');
+  assert.ok(info.plan.dispatch.slice(1).every((row) => row.agentKey === 'zcode' && row.canChangeAgent === false));
+  assert.match(info.plan.dispatch[1].why, /没有派发技能/);
+  assert.equal(info.plan.alerts.length, 0);
+  // 选了但没装：给出提醒
+  const gone = build({ home: tempDir('agent-board-wizard-'), primaryAgent: 'codex' }).wizard.inspect().plan.alerts;
+  assert.deepEqual(gone, ['你选的主 Agent Codex 在这台机器上没有检测到安装，分工建议先按它自己执行来算']);
+});
+
+test('向导：模型清单合并日志登记簿与任务索引；分工建议每一步都带依据', () => {
+  const home = tempDir('agent-board-wizard-');
+  const registry = [
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'zcode', id: 'glm-x-think', provider: 'zhipu', effort: 'high', calls: 25, outputTokens: 20_000, durationSamples: 1, avgDurationMs: 40_000, lastAtMs: DAY + 4_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+  ];
+  const index = [
+    { model: 'glm-x-think', provider: 'zhipu', tasks: 9, lastAt: DAY - 86_400_000 },
+    { model: 'provider-a/glm-history-only', provider: 'zhipu', tasks: 3, lastAt: DAY - 10 * 86_400_000 },
+    { model: null, provider: null, tasks: 1, lastAt: null },
+    { model: 'glm-no-count', provider: 'zhipu', tasks: 'many', lastAt: null },
+    // 任务索引里的另一种写法：带界面状态后缀，是同一个模型
+    { model: 'glm-x-fast$enabled', provider: 'zhipu', tasks: 2, lastAt: DAY - 1000 },
+  ];
+  const { wizard, paths, apps } = build({ home, registry, index, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const models = wizard.collectModels();
+  assert.deepEqual(models.map((model) => [model.agent, model.id, model.source, model.speed?.tokPerSec ?? null]), [
+    ['codex', 'gpt-x', 'logs', null],
+    ['zcode', 'glm-x-fast', 'logs', 200],
+    ['zcode', 'glm-x-think', 'logs', null],
+    ['zcode', 'glm-history-only', 'index', null],
+    ['zcode', 'glm-no-count', 'index', null],
+  ], '按最近使用时间倒序；速度至少 3 次计时才给；没有模型名的行丢弃');
+  assert.deepEqual(models.map((model) => [model.tasks, model.provider, model.days]), [
+    [null, 'openai', 1],
+    [2, 'zhipu', 1],
+    [9, 'zhipu', 1],
+    [3, 'provider-a', 0],
+    [null, 'zhipu', 0],
+  ], '同一个模型合成一行：任务数补到登记簿的行上（「$界面状态」后缀去掉），「提供方标签/模型」的前缀当提供方；不是数字的任务数留空');
+  assert.deepEqual(models.map((model) => model.lastAtMs), [DAY + 6000, DAY + 5000, DAY + 4000, DAY - 10 * 86_400_000, null], '最近使用时间取各来源里最晚的；任务索引给的是毫秒时间戳，要认得出来');
+  const { plan } = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(plan.dispatch.map((row) => [row.step, row.agent, row.model]), [
+    ['理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', 'Antigravity', null],
+    ['实现类任务：写代码、跑测试、批量修改', 'ZCode', 'glm-x-fast'],
+    ['查问题 · 解决 bug：复现、定位根因、修复、回归验证', 'Codex', 'gpt-x'],
+    ['只读排查 · 代码评审', 'Codex', 'gpt-x'],
+  ]);
+  assert.match(plan.dispatch[1].why, /glm-x-fast（约 200 tokens\/秒）/);
+  // 没有偏好时，查问题用这一端近期用过里推理最强的；说不上强弱时至少写明用过多少次
+  assert.match(plan.dispatch[2].why, /与实现分开，派给另一个 Agent.*gpt-x 今天用过 2 次/);
+  assert.deepEqual(plan.roles.map((role) => role.model), ['glm-x-fast（ZCode）', 'glm-x-think（ZCode）']);
+  assert.match(plan.roles[1].why, /推理强度是 high/);
+  assert.ok(plan.dispatch.every((row) => row.why.length > 10) && plan.roles.every((role) => role.why.length > 10));
+  assert.match(plan.notes[0], /不读取任何模型或凭据配置/);
+});
+
+test('向导：模型清单只用元数据——同一个模型既最快又适合复杂任务时合并成「主力」', () => {
+  const registry = [
+    { agent: 'codex', id: 'gpt-reasoner', provider: 'openai', effort: 'high', calls: 40, outputTokens: 40_000, durationSamples: 8, avgDurationMs: 10_000, lastAtMs: DAY },
+    { agent: 'codex', id: 'gpt-mini', provider: 'openai', effort: 'none', calls: 3, outputTokens: 1_000, durationSamples: 1, avgDurationMs: 2_000, lastAtMs: DAY - 1000 },
+  ];
+  const { wizard } = build({ home: tempDir('agent-board-wizard-'), registry, primaryAgent: 'codex' });
+  const { plan } = wizard.inspect();
+  assert.deepEqual(plan.roles.map((role) => role.role), ['主力：日常开发与复杂任务']);
+  assert.match(plan.roles[0].why, /推理强度是 high.*今天用过 40 次/);
+  assert.ok(plan.notes.some((note) => /没有计时的模型不参与/.test(note)));
+});
+
+test('向导：近 7 天的会话日志里补出模型名与推理强度；只保留这几个字段，7 天以前的记录不算', () => {
+  const home = tempDir('agent-board-wizard-');
+  const now = Date.now();
+  const iso = (ms) => new Date(ms).toISOString();
+  const pad2 = (value) => String(value).padStart(2, '0');
+  const dayDir = (at) => {
+    const day = new Date(at);
+    return path.join(home, '.codex', 'sessions', String(day.getFullYear()), pad2(day.getMonth() + 1), pad2(day.getDate()));
+  };
+  const secret = 'SHOULD-NOT-LEAK-INSTRUCTIONS';
+  // turn_context 这一行带着整段指令正文；只取 model / effort
+  const turn = (at, model, effort) => `${JSON.stringify({ timestamp: iso(at), ordinal: 5, type: 'turn_context', payload: { cwd: '/tmp', model, effort, user_instructions: secret } })}\n`;
+  writeFile(path.join(dayDir(now), 'rollout-x.jsonl'), `${JSON.stringify({ timestamp: iso(now - 1000), ordinal: 0, type: 'session_meta', payload: { instructions: secret } })}\n${turn(now - 5000, 'gpt-h', 'high')}${turn(now - 4000, 'gpt-h', 'high')}${turn(now - 3000, 'gpt-mini', 'low')}`);
+  writeFile(path.join(dayDir(now - 20 * 86_400_000), 'rollout-old.jsonl'), turn(now - 20 * 86_400_000, 'gpt-ancient', 'low'));
+  const line = (at, model) => `${JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', status: 'OK', created_at: iso(at), model, text: secret })}\n`;
+  const transcript = path.join(home, '.gemini', 'antigravity', 'brain', '11111111-1111-4111-8111-111111111111', '.system_generated', 'logs', 'transcript.jsonl');
+  writeFile(transcript, `${line(now - 600_000, 'gemini-h-high')}${line(now - 700_000, 'gemini-h-high')}${line(now - 8 * 86_400_000, 'gemini-ancient')}${JSON.stringify({ source: 'USER_INPUT', type: 'USER_INPUT', text: '"model":"not-a-model"' })}\n`);
+
+  const { wizard } = build({ home, registry: [], index: [] });
+  const info = wizard.inspect();
+  const byKey = Object.fromEntries(info.models.map((model) => [`${model.agent}/${model.id}`, model]));
+  assert.deepEqual([byKey['codex/gpt-h'].calls, byKey['codex/gpt-h'].effort, byKey['codex/gpt-h'].effortFrom, byKey['codex/gpt-h'].days, byKey['codex/gpt-h'].source, byKey['codex/gpt-h'].provider, byKey['codex/gpt-h'].speed], [2, 'high', 'log', 7, 'history', null, null]);
+  assert.deepEqual([byKey['codex/gpt-mini'].calls, byKey['codex/gpt-mini'].effort], [1, 'low']);
+  assert.deepEqual([byKey['antigravity/gemini-h-high'].calls, byKey['antigravity/gemini-h-high'].effort, byKey['antigravity/gemini-h-high'].effortFrom, byKey['antigravity/gemini-h-high'].lastAtMs], [2, 'high', 'name', now - 600_000], 'Antigravity 的档位取自模型名后缀');
+  assert.deepEqual([byKey['codex/gpt-ancient'], byKey['antigravity/gemini-ancient'], byKey['antigravity/not-a-model']], [undefined, undefined, undefined], '7 天以前的记录、用户输入里的同名文字都不算');
+  assert.deepEqual([info.history.files, info.history.capped, info.registryScanning], [2, false, []]);
+  // 用量采集还没读完今天日志的 Agent 要报出来：它们的今日次数与速度暂时不全
+  assert.deepEqual(build({ home, scanning: () => ({ zcode: true, codex: false, antigravity: true }) }).wizard.inspect().registryScanning, ['zcode', 'antigravity']);
+  const text = JSON.stringify(info);
+  assert.equal(text.includes(secret), false, '指令正文、对话内容不输出');
+  assert.equal(text.includes('11111111-1111'), false, '会话目录名不输出');
+
+  // 登记簿里今天用过的同一个模型：合成一行，次数取近 7 天的，速度与提供方仍以登记簿为准
+  const registry = [{ agent: 'codex', id: 'gpt-h', provider: 'openai', effort: null, calls: 1, outputTokens: 2_000, durationSamples: 5, avgDurationMs: 10_000, lastAtMs: now }];
+  const row = build({ home, registry, index: [] }).wizard.collectModels().find((model) => model.id === 'gpt-h');
+  assert.deepEqual([row.calls, row.days, row.speed?.tokPerSec, row.provider], [2, 7, 200, 'openai']);
+
+  // 两个可派发的对象都没有速度数据时，用得多的去做实现；有了速度数据以速度为准
+  const index = [{ model: 'glm-z', provider: 'p', tasks: 30, lastAt: now }];
+  const tied = build({ home, index, primaryAgent: 'antigravity' });
+  installCodexBundle(tied.apps);
+  installZcodeBundle(tied.apps);
+  assert.deepEqual(tied.wizard.inspect({ skills: skillsReady }).plan.dispatch.map((entry) => [entry.agent, entry.model]), [['Antigravity', 'gemini-h-high'], ['ZCode', 'glm-z'], ['Codex', 'gpt-h'], ['Codex', 'gpt-h']], '统筹一步给出主 Agent 复杂任务推荐模型（仅供参考）');
+  const speedy = build({ home, registry, index, primaryAgent: 'antigravity' });
+  installCodexBundle(speedy.apps);
+  installZcodeBundle(speedy.apps);
+  assert.deepEqual(speedy.wizard.inspect({ skills: skillsReady }).plan.dispatch.map((entry) => entry.agent), ['Antigravity', 'Codex', 'ZCode', 'ZCode']);
+});
+
+test('向导：只有一个可派发的对象时，查问题解决 bug 也派给它，并写明原因', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths, apps } = build({ home, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  const { plan } = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(plan.dispatch.map((row) => row.agent), ['Antigravity', 'Codex', 'Codex', 'Codex']);
+  assert.match(plan.dispatch[2].why, /本机只有 Codex 这一个可派发的对象，查问题也派给它/);
+  assert.match(plan.dispatch[3].why, /实现与评审都派给它/);
+});
+
+test('向导：每个 Agent 可用的模型 = 自带目录里的 ∪ 近期用过的；没读到目录时如实说明', () => {
+  const home = tempDir('agent-board-wizard-');
+  const registry = [
+    // 日志里的模型名大小写与目录不同：是同一个模型，合成一行
+    { agent: 'antigravity', id: 'Gemini-4-Hydrogen-High', provider: null, effort: 'high', calls: 459, outputTokens: 0, durationSamples: 0, avgDurationMs: 0, lastAtMs: DAY + 9_000 },
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'zcode', id: 'glm-x-think', provider: 'zhipu', effort: 'high', calls: 25, outputTokens: 20_000, durationSamples: 1, avgDurationMs: 40_000, lastAtMs: DAY + 4_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+  ];
+  const { wizard } = build({ home, registry, catalog: fakeCatalog });
+  const info = wizard.inspect();
+  assert.deepEqual(info.catalog.map((group) => [group.key, group.label, group.total, group.usedCount, group.error]), [
+    ['antigravity', 'Antigravity', 2, 1, null],
+    ['codex', 'Codex', 2, 1, null],
+    ['zcode', 'ZCode', 3, 2, null],
+  ]);
+  assert.deepEqual(info.catalog[0].source, fakeCatalog.antigravity().source, '清单的来源（文件路径、说明）原样给出');
+  assert.match(info.catalog[0].effect, /Antigravity 界面切换/);
+  // 每端每类任务的推荐模型（切换执行 Agent 时预选用）：ZCode 实现给最快的、查问题给推理最强的、评审给用得最多的
+  const byTask = info.catalog[2].recommendedByTask;
+  assert.deepEqual([byTask.implement.model, byTask.debug.model, byTask.review.model], ['glm-x-fast', 'glm-x-think', 'glm-x-fast']);
+  assert.match(byTask.implement.why, /最快的（约 200 tokens\/秒）/);
+  assert.match(byTask.debug.why, /推理强度是 high/);
+  // Codex 只有 gpt-x 用过（2 次、没有速度）：三类任务都推它
+  const codexByTask = info.catalog[1].recommendedByTask;
+  assert.deepEqual([codexByTask.implement.model, codexByTask.debug.model, codexByTask.review.model], ['gpt-x', 'gpt-x', 'gpt-x']);
+  const [hydrogen, claude] = info.catalog[0].models;
+  assert.deepEqual([hydrogen.id, hydrogen.used, hydrogen.inCatalog, hydrogen.calls, hydrogen.days, hydrogen.name, hydrogen.effort, hydrogen.levels], ['gemini-4-hydrogen-high', true, true, 459, 1, 'Gemini 4 Hydrogen (High)', 'high', ['high']], '用过的排在前面，保留目录里的写法并带上日志里的次数');
+  assert.deepEqual([claude.id, claude.used, claude.inCatalog, claude.calls, claude.effort], ['claude-opus-5-5-max', false, true, 0, 'max'], '目录里有、没用过的也列出，标明没用过');
+  assert.deepEqual(info.catalog[1].models.map((row) => [row.id, row.used, row.inCatalog]), [['gpt-x', true, false], ['gpt-6.1-sol', false, true]]);
+  assert.deepEqual([info.catalog[1].models[1].contextWindow, info.catalog[1].models[1].levels], [500_000, ['low', 'medium', 'high', 'xhigh', 'max']]);
+  const zcode = info.catalog[2].models;
+  assert.deepEqual(zcode.map((row) => [row.id, row.used, row.inCatalog]), [['glm-x-fast', true, false], ['glm-x-think', true, true], ['kimi-k2', false, true]], '用过的按最近使用时间排，其余按目录里的顺序');
+  assert.deepEqual([zcode[1].origins, zcode[1].effort, zcode[0].speed?.tokPerSec], [['Z.ai Coding Plan', 'BigModel Coding Plan'], 'high', 200], '目录里没标档位的用日志里的；速度仍来自登记簿');
+  assert.equal(info.catalog.some((group) => /没有读到/.test(JSON.stringify(group))), false);
+  assert.equal(info.plan.notes.some((note) => /没有读到它自带的模型目录/.test(note)), false);
+  assert.deepEqual(info.preference, {});
+
+  // 读不到目录：说明原因，这一端只剩近期用过的
+  const blind = { ...fakeCatalog, zcode: () => ({ source: null, error: '清单文件读取失败', models: [] }), codex: () => ({ source: null, error: null, models: [] }) };
+  const blindInfo = build({ home, registry, catalog: blind }).wizard.inspect();
+  assert.deepEqual(blindInfo.catalog.map((group) => [group.total, group.usedCount, group.source]), [[2, 1, fakeCatalog.antigravity().source], [1, 1, null], [2, 2, null]]);
+  assert.ok(blindInfo.plan.notes.includes('Codex：没有读到它自带的模型目录（没有安装，或清单文件还不存在），下面只列出近期用过的模型'), blindInfo.plan.notes.join('|'));
+  assert.ok(blindInfo.plan.notes.includes('ZCode：没有读到它自带的模型目录（清单文件读取失败），下面只列出近期用过的模型'), blindInfo.plan.notes.join('|'));
+});
+
+test('向导：保存了派发偏好后，分工建议按偏好给模型；清单里已经没有的模型跳过', () => {
+  const home = tempDir('agent-board-wizard-');
+  const registry = [
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'zcode', id: 'glm-x-think', provider: 'zhipu', effort: 'high', calls: 25, outputTokens: 20_000, durationSamples: 1, avgDurationMs: 40_000, lastAtMs: DAY + 4_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+    { agent: 'codex', id: 'gpt-deep', provider: 'openai', effort: 'high', calls: 40, outputTokens: 4_000, durationSamples: 0, avgDurationMs: 0, lastAtMs: DAY + 3_000 },
+  ];
+  const saved = { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-gone', 'gpt-6.1-sol'], zcode: ['glm-x-think', 'glm-x-fast'] };
+  const { wizard, paths, apps } = build({ home, registry, catalog: fakeCatalog, dispatchModels: () => saved, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const { plan, preference } = wizard.inspect({ skills: skillsReady });
+  assert.equal(preference, saved);
+  assert.deepEqual(plan.dispatch.map((row) => [row.step, row.agent, row.model]), [
+    ['理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', 'Antigravity', 'gemini-4-hydrogen-high'],
+    ['实现类任务：写代码、跑测试、批量修改', 'ZCode', 'glm-x-fast'],
+    ['查问题 · 解决 bug：复现、定位根因、修复、回归验证', 'Codex', 'gpt-6.1-sol'],
+    ['只读排查 · 代码评审', 'Codex', 'gpt-6.1-sol'],
+  ], '实现用偏好清单里最快的；查问题与评审用默认的（清单里第一个还存在的）；主 Agent 自己执行的那一步写上它偏好的第一个');
+  assert.match(plan.dispatch[0].why, /按你保存的派发偏好，它自己执行时优先用 gemini-4-hydrogen-high（需要在 Antigravity 的界面里切换）/);
+  assert.match(plan.dispatch[1].why, /按你保存的派发偏好：清单里 glm-x-fast 最快（约 200 tokens\/秒）/);
+  assert.match(plan.dispatch[2].why, /按你保存的派发偏好，用默认的 gpt-6.1-sol/);
+  assert.ok(plan.notes.includes('已经保存过派发偏好（Antigravity、Codex、ZCode）：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的）。'), plan.notes.join('|'));
+
+  // 默认的是 low 档、清单里另一个看不出强弱：查问题改用另一个，并写明原因；实现仍用最快的
+  const lowDefault = { codex: ['gpt-6.1-sol', 'gpt-x'], zcode: ['glm-x-think'] };
+  const other = build({ home, registry, catalog: fakeCatalog, dispatchModels: () => lowDefault, primaryAgent: 'antigravity' });
+  installAntigravity(other.paths);
+  installCodexBundle(other.apps);
+  installZcodeBundle(other.apps);
+  const plan2 = other.wizard.inspect({ skills: skillsReady }).plan;
+  assert.deepEqual(plan2.dispatch.slice(1).map((row) => [row.agent, row.model]), [['ZCode', 'glm-x-think'], ['Codex', 'gpt-x'], ['Codex', 'gpt-6.1-sol']]);
+  assert.match(plan2.dispatch[1].why, /按你保存的派发偏好，用默认的 glm-x-think/);
+  assert.match(plan2.dispatch[2].why, /按你保存的派发偏好：默认的 gpt-6.1-sol 是 low 档，排查改用清单里的 gpt-x/);
+  assert.match(plan2.dispatch[3].why, /按你保存的派发偏好，用默认的 gpt-6.1-sol/);
+  // 清单里推理更强的那个用来查问题，并写明它的依据
+  const strong = { codex: ['gpt-6.1-sol', 'gpt-deep'] };
+  const plan3 = build({ home, registry, catalog: fakeCatalog, dispatchModels: () => strong, primaryAgent: 'antigravity' }).wizard.inspect({ skills: skillsReady }).plan;
+  assert.deepEqual(plan3.dispatch.slice(1).map((row) => [row.agent, row.model]), [['ZCode', 'glm-x-fast'], ['Codex', 'gpt-deep'], ['Codex', 'gpt-6.1-sol']], '评审仍用默认的');
+  assert.match(plan3.dispatch[2].why, /按你保存的派发偏好：清单里 gpt-deep 日志里的推理强度是 high，今天用过 40 次，最适合排查/);
+  assert.match(plan3.dispatch[3].why, /按你保存的派发偏好，用默认的 gpt-6.1-sol/);
+});
+
+test('向导：输出里只有元数据——不带数据目录里的文件名，也不带任何配置文件的内容', () => {
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths, apps } = build({ home });
+  installAntigravity(paths, 'SECRET-SESSION-NAME-7f3a');
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  writeFile(path.join(home, '.zcode', 'v2', 'other-config.json'), '{"apiKey":"SHOULD-NOT-LEAK-9c1d"}');
+  writeFile(path.join(home, '.codex', 'other-config.toml'), 'token = "SHOULD-NOT-LEAK-9c1d"');
+  const text = JSON.stringify(wizard.inspect({ skills: skillsReady }));
+  assert.equal(/SHOULD-NOT-LEAK|SECRET-SESSION-NAME/.test(text), false);
+  assert.equal(text.includes(path.join(home, '.zcode', 'v2', 'other-config.json')), false);
+  assert.ok(text.includes(path.join(home, '.zcode')), '数据目录的路径要给出来');
+});
+
+test('向导 + 记忆配置中心：选过的主 Agent 重新打开还在，向导按它算分工', () => {
+  const home = tempDir('agent-board-wizard-');
+  const boardDir = tempDir('agent-board-board-');
+  const memoryConfig = createMemoryConfig({ home, boardDir, taskWorkspaces: () => [] });
+  const { wizard, paths, apps } = build({ home, memoryConfig, primaryAgent: 'ignored' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  assert.equal(wizard.inspect().primary, null);
+  memoryConfig.apply({ action: 'set-primary-agent', agent: 'codex' });
+  const info = wizard.inspect();
+  assert.deepEqual([info.primary, info.planFor, info.recommended.key, info.plan.dispatch[1].agent], ['codex', 'codex', 'antigravity', 'Codex']);
+  assert.match(info.plan.dispatch[1].why, /把主 Agent 换成 Antigravity/);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')).primaryAgent, 'codex');
+});
+
+test('向导：四步结构——orchestrate 锁定不可编辑，其余三步可调配；agentOptions 标出可选项与效果说明', () => {
+  const home = tempDir('agent-board-wizard-');
+  const registry = [
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'zcode', id: 'glm-x-think', provider: 'zhipu', effort: 'high', calls: 25, outputTokens: 20_000, durationSamples: 1, avgDurationMs: 40_000, lastAtMs: DAY + 4_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+  ];
+  const { wizard, paths, apps } = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const info = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(info.plan.dispatch.map((row) => [row.id, row.editable, row.canChangeAgent, row.customized]), [
+    ['orchestrate', false, false, false],
+    ['implement', true, true, false],
+    ['debug', true, true, false],
+    ['review', true, true, false],
+  ]);
+  const rows = Object.fromEntries(info.plan.dispatch.map((row) => [row.id, row]));
+  // 默认推荐给recommended（谁执行、用什么模型、依据）；效果说明按端如实写
+  assert.deepEqual([rows.implement.recommended.agentKey, rows.implement.recommended.model, rows.implement.agentKey, rows.implement.model], ['zcode', 'glm-x-fast', 'zcode', 'glm-x-fast']);
+  assert.deepEqual(Object.keys(rows.implement.recommended), ['agentKey', 'agent', 'model', 'effort', 'why']);
+  assert.match(rows.implement.effect, /ZCode 桌面端默认设置决定/);
+  assert.match(rows.review.effect, /-m <模型>/);
+  assert.match(rows.implement.recommended.why, /命令行可用/);
+  // 各端都可被选作执行 Agent（主 Agent 自己 + 两个命令行目标）
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.isPrimary, option.selectable, option.disabledReason]), [
+    ['antigravity', true, true, null],
+    ['codex', false, true, null],
+    ['zcode', false, true, null],
+  ]);
+});
+
+test('向导：保存了 dispatchPlan 时按任务套用并标记 customized；目标在当前主 Agent 下不可用时安全回退', () => {
+  const home = tempDir('agent-board-wizard-');
+  const registry = [
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+  ];
+  const saved = {
+    implement: { agent: 'zcode', model: 'glm-x-think', effort: '' },
+    debug: { agent: 'antigravity', model: 'gemini-4-hydrogen-high', effort: '' },
+    review: { agent: 'codex', model: 'gpt-x', effort: 'high' },
+  };
+  const { wizard, paths, apps } = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'antigravity', dispatchPlan: () => saved });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const { plan, dispatchPlan } = wizard.inspect({ skills: skillsReady });
+  assert.deepEqual(dispatchPlan, saved);
+  const rows = Object.fromEntries(plan.dispatch.map((row) => [row.id, row]));
+  // implement 调配给 ZCode 并换模型；debug 调配给主 Agent 自己执行（合法）；review 调配给 Codex 且带推理强度
+  assert.deepEqual([rows.implement.agentKey, rows.implement.model, rows.implement.effort, rows.implement.customized], ['zcode', 'glm-x-think', null, true]);
+  assert.deepEqual([rows.debug.agentKey, rows.debug.model, rows.debug.effort, rows.debug.customized], ['antigravity', 'gemini-4-hydrogen-high', null, true]);
+  assert.deepEqual([rows.review.agentKey, rows.review.model, rows.review.effort, rows.review.customized], ['codex', 'gpt-x', 'high', true]);
+  assert.match(rows.implement.why, /已按你保存的分工配置执行：这一步派给 ZCode、用 glm-x-think/);
+  assert.match(rows.review.why, /推理强度 high/);
+  // recommended 不受调配影响：仍是默认推荐
+  assert.deepEqual([rows.implement.recommended.agentKey, rows.implement.recommended.model], ['zcode', 'glm-x-fast']);
+  assert.ok(plan.notes.some((line) => /已经保存了分工配置/.test(line)));
+
+  // 主 Agent 切成 Codex（无派发技能）：跨端调配安全回退，why 写明原因，下拉不可换 Agent
+  const downgraded = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'codex', dispatchPlan: () => saved }).wizard.inspect({ skills: skillsReady });
+  const dgRows = Object.fromEntries(downgraded.plan.dispatch.map((row) => [row.id, row]));
+  assert.deepEqual(dgRows.implement.agentKey, 'codex');
+  assert.equal(dgRows.implement.customized, false);
+  assert.equal(dgRows.implement.canChangeAgent, false);
+  assert.match(dgRows.implement.why, /已保存的调配（这一步给 ZCode）当前不可用：当前主 Agent Codex 无派发技能，派不出去，先按默认推荐执行/);
+  assert.deepEqual(downgraded.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [
+    ['antigravity', false, '当前主 Agent 无派发技能'],
+    ['codex', false, '主 Agent 无派发技能，由它自己执行'],
+    ['zcode', false, '当前主 Agent 无派发技能'],
+  ]);
+
+  // 主 Agent 是 Antigravity 但 ZCode 没装（命令行不可用）：回退并写明该端命令行不可用（换个干净 home，避免上面装过的 ZCode 还在）
+  const goneHome = tempDir('agent-board-wizard-');
+  const gone = build({ home: goneHome, registry, catalog: fakeCatalog, primaryAgent: 'antigravity', dispatchPlan: () => saved });
+  installAntigravity(gone.paths);
+  installCodexBundle(gone.apps);
+  const goneRows = Object.fromEntries(gone.wizard.inspect({ skills: skillsReady }).plan.dispatch.map((row) => [row.id, row]));
+  assert.deepEqual([goneRows.implement.agentKey, goneRows.implement.customized], ['codex', false]);
+  assert.match(goneRows.implement.why, /已保存的调配（这一步给 ZCode）当前不可用：ZCode 的命令行现在不可用，先按默认推荐执行/);
+});

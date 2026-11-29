@@ -1,14 +1,21 @@
 /**
- * 共享记忆配置中心：检测三端是否接入共享记忆，并在白名单路径内写入约定。
+ * 共享记忆配置中心：检测各端是否接入共享记忆，并在白名单路径内写入约定。
  *
  * 看板的采集部分始终只读；本模块是唯一会写文件的地方，写入原则：
- *  - 只写三类固定目标：记忆目录本身（只补缺失的模板）、两个全局指令文件
- *    （~/.gemini/GEMINI.md、~/.codex/AGENTS.md）、主目录内项目根目录的 AGENTS.md / CLAUDE.md。
+ *  - 只写固定目标：记忆目录本身（只补缺失的模板）、四个全局指令文件
+ *    （~/.gemini/GEMINI.md、~/.codex/AGENTS.md、~/.zcode/AGENTS.md、~/.claude/CLAUDE.md，各端写入的是同一段约定）、
+ *    主目录内项目根目录的 AGENTS.md / CLAUDE.md，以及技能包目录（~/.gemini/config/plugins/shared-memory，
+ *    见 skills-installer.mjs；其中的 dispatch-models.json 只写用户勾选的模型名）。
  *    路径逐段校验并解析真实路径，拒绝相对路径、「..」、主目录之外与敏感目录。
+ *    ~/.zcode、~/.codex 与 ~/.claude 目录里的其它文件（含凭据、模型配置与会话记录）不读不写：全局指令文件按完整路径逐个放行。
  *  - 指令文件只改动 <!-- ai-memory:start --> … <!-- ai-memory:end --> 之间的内容，
  *    其余内容原样保留；首次修改已有文件前先留一份 .bak（已存在则不再覆盖）。
  *  - 除这些 Markdown 文件、ZCode 的 setting.json（只取其中的项目路径）与本看板自己的
- *    config.json 外，不读不写任何文件，不涉及任何凭据。
+ *    config.json 外，不读不写任何文件，不涉及任何凭据。派发偏好（每端勾选的模型清单，只是模型名）
+ *    保存在 config.json 的 dispatchModels 里；「模型与分工」里按任务保存的分工配置（每个任务派给哪端、
+ *    用什么模型与推理强度）保存在 config.json 的 dispatchPlan 里，并镜像到已安装派发技能包的插件根目录
+ *    dispatch-plan.json（只有路由元信息，绝无凭据，见 skills-installer.mjs）。
+ *    首页上隐藏哪些 Agent 保存在 config.json 的 hiddenAgents 里。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -22,16 +29,143 @@ export const START_MARK = '<!-- ai-memory:start -->';
 export const END_MARK = '<!-- ai-memory:end -->';
 export const PROJECT_FILES = Object.freeze({ agents: 'AGENTS.md', claude: 'CLAUDE.md' });
 
-/** 用户明确允许写入的两个全局指令文件（相对主目录）。 */
+/** 用户明确允许写入的四个全局指令文件（相对主目录）。路径由传入的 home 拼出，不在代码里写死任何用户目录。 */
 const GLOBAL_TARGETS = Object.freeze({
   antigravity: { dir: '.gemini', file: 'GEMINI.md' },
   codex: { dir: '.codex', file: 'AGENTS.md' },
+  zcode: { dir: '.zcode', file: 'AGENTS.md' },
+  claude: { dir: '.claude', file: 'CLAUDE.md' },
 });
+/** 可以被选作「主 Agent」的 Agent（Antigravity / Codex / ZCode）。Claude Code 只接入约定，不参与分工与派发。 */
+const PRIMARY_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
 const PLUGIN_RULE = ['config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'];
 const MAX_INSTRUCTION_BYTES = 2 << 20;
 const SETTING_MAX_BYTES = 1 << 20;
 const MAX_MANUAL_PROJECTS = 20;
 const CONVENTION_RE = /ai-memory|MEMORY\.md/i;
+/** 首页上各有一列的 Agent。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
+export const BOARD_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
+/** 可以保存派发偏好的 Agent（同上三个）；每个清单最多这么多模型，顺序即优先级（第一个是默认模型）。 */
+const DISPATCH_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
+const MAX_DISPATCH_MODELS = 12;
+/** 模型名只认目录里出现过的写法（字母数字开头，不含空白与 shell 元字符）：它会原样写进偏好文件，并作为参数传给派发脚本。 */
+const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,79}$/;
+
+/**
+ * 首页展示设置的规范化：首页上隐藏的 Agent（按固定顺序去重的数组）。
+ * strict（来自请求）时不是数组、或出现首页没有列的 Agent 就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
+ */
+export function normalizeHiddenAgents(raw, strict = false) {
+  if (!Array.isArray(raw)) {
+    if (strict) throw new UserError('首页展示设置格式不正确');
+    return [];
+  }
+  if (strict) {
+    for (const item of raw) {
+      if (typeof item !== 'string' || !BOARD_AGENTS.includes(item)) throw new UserError(`首页没有这个 Agent 的列：${String(item).slice(0, 40)}`);
+    }
+  }
+  return BOARD_AGENTS.filter((key) => raw.includes(key));
+}
+
+/**
+ * 派发偏好的规范化：{ antigravity: [模型…], codex: […], zcode: […] }，每个清单按顺序去重，空清单去掉。
+ * strict（来自请求）时格式不对就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
+ */
+export function normalizeDispatchModels(raw, strict = false) {
+  const fail = (message) => {
+    if (strict) throw new UserError(message);
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('派发偏好格式不正确');
+    return {};
+  }
+  const out = {};
+  for (const [key, list] of Object.entries(raw)) {
+    if (!DISPATCH_AGENTS.includes(key)) {
+      fail(`未知的 Agent：${String(key).slice(0, 40)}`);
+      continue;
+    }
+    if (!Array.isArray(list)) {
+      fail('每个 Agent 的模型清单必须是数组');
+      continue;
+    }
+    const ids = [];
+    for (const id of list) {
+      if (typeof id !== 'string' || !MODEL_ID_RE.test(id)) {
+        fail(`${key} 的模型名格式不正确`);
+        continue;
+      }
+      if (!ids.includes(id)) ids.push(id);
+    }
+    if (ids.length > MAX_DISPATCH_MODELS) fail(`每个 Agent 最多勾选 ${MAX_DISPATCH_MODELS} 个模型`);
+    if (ids.length) out[key] = ids.slice(0, MAX_DISPATCH_MODELS);
+  }
+  return out;
+}
+
+/** 两份派发偏好是否一样（与键的顺序无关；同一个清单内顺序不同算不一样，第一个是默认模型）。 */
+const sameDispatchModels = (a, b) => {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+};
+
+/** 「模型与分工」里可按任务调配的三个任务；orchestrate（理解需求与统筹）固定由主 Agent 负责，不接受配置。 */
+export const DISPATCH_TASK_KEYS = Object.freeze(['implement', 'debug', 'review']);
+/** 推理强度：小写字母、最多 24 个字符（与各端的档位名一致）。 */
+export const EFFORT_RE = /^[a-z]{1,24}$/;
+
+/**
+ * 分工配置的规范化：{ implement: { agent, model, effort }, … }。model / effort 为空串表示「不指定，沿用该端默认」。
+ * strict（来自请求）时格式不对就报错——包括试图修改 orchestrate；否则（来自 config.json）静默丢弃不合法的项，
+ * 启动不因为一个字段坏了就失败。
+ */
+export function normalizeDispatchPlan(raw, strict = false) {
+  const fail = (message) => {
+    if (strict) throw new UserError(message);
+  };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    fail('分工配置格式不正确');
+    return {};
+  }
+  const out = {};
+  for (const [key, value] of Object.entries(raw)) {
+    if (key === 'orchestrate') {
+      fail('理解需求与统筹步骤固定由主 Agent 负责，不可修改');
+      continue;
+    }
+    if (!DISPATCH_TASK_KEYS.includes(key)) {
+      fail(`未知的任务：${String(key).slice(0, 40)}`);
+      continue;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) {
+      fail(`${key} 的配置格式不正确`);
+      continue;
+    }
+    if (!DISPATCH_AGENTS.includes(value.agent)) {
+      fail(`${key} 的执行 Agent 不正确`);
+      continue;
+    }
+    const model = value.model ?? '';
+    if (typeof model !== 'string' || (model && !MODEL_ID_RE.test(model))) {
+      fail(`${key} 的模型名格式不正确`);
+      continue;
+    }
+    const effort = value.effort ?? '';
+    if (typeof effort !== 'string' || (effort && !EFFORT_RE.test(effort))) {
+      fail(`${key} 的推理强度格式不正确`);
+      continue;
+    }
+    out[key] = { agent: value.agent, model, effort };
+  }
+  return out;
+}
+
+/** 两份分工配置是否一样（与键的顺序无关；同一任务内 agent / model / effort 都相同才算一样）。 */
+const sameDispatchPlan = (a, b) => {
+  const keys = Object.keys(a);
+  return keys.length === Object.keys(b).length && keys.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
+};
 
 /** 主目录下不允许当作记忆目录或项目目录的路径段。 */
 const SENSITIVE_COMPONENTS = new Set([
@@ -334,7 +468,12 @@ function createPathPolicy(home) {
  */
 export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskWorkspaces = () => [], onMemoryDirChanged = () => {} }) {
   const policy = createPathPolicy(home);
-  const skillsInstaller = createSkillsInstaller({ home });
+  let dispatchModels = {};
+  let dispatchPlan = {};
+  let primaryAgent = null;
+  let hiddenAgents = [];
+  let hiddenAgentsError = null;
+  const skillsInstaller = createSkillsInstaller({ home, dispatchModels: () => dispatchModels, primaryAgent: () => primaryAgent, dispatchPlan: () => dispatchPlan });
   const settingsFile = path.join(boardDir, 'config.json');
   const defaultMemoryDir = path.join(home, '.ai-memory');
   let memoryDir = defaultMemoryDir;
@@ -345,17 +484,33 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     return fs.readFileSync(file, 'utf8');
   };
 
+  // config.json 里只认下面这些字段；没写记忆目录（或文件还不存在）就用默认目录，不算错误
   try {
-    const saved = JSON.parse(readText(settingsFile)).memoryDir;
-    const res = policy.resolveMemoryDir(saved);
-    if (!res.ok) settingsError = `config.json 里的记忆目录无效（${res.reason}），已回退到默认目录`;
-    else memoryDir = res.path;
+    const saved = JSON.parse(readText(settingsFile));
+    if (typeof saved?.memoryDir === 'string' && saved.memoryDir.trim()) {
+      const res = policy.resolveMemoryDir(saved.memoryDir);
+      if (!res.ok) settingsError = `config.json 里的记忆目录无效（${res.reason}），已回退到默认目录`;
+      else memoryDir = res.path;
+    }
+    if (PRIMARY_AGENTS.includes(saved?.primaryAgent)) primaryAgent = saved.primaryAgent;
+    dispatchModels = normalizeDispatchModels(saved?.dispatchModels);
+    dispatchPlan = normalizeDispatchPlan(saved?.dispatchPlan);
+    hiddenAgents = normalizeHiddenAgents(saved?.hiddenAgents);
+    // 全部隐藏会让首页一列不剩：当作没保存过（全部展示），并在「首页展示」里说明
+    if (hiddenAgents.length >= BOARD_AGENTS.length) {
+      hiddenAgents = [];
+      hiddenAgentsError = 'config.json 里把全部 Agent 都设成了隐藏，已回退到全部展示';
+    }
   } catch (err) {
     if (err.code !== 'ENOENT') settingsError = 'config.json 无法解析，已回退到默认目录';
   }
 
-  function saveSettings(dir) {
-    atomicWrite(settingsFile, `${JSON.stringify({ memoryDir: dir }, null, 2)}\n`, 0o644);
+  /** 整份读写、只覆盖传入的字段：记忆目录、主 Agent、派发偏好、分工配置与首页展示的选择互不覆盖。 */
+  function saveSettings(patch) {
+    let current = null;
+    try { current = JSON.parse(readText(settingsFile)); } catch { current = null; }
+    const base = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+    atomicWrite(settingsFile, `${JSON.stringify({ ...base, ...patch }, null, 2)}\n`, 0o644);
   }
 
   function describeFile(file) {
@@ -374,6 +529,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
 
   // write：文件不存在；update：托管块与当前模板不一致；adopt：已有手工写的约定，可在保留原文的前提下追加托管块
   const actionOf = (info) => (info.state === 'absent' ? 'write' : info.state === 'manual' ? 'adopt' : info.state === 'managed' && !info.upToDate ? 'update' : null);
+  /** 各端统一的接入状态：state / action 与按钮一一对应，页面不必再按端区分。 */
+  const channelOf = (info) => ({ state: info.state, upToDate: info.upToDate, action: actionOf(info), note: info.note ?? null, file: { path: info.path, exists: info.exists, mtimeMs: info.mtimeMs ?? null } });
 
   /** ZCode 设置里只取项目路径；其余字段解析后即丢弃，不输出。 */
   function readSettingProjects() {
@@ -445,8 +602,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     const pluginEnabled = Boolean(pluginStat?.isFile()) && pluginHas;
     const geminiInfo = describeFile(gemini);
     const codexInfo = describeFile(codex);
-    const zcodeGlobal = path.join(home, '.zcode', 'AGENTS.md');
-    const zcodeGlobalText = lstat(zcodeGlobal)?.isFile() && lstat(zcodeGlobal).size <= MAX_INSTRUCTION_BYTES ? safeRead(zcodeGlobal) : null;
+    const zcodeInfo = describeFile(path.join(home, GLOBAL_TARGETS.zcode.dir, GLOBAL_TARGETS.zcode.file));
+    const claudeInfo = describeFile(path.join(home, GLOBAL_TARGETS.claude.dir, GLOBAL_TARGETS.claude.file));
+    const skills = skillsInstaller.inspect(memoryDir);
+    const pluginRule = skills.items.find((item) => item.id === 'shared-memory-rule') ?? null;
     const known = knownProjects();
     for (const raw of extraProjects.slice(0, MAX_MANUAL_PROJECTS)) {
       const parsed = policy.parseInput(raw);
@@ -460,6 +619,14 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       isDefault: memoryDir === defaultMemoryDir,
       settingsFile,
       settingsError,
+      primaryAgent,
+      // 用户保存的派发偏好：{ antigravity: [模型…], codex: […], zcode: […] }，顺序即优先级
+      dispatchModels: { ...dispatchModels },
+      // 用户保存的分工配置（只含调配过的任务）：{ implement: { agent, model, effort }, … }
+      dispatchPlan: { ...dispatchPlan },
+      // 首页上隐藏的 Agent（看板自己的设置，不写进任何 Agent 的文件）；hiddenAgentsError：保存的值不合法、已回退时的说明
+      hiddenAgents: [...hiddenAgents],
+      hiddenAgentsError,
       memory: {
         dir: memoryDir,
         exists: dirOk,
@@ -475,19 +642,27 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
           gemini: { ...geminiInfo, action: pluginEnabled && geminiInfo.state === 'absent' ? null : actionOf(geminiInfo), needed: !pluginEnabled },
         },
         codex: { ...codexInfo, action: actionOf(codexInfo) },
-        zcode: { global: { path: zcodeGlobal, exists: zcodeGlobalText !== null, hasConvention: zcodeGlobalText !== null && CONVENTION_RE.test(zcodeGlobalText) } },
+        zcode: { global: { ...zcodeInfo, action: actionOf(zcodeInfo), hasConvention: zcodeInfo.state === 'manual' || zcodeInfo.state === 'managed' } },
+        claude: { ...claudeInfo, action: actionOf(claudeInfo) },
+      },
+      // 各端同一套状态，页面按同一种卡片展示。state 见 inspectInstruction；action 是页面上那颗按钮要做的事
+      // （write 写入约定 / adopt 追加托管块 / update 更新托管块）；Antigravity 经技能包接入时 action 为 null，要更新走技能包安装。
+      // Claude Code 只在这里出现：它不参与主 Agent、分工与派发，看板也不监控它的会话。
+      agents: {
+        antigravity: pluginEnabled
+          ? { channel: 'plugin', state: 'managed', upToDate: pluginRule?.status === 'up-to-date', action: null, file: { path: plugin, exists: true } }
+          : { channel: 'file', ...channelOf(geminiInfo) },
+        codex: { channel: 'file', ...channelOf(codexInfo) },
+        zcode: { channel: 'file', ...channelOf(zcodeInfo) },
+        claude: { channel: 'file', ...channelOf(claudeInfo) },
       },
       projects: {
         setting: { path: known.setting.file, exists: known.setting.exists, error: known.setting.error },
         items: describeProjects(known),
       },
-      skills: skillsInstaller.inspect(memoryDir),
+      skills,
       blockPreview: renderConventionBlock(memoryDir),
     };
-  }
-
-  function safeRead(file) {
-    try { return readText(file); } catch { return null; }
   }
 
   function normalizeAction(body) {
@@ -497,6 +672,24 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       return { action, dir: body.dir };
     }
     if (action === 'init-memory') return { action };
+    if (action === 'set-primary-agent') {
+      if (!PRIMARY_AGENTS.includes(body.agent)) throw new UserError('未知的主 Agent');
+      return { action, agent: body.agent };
+    }
+    if (action === 'set-dispatch-models') {
+      // 整份替换：页面上每次都提交完整的勾选结果
+      return { action, models: normalizeDispatchModels(body.models, true) };
+    }
+    if (action === 'set-dispatch-plan') {
+      // 整份替换：页面上每次都提交完整的调配结果（只含与默认推荐不同的任务）
+      return { action, plan: normalizeDispatchPlan(body.plan, true) };
+    }
+    if (action === 'set-hidden-agents') {
+      // 整份替换：页面上每次都提交完整的勾选结果（被隐藏的那些）；全部隐藏会让首页一列不剩
+      const agents = normalizeHiddenAgents(body.agents, true);
+      if (agents.length >= BOARD_AGENTS.length) throw new UserError('首页至少保留一个 Agent');
+      return { action, agents };
+    }
     if (action === 'write-global') {
       if (!Object.hasOwn(GLOBAL_TARGETS, body.target)) throw new UserError('未知的写入目标');
       return { action, target: body.target };
@@ -536,11 +729,62 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       if (!res.ok) throw new UserError(res.reason);
       if (res.path === memoryDir) results.push({ action: action.action, file: memoryDir, outcome: 'unchanged', message: '与当前目录相同' });
       else {
-        saveSettings(res.path);
+        saveSettings({ memoryDir: res.path });
         memoryDir = res.path;
         settingsError = null;
         onMemoryDirChanged();
         results.push({ action: action.action, file: memoryDir, outcome: 'updated', message: res.exists ? '已切换记忆目录' : '已切换记忆目录（目录尚不存在，可初始化标准模板）' });
+      }
+      return results;
+    }
+    if (action.action === 'set-primary-agent') {
+      if (primaryAgent === action.agent) results.push({ action: action.action, outcome: 'unchanged', message: '主 Agent 未变' });
+      else {
+        saveSettings({ primaryAgent: action.agent });
+        primaryAgent = action.agent;
+        settingsError = null;
+        results.push({ action: action.action, agent: action.agent, file: settingsFile, outcome: 'updated', message: '已保存主 Agent' });
+        // 分工路由文件里记着主 Agent：切换后同步镜像（装了技能包才会写）
+        const planRes = skillsInstaller.writeDispatchPlan(memoryDir);
+        if (planRes) results.push({ action: action.action, ...planRes });
+      }
+      return results;
+    }
+    if (action.action === 'set-dispatch-models') {
+      if (sameDispatchModels(dispatchModels, action.models)) results.push({ action: action.action, outcome: 'unchanged', message: '派发偏好未变' });
+      else {
+        saveSettings({ dispatchModels: action.models });
+        dispatchModels = action.models;
+        settingsError = null;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已保存派发偏好' });
+      }
+      // 已安装的派发技能包里各镜像一份（派发脚本运行时读它）；包没装时安装器返回 null，不写
+      for (const agent of ['codex', 'zcode']) {
+        const res = skillsInstaller.writeDispatchPreference(agent, memoryDir);
+        if (res) results.push({ action: action.action, agent, ...res });
+      }
+      return results;
+    }
+    if (action.action === 'set-dispatch-plan') {
+      if (sameDispatchPlan(dispatchPlan, action.plan)) results.push({ action: action.action, outcome: 'unchanged', message: '分工配置未变' });
+      else {
+        saveSettings({ dispatchPlan: action.plan });
+        dispatchPlan = action.plan;
+        settingsError = null;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已保存分工配置' });
+      }
+      // 插件根目录再镜像一份路由文件（装了任一技能包才会写）；没装时安装器返回 null，不写
+      const res = skillsInstaller.writeDispatchPlan(memoryDir);
+      if (res) results.push({ action: action.action, ...res });
+      return results;
+    }
+    if (action.action === 'set-hidden-agents') {
+      if (JSON.stringify(hiddenAgents) === JSON.stringify(action.agents)) results.push({ action: action.action, outcome: 'unchanged', message: '首页展示未变' });
+      else {
+        saveSettings({ hiddenAgents: action.agents });
+        hiddenAgents = action.agents;
+        hiddenAgentsError = null;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: hiddenAgents.length ? `首页已隐藏 ${hiddenAgents.length} 个 Agent` : '首页已恢复全部展示' });
       }
       return results;
     }
@@ -604,6 +848,11 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     memoryDir: () => memoryDir,
     memoryIndexPath: () => path.join(memoryDir, 'MEMORY.md'),
     projectsIndexPath: () => path.join(memoryDir, 'projects'),
+    primaryAgent: () => primaryAgent,
+    dispatchModels: () => dispatchModels,
+    dispatchPlan: () => dispatchPlan,
+    /** 首页上隐藏的 Agent（只读数组）：快照与 SSE 每一拍都带上它，页面据此显示或隐藏对应的列。 */
+    hiddenAgents: () => [...hiddenAgents],
     settingsFile,
     inspect,
     apply,

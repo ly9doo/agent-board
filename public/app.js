@@ -9,6 +9,9 @@
 
   const THEME_KEY = 'agent-board-theme';
   const USAGE_OPEN_KEY = 'agent-board-usage-open';
+  /** 首页上隐藏了哪些 Agent：上次从服务端拿到的值缓存在这里，只为首屏不闪，真值始终以服务端为准。 */
+  const HIDDEN_KEY = 'agent-board-hidden-agents';
+  const AGENTS = ['antigravity', 'codex', 'zcode'];
 
   // 主题在首屏绘制前确定（本脚本于 <head> 内同步加载），避免深浅色闪变
   (() => {
@@ -18,8 +21,18 @@
     document.documentElement.dataset.theme = theme;
   })();
 
+  // 首页展示设置同理：正文还没解析时先把上次保存的值写到 <html> 上，由样式表藏起对应的列，避免先画三列再收起
+  (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(HIDDEN_KEY) ?? '[]');
+      if (Array.isArray(saved)) {
+        const hidden = saved.filter((key) => AGENTS.includes(key));
+        if (hidden.length) document.documentElement.dataset.hiddenAgents = hidden.join(' ');
+      }
+    } catch { /* 缓存不可用：等首份快照 */ }
+  })();
+
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  const AGENTS = ['antigravity', 'codex', 'zcode'];
   const STATUS_ORDER = ['running', 'blocked', 'error', 'idle', 'completed'];
   const STATUS_LABEL = { running: '运行中', blocked: '受阻', error: '出错', idle: '空闲', completed: '完成' };
   const CONN_LABEL = { connecting: '连接中…', live: '在线', reconnecting: '重连中…', stale: '数据延迟' };
@@ -46,7 +59,7 @@
   const ALL_TAB = '__all__';
   const AGENT_LABEL = { antigravity: 'Antigravity', codex: 'Codex', zcode: 'ZCode' };
 
-  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false };
+  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false, hidden: [], hiddenSig: null };
 
   const el = (tag, className) => {
     const node = document.createElement(tag);
@@ -358,11 +371,13 @@
     card[name] = rows;
   }
 
-  // ---- 三端各自的行模型 --------------------------------------------------------
+  // ---- 各端各自的行模型 --------------------------------------------------------
   /** 运行中的卡片第一行：当前阶段与本阶段已用时（逐秒刷新）。只有运行中的会话带 phase。 */
   function phaseRow(item, agent) {
-    const phase = item.status === 'running' ? item.phase : null;
+    let phase = item.status === 'running' ? item.phase : null;
     if (!phase) return null;
+    // 占位卡片（按进程启动时间显示）还没有日志，不显示「日志多久前有写入」
+    if (item.provisional) phase = { ...phase, aliveMs: null };
     return {
       key: 'phase',
       type: 'phase',
@@ -415,7 +430,9 @@
         progress?.outputTokens != null ? `本轮输出 ${fmtCount(progress.outputTokens)} tokens${progress.partial ? '（下限）' : ''}` : '',
       ].filter(Boolean);
       if (tokens.length) meta.push({ key: 'tokens', type: 'meta', icon: 'database', text: tokens.join(' · '), title: '上下文 = 最近一次模型调用的输入规模；本轮输出 = 本轮累计生成' });
-      meta.push({ key: 'id', type: 'meta', icon: 'bolt', text: item.id, mono: true, title: 'ZCode 任务（会话）ID' });
+      meta.push(item.provisional
+        ? { key: 'id', type: 'meta', icon: 'bolt', text: `本机进程 ${item.provisional.pid}`, mono: true, title: 'ZCode CLI 进程的 PID；会话 ID 要等第一条模型调用记录写入后才有' }
+        : { key: 'id', type: 'meta', icon: 'bolt', text: item.id, mono: true, title: 'ZCode 任务（会话）ID' });
       return { body, meta };
     },
 
@@ -534,6 +551,7 @@
       jumpLinks: AGENTS.map((key) => document.querySelector(`.jump__link[data-agent="${key}"]`)),
       jumpCounts: AGENTS.map((key) => document.querySelector(`.jump__count[data-count="${key}"]`)),
       cols: Object.fromEntries(AGENTS.map((key) => [key, {
+        section: $(`col-${key}`),
         chips: $(`chips-${key}`),
         chipsSig: null,
         source: $(`src-${key}`),
@@ -594,9 +612,10 @@
       setText(refs.updateText, `${parts.join('；')}。`);
     }
 
-    /** 服务端只知道页面文件「相对它启动」有没有变；与本页加载时记下的指纹相同，说明本页已经是最新版，不必再提示刷新。 */
+    /** 服务端只知道页面文件「相对它启动」有没有变，服务重启后它一律回答「没变」；所以只和本页加载时记下的指纹比：
+     *  不同说明本页落后于磁盘上的文件（无论服务重启过没有），相同说明本页已是最新版。 */
     function assetsStale(update = state.snapshot?.update) {
-      if (!update?.assetsChanged) return false;
+      if (!update?.assetsSig || state.assetsSig == null) return false;
       return update.assetsSig !== state.assetsSig;
     }
 
@@ -700,7 +719,9 @@
         if (ts) {
           card.time.dateTime = new Date(ts).toISOString();
           card.time.dataset.ts = String(ts);
-          card.time.title = since ? `本轮开始于 ${fullTime(ts)}` : fullTime(ts);
+          card.time.title = since
+            ? `${item.provisional ? 'CLI 进程启动于' : '本轮开始于'} ${fullTime(ts)}`
+            : fullTime(ts);
         }
       }
       setData(card.time, 'tsKind', since ? 'duration' : null);
@@ -787,9 +808,33 @@
       }));
     }
 
+    /** 首页上当前展示的 Agent：在「记忆配置 → 5. Agent 接入 → 首页展示」里取消勾选的不占列，也不计入标题上的运行数与用量看板。 */
+    const shownAgents = () => AGENTS.filter((key) => !state.hidden.includes(key));
+
+    /** 应用首页展示设置：列与快捷跳转直接藏起来，用量面板里对应的卡片摘掉；重新展示后由随后的一次渲染补回来。 */
+    function applyHidden(hidden) {
+      const list = AGENTS.filter((key) => Array.isArray(hidden) && hidden.includes(key));
+      const sig = list.join('|');
+      if (sig === state.hiddenSig) return;
+      state.hidden = list;
+      state.hiddenSig = sig;
+      AGENTS.forEach((key, index) => {
+        const hide = list.includes(key);
+        refs.cols[key].section.hidden = hide;
+        refs.jumpLinks[index].hidden = hide;
+      });
+      if (list.length) document.documentElement.dataset.hiddenAgents = list.join(' ');
+      else delete document.documentElement.dataset.hiddenAgents;
+      try { localStorage.setItem(HIDDEN_KEY, JSON.stringify(list)); } catch { /* 存储不可用时仅本次生效 */ }
+      for (const key of list) usageDom.agents.get(key)?.root.remove();
+      // 列数变了，剩下几列的宽度跟着变：折叠摘要是否被截断要全部重量一次
+      for (const key of shownAgents()) for (const wrap of refs.cols[key].cards.querySelectorAll('.clamp')) wrap.dataset.dirty = '';
+    }
+
     function renderJump(agents) {
       let running = 0;
-      AGENTS.forEach((key, index) => {
+      for (const key of shownAgents()) {
+        const index = AGENTS.indexOf(key);
         const counts = agents[key]?.counts ?? {};
         running += counts.running ?? 0;
         const attention = (counts.blocked ?? 0) + (counts.error ?? 0);
@@ -799,7 +844,7 @@
         setText(count, String(counts.running || attention));
         refs.jumpLinks[index].title = counts.running ? `${counts.running} 个任务运行中` : attention ? `${attention} 个任务受阻或出错` : '';
         setData(refs.jumpLinks[index], 'alert', alert);
-      });
+      }
       document.title = running > 0 ? `(${running}) ${baseTitle}` : baseTitle;
     }
 
@@ -971,7 +1016,8 @@
       if (!snapshot) return;
       const agents = snapshot.agents ?? {};
       const sources = snapshot.sources ?? {};
-      for (const key of AGENTS) renderAgent(key, agents[key] ?? {}, sources[key] ?? { ok: false, error: '无数据源状态' });
+      applyHidden(snapshot.hiddenAgents);
+      for (const key of shownAgents()) renderAgent(key, agents[key] ?? {}, sources[key] ?? { ok: false, error: '无数据源状态' });
       renderDispatches(agents.codex?.dispatches ?? []);
       renderJump(agents);
       renderMemory(snapshot.memory ?? { available: false, projects: [], recentHandoffs: [] });
@@ -1434,9 +1480,9 @@
       }
     }
 
-    function renderKpis(agents, models) {
+    function renderKpis(agents, models, keys) {
       const k = usageDom.kpis;
-      const sum = (pick) => AGENTS.reduce((total, key) => total + pick(agents[key] ?? {}), 0);
+      const sum = (pick) => keys.reduce((total, key) => total + pick(agents[key] ?? {}), 0);
       const input = sum((a) => a.today?.input ?? 0);
       const cached = sum((a) => a.today?.cached ?? 0);
       const errors = sum((a) => a.today?.errors ?? 0);
@@ -1444,7 +1490,7 @@
       const rates5 = models.map((m) => m.rate?.tokPerMin5m).filter(Number.isFinite);
       const rates30 = models.map((m) => m.rate?.tokPerMin30m).filter(Number.isFinite);
       const sumAll = (values) => values.reduce((acc, value) => acc + value, 0);
-      const scanning = AGENTS.some((key) => agents[key]?.scanning);
+      const scanning = keys.some((key) => agents[key]?.scanning);
       const live = models.filter((m) => m.turn).length;
       setText(k.calls.value, `${fmtCount(sum((a) => a.today?.calls ?? 0))} 次`);
       setText(k.calls.note, `${models.length} 个模型${errors ? ` · 出错 ${errors}` : ''}${scanning ? ' · 正在统计今日记录…' : ''}`);
@@ -1452,7 +1498,7 @@
       setText(k.output.note, input ? `输入 ${fmtTokens(input)} · 缓存命中 ${Math.round((cached / input) * 100)}%` : '');
       // 一个速率样本都没有（刚过零点、还在统计、日志读不了）时不写「平均 0.0」，直接说明原因
       const noRate = scanning ? '正在统计今日记录…'
-        : AGENTS.every((key) => agents[key] && !agents[key].ok) ? '日志读取失败，没有速率数据'
+        : keys.every((key) => agents[key] && !agents[key].ok) ? '日志读取失败，没有速率数据'
         : models.length ? '刚过零点，暂无速率' : '今天还没有模型调用';
       setText(k.rate.value, rates5.length ? `${fmtRate(sumAll(rates5))} tok/min` : '—');
       setText(k.rate.note, rates5.length ? `近 30 分钟平均 ${fmtRate(sumAll(rates30))} tok/min` : noRate);
@@ -1506,7 +1552,9 @@
     function renderUsage() {
       const usage = state.snapshot?.usage;
       const agents = usage?.agents ?? {};
-      const models = AGENTS.flatMap((key) => agents[key]?.models ?? []);
+      // 首页上隐藏的 Agent 在这里也不展示：汇总数字只算展示着的几端
+      const shown = shownAgents();
+      const models = shown.flatMap((key) => agents[key]?.models ?? []);
       // 按钮上的小信号：有模型近 5 分钟内调用过
       setData(refs.usageBtn, 'live', models.some((m) => m.lastAtMs && state.now - m.lastAtMs < 5 * 60e3) ? true : null);
       if (!state.usageOpen) return;
@@ -1521,8 +1569,8 @@
       }
       const day = new Date(usage.dayStartMs || state.now);
       setText(refs.usageSub, `今日 ${pad2(day.getMonth() + 1)}-${pad2(day.getDate())} 00:00 起 · 只读本机日志，日志里没有的项如实标注「未提供」 · Esc 或点击面板外收起`);
-      renderKpis(agents, models);
-      for (const key of AGENTS) renderUsageAgent(key, agents[key] ?? {});
+      renderKpis(agents, models, shown);
+      for (const key of shown) renderUsageAgent(key, agents[key] ?? {});
     }
 
     function setUsageOpen(open, focus) {

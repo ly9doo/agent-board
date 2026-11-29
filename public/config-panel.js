@@ -1,6 +1,9 @@
 /*
- * 「记忆配置」弹窗：检测三端是否接入共享记忆，并在白名单路径内一键写入约定。
- * - 写入前在弹窗内二次确认（不使用原生 confirm），结果在弹窗内即时反馈；
+ * 「记忆配置」弹窗：在一台新机器上按 1 → 7 把多 Agent 协作配起来。
+ *  1 环境扫描 → 2 选择主 Agent → 3 模型与分工建议 → 4 建立共享记忆 → 5 Agent 接入 → 6 安装技能包（可选）→ 7 按项目接入（可选）
+ * - 七个功能区块各是一个 tab（见 TABS）：宽屏 tab 竖排在左、内容在右，窄屏 tab 排在上方；一次只渲染当前 tab 的区块；
+ * - 写入前在弹窗内二次确认（不使用原生 confirm；确认块出现后又改了它依赖的选项即作废），结果留在发起操作的那个 tab 里即时反馈；
+ * - 「5. Agent 接入 → 首页展示」只改看板自己的 config.json（不碰任何 Agent 的文件）：勾选后点保存即可，不需要确认块；
  * - 动态内容一律通过 textContent 写入、不拼接 innerHTML（严格 CSP）；
  * - 布局小工具由 app.js 暴露的 window.AgentBoard.ui 提供。
  */
@@ -19,10 +22,25 @@
     refused: { label: '不改动', tone: 'idle' },
   };
   const ACTION = {
-    write: { label: '写入约定', hint: '文件不存在：将新建文件并写入共享记忆约定。' },
-    adopt: { label: '追加托管块', hint: '文件里已有手工写的约定：原文全部保留，只在末尾追加托管块。' },
-    update: { label: '更新托管块', hint: '记忆目录有变化：只替换托管块内的内容，其余保留。' },
+    write: { label: '写入约定', hint: '文件还不存在：新建文件并写入托管块。' },
+    adopt: { label: '追加托管块', hint: '文件里已经有你手写的记忆约定：原文一字不改，只在末尾追加托管块，之后由看板统一维护。' },
+    update: { label: '更新托管块', hint: '托管块还在，但内容与当前模板不一致（通常是切换了记忆目录或看板升级了模板）：只替换两个标记之间的内容。' },
   };
+  /** Antigravity 经技能包接入时没有托管块：规则是技能包里的一整个文件，更新 = 用当前模板覆盖它。 */
+  const PLUGIN_UPDATE = { label: '更新规则文件', hint: '技能包里的规则与当前模板不一致（改过，或装的是旧版）。更新只覆盖技能包里的这一个文件，更新前留 .bak 备份。' };
+  /** 「Agent 接入」的统一状态：同一份文字、同一种颜色，不再按端区分。琥珀色 = 还差一步，灰色 = 还没有，绿色 = 已完成。 */
+  const CONNECTED = {
+    absent: { label: '未接入', tone: 'idle' },
+    manual: { label: '已有手写约定', tone: 'blocked' },
+    managed: { label: '已接入', tone: 'running' },
+    broken: { label: '标记块损坏', tone: 'error' },
+    symlink: { label: '符号链接，不改动', tone: 'idle' },
+    notfile: { label: '非普通文件，不改动', tone: 'idle' },
+    toolarge: { label: '文件过大，不改动', tone: 'idle' },
+    unreadable: { label: '无法读取', tone: 'error' },
+    refused: { label: '不改动', tone: 'idle' },
+  };
+  const CLI_SOURCE = { env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', home: '用户目录' };
   const OUTCOME = { created: '已新建', updated: '已更新', unchanged: '无需改动', skipped: '已跳过', failed: '未写入' };
   const OUTCOME_TONE = { created: 'ok', updated: 'ok', unchanged: '', skipped: 'warn', failed: 'error' };
   const SOURCE = { recentProjects: '最近项目', session: '最近会话', tasks: '任务索引', manual: '手动添加' };
@@ -30,9 +48,22 @@
   const AGENT_META = {
     antigravity: { mark: 'A', name: 'Antigravity' },
     codex: { mark: 'C', name: 'Codex' },
-    zcode: { mark: 'Z', name: 'ZCode（智谱）' },
+    zcode: { mark: 'Z', name: 'ZCode', sub: '智谱' },
+    claude: { mark: 'Cl', name: 'Claude Code' },
   };
+  /** 首页上各有一列的 Agent（与服务端一致）。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
+  const HOME_AGENTS = ['antigravity', 'codex', 'zcode'];
   const MAX_PROJECTS = 20;
+  /** 与服务端一致（服务端仍是最终判定）：可按任务调配的三个任务；不带某一步提交 = 该步恢复默认推荐。 */
+  const DISPATCH_TASKS = ['implement', 'debug', 'review'];
+  const TASK_NAME = { implement: '实现', debug: '查问题', review: '评审' };
+  /** 所选 Agent 在这一步怎么生效（与服务端 DISPATCH_EFFECT 同义，按当前草稿实时展示）。 */
+  const AGENT_EFFECT = {
+    antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切。',
+    codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置。',
+    zcode: '写入分工配置供主 Agent 参考；因 ZCode 命令行无 --model 参数，实际模型由 ZCode 桌面端默认设置决定。',
+  };
+  const AGENT_KEYS = Object.keys(AGENT_META);
 
   let el;
   let icon;
@@ -46,6 +77,17 @@
     config: null, nonce: '', manual: [], selected: new Set(), withClaude: false,
     skillSelected: new Set(), skillOverwrite: false,
     pending: null, busy: false, results: null, loadError: null, addError: null, dirDraft: '', projectDraft: '', previewOpen: false,
+    explainOpen: false, primaryDraft: null,
+    /** 「首页展示」的勾选草稿（展示着的 Agent，按固定顺序）；null = 还没改过，与已保存的一致。 */
+    shownDraft: null,
+    /** 「3. 模型与分工」的草稿：{ implement: { agent, model, effort }, … }；null = 尚未初始化（对齐服务端的生效分工）。 */
+    planDraft: null, planNotesOpen: false,
+    /** 当前显示的功能区块（TABS 里的 id）；结果块跟着发起操作的那个区块走。 */
+    tab: 'scan', resultsTab: null,
+    /** 各区块自己的滚动位置：切回来还在上次看到的地方。 */
+    tabScroll: {},
+    /** 为 true 时渲染后把焦点放回当前 tab（点选或方向键切换之后）。 */
+    focusTab: false,
   };
 
   // ---- 小构件 ----------------------------------------------------------------
@@ -175,11 +217,40 @@
     });
     actions.append(ok, cancel);
     box.append(list, actions);
-    queueMicrotask(() => ok.focus());
+    // 焦点落到「确认写入」上，但只在确认块刚出现时落一次：同一区块里改选项、或从别的 tab 切回来时不再抢焦点
+    if (!state.pending?.focused) {
+      if (state.pending) state.pending.focused = true;
+      queueMicrotask(() => ok.focus());
+    }
     return box;
   }
 
   const focusAction = (act) => refs.body.querySelector(`[data-act="${act}"]`);
+
+  /** 撤销确认块时播报的原因：说清楚改了什么、要写入得重新点哪颗按钮。 */
+  const RECONFIRM = {
+    plan: '确认块已撤销，要保存请重新点「保存分工配置」',
+    dir: '目录改了，确认块已撤销：要切换请重新点「保存目录」',
+    projects: '所选项目改了，确认块已撤销：要写入请重新点「写入所选项目」',
+    claude: '写入的文件改了，确认块已撤销：要写入请重新点「写入所选项目」',
+    skills: '所选技能包改了，确认块已撤销：要安装请重新点「安装 / 更新所选技能包」',
+    overwrite: '覆盖选项改了，确认块已撤销：要安装请重新点「安装 / 更新所选技能包」',
+  };
+  /** 依赖当前选项或检测结果的确认块：选项一改、或重新检测之后就作废；初始化记忆、写入约定、更新规则文件这类内容固定的不受影响。 */
+  const EDITABLE_CONFIRM = new Set(['plan', 'dir', 'projects', 'install-skills']);
+
+  /**
+   * 确认块只对它出现时的选项负责：之后又改了它依赖的选项，就把确认块摘掉，要写入得重新点一次。
+   * 只摘确认块、不重新渲染，焦点留在刚改的控件上；随后自己会渲染的调用方不传 message，由它合并进自己的播报里。
+   */
+  function dropConfirm(kind, message) {
+    const pending = state.pending;
+    if (!pending || (pending.kind !== kind && pending.action !== kind)) return false;
+    state.pending = null;
+    refs.panel?.querySelectorAll('.confirm').forEach((node) => node.remove());
+    if (message) announce(message);
+    return true;
+  }
 
   // ---- 各区块 ----------------------------------------------------------------
   function memoryStatus(memory) {
@@ -192,19 +263,627 @@
     return { label: '已就绪', tone: 'running' };
   }
 
+  // ---- 新机器向导：环境扫描 → 主 Agent → 模型与分工 --------------------------------
+  const wizardOf = () => state.config.wizard;
+
+  /** 环境扫描没出来时的说明：新服务端还没重启，或者扫描本身出错（记忆配置的其它部分照常可用）。 */
+  const wizardFallback = () => (state.config.wizardError
+    ? `环境扫描没有完成：${state.config.wizardError}。点「重新检测」再试一次；记忆配置的其它部分不受影响。`
+    : '当前运行的服务端还没有环境扫描：点页面顶部提示条里的「重启服务」，或运行 ./start.sh --restart 后再打开这个弹窗。');
+
+  const wizardNote = (section) => section.append(note(wizardFallback(), state.config.wizardError ? 'error' : undefined));
+
+  /** 区块标题（带序号），右侧可放一枚徽章。 */
+  function sectionHead(section, iconName, id, title, badge) {
+    const head = el('div', 'cfg__head');
+    const heading = titled('h3', 'cfg__title', iconName, title);
+    heading.id = id;
+    section.setAttribute('aria-labelledby', id);
+    head.append(heading);
+    if (badge) head.append(badge);
+    section.append(head);
+  }
+
+  /** 卡片标题行：标识 + 名称（+ 备注）+ 状态徽章。 */
+  function cardHead(kind, label, tone, title) {
+    const meta = AGENT_META[kind];
+    const head = el('div', 'cfg__card-head');
+    const mark = text('span', 'agent-mark', meta.mark);
+    mark.dataset.agent = kind;
+    mark.setAttribute('aria-hidden', 'true');
+    const heading = el('h4');
+    heading.append(text('span', '', meta.name));
+    if (meta.sub) heading.append(text('span', 'cfg__caption', meta.sub));
+    head.append(mark, heading, chip(label, tone, title));
+    return head;
+  }
+
+  /** 检测行列表：名称在左、结果在右；结果太长时整行换行，不挤坏名称。ok = 找到了，off = 没有或不适用。 */
+  function factList(rows) {
+    const list = el('dl', 'cfg__facts');
+    for (const [label, value, tone] of rows) {
+      const row = el('div', 'cfg__fact');
+      const data = text('dd', '', value);
+      setData(data, 'tone', tone);
+      row.append(text('dt', '', label), data);
+      list.append(row);
+    }
+    return list;
+  }
+
+  /** 这一端在协作里能扮演的角色。 */
+  function scanRole(agent) {
+    const parts = [];
+    if (agent.dispatch) {
+      const targets = agent.dispatch.targets.map((key) => AGENT_META[key].name).join('、');
+      if (!targets) parts.push('支持安装派发技能，但其它 Agent 的命令行都不可用，暂时没有可派发的对象');
+      else if (agent.dispatch.skillsInstalled) parts.push(`装有派发技能：可以把任务派给 ${targets} 的命令行`);
+      else parts.push(`支持安装派发技能：装上后可以把任务派给 ${targets} 的命令行`);
+    }
+    if (agent.canReceiveDispatch) parts.push('命令行可被派发任务');
+    return parts.length ? `${parts.join('；')}。` : '只能手动打开使用：不能派发任务，也不能被派发。';
+  }
+
+  function scanCard(agent) {
+    const card = el('article', 'cfg__card');
+    card.dataset.agent = agent.key;
+    card.append(cardHead(agent.key, agent.installed ? '已安装' : '未检测到', agent.installed ? 'completed' : 'idle'));
+    const rows = [['数据目录', agent.configDir.exists ? shortPath(agent.configDir.path) : '不存在', agent.configDir.exists ? 'ok' : 'off']];
+    if (agent.desktopApp.exists === null) rows.push(['桌面应用', '此系统不检测', 'off']);
+    else rows.push(['桌面应用', agent.desktopApp.exists ? baseName(agent.desktopApp.path) : '未发现', agent.desktopApp.exists ? 'ok' : 'off']);
+    if (agent.cli) rows.push(['命令行', agent.cli.ready ? (CLI_SOURCE[agent.cli.source] ?? '已找到') : '未找到', agent.cli.ready ? 'ok' : 'off']);
+    else rows.push(['命令行', '不提供', 'off']);
+    rows.push(['历史记录', agent.usedBefore ? '有会话记录' : '没有', agent.usedBefore ? 'ok' : 'off']);
+    card.append(factList(rows), note(scanRole(agent)));
+    return card;
+  }
+
+  function sectionScan() {
+    const section = el('section', 'cfg__sec');
+    const wizard = wizardOf();
+    if (!wizard) {
+      sectionHead(section, 'users', 'cfg-h-scan', '1. 环境扫描');
+      wizardNote(section);
+      return section;
+    }
+    const badge = scanStatus();
+    sectionHead(section, 'users', 'cfg-h-scan', '1. 环境扫描', chip(badge.label, badge.tone));
+    section.append(note(`按当前用户的主目录 ${shortPath(wizard.home)} 检测各端的安装位置：数据目录、桌面应用、命令行入口都是这台机器上的实际路径，没有写死的路径。装好或卸载某个 Agent 后点「重新检测」。`));
+    const grid = el('div', 'cfg__agents');
+    for (const agent of wizard.agents) grid.append(scanCard(agent));
+    section.append(grid);
+    section.append(note(wizard.node.ready
+      ? `运行看板用的 Node：${shortPath(wizard.node.path)}（${CLI_SOURCE[wizard.node.source] ?? ''}）`
+      : '没有找到 Node（需要 v22.13 及以上）：把 node 装到 ~/.local/bin/node 或 PATH 上的目录，或用 AGENT_BOARD_NODE 指定。'));
+    return section;
+  }
+
+  const primaryTraits = (agent) => [
+    agent.usedBefore ? '有历史会话' : '还没有使用记录',
+    agent.desktopApp.exists === true ? '已装桌面应用' : null,
+    agent.canReceiveDispatch ? '命令行可被派发' : null,
+  ].filter(Boolean).join(' · ');
+
+  function primaryOption(agent, wizard) {
+    const meta = AGENT_META[agent.key];
+    const recommended = wizard.recommended?.key === agent.key;
+    const label = el('label', 'cfg__choice');
+    const input = el('input');
+    input.type = 'radio';
+    input.name = 'cfgPrimary';
+    input.value = agent.key;
+    input.checked = (state.primaryDraft ?? wizard.primary) === agent.key;
+    input.disabled = state.busy;
+    input.setAttribute('aria-label', `主 Agent 选 ${meta.name}`);
+    const main = el('span', 'cfg__choice-main');
+    const top = el('span', 'cfg__choice-top');
+    const mark = text('span', 'agent-mark', meta.mark);
+    mark.dataset.agent = agent.key;
+    mark.setAttribute('aria-hidden', 'true');
+    top.append(mark, text('span', 'cfg__choice-name', meta.name));
+    if (recommended) top.append(chip('推荐', 'completed'));
+    if (wizard.primary === agent.key) top.append(chip('当前', 'running'));
+    main.append(top, text('span', 'cfg__meta', primaryTraits(agent)));
+    if (recommended && wizard.recommended.reasons.length) {
+      const list = el('ul', 'cfg__reasons');
+      for (const reason of wizard.recommended.reasons) list.append(text('li', '', reason));
+      main.append(list);
+    }
+    input.addEventListener('change', () => {
+      if (!input.checked) return;
+      state.primaryDraft = agent.key;
+      syncPrimary();
+    });
+    label.append(input, main);
+    return label;
+  }
+
+  function sectionPrimary() {
+    const section = el('section', 'cfg__sec');
+    const wizard = wizardOf();
+    if (!wizard) {
+      sectionHead(section, 'cpu', 'cfg-h-primary', '2. 选择主 Agent');
+      wizardNote(section);
+      return section;
+    }
+    const badge = primaryStatus();
+    sectionHead(section, 'cpu', 'cfg-h-primary', '2. 选择主 Agent', chip(badge.label, badge.tone));
+    section.append(note('主 Agent 负责理解需求、拆分任务、验收结果，并把进展写回共享记忆；其它 Agent 作为被派发的对象。推荐只是按本机情况给出的建议，由你决定，随时可以改。'));
+    const installed = wizard.agents.filter((agent) => agent.installed);
+    if (!installed.length) {
+      section.append(note('没有检测到任何 Agent。装好任意一端后点「重新检测」。', 'error'));
+      return section;
+    }
+    const group = el('div', 'cfg__choices');
+    group.setAttribute('role', 'radiogroup');
+    group.setAttribute('aria-label', '主 Agent');
+    for (const agent of installed) group.append(primaryOption(agent, wizard));
+    section.append(group);
+    const actions = el('div', 'cfg__actions');
+    const save = button('保存为主 Agent', 'btn--primary', 'check', 'save-primary');
+    save.addEventListener('click', () => {
+      const agent = state.primaryDraft ?? wizard.primary;
+      if (agent) send({ action: 'set-primary-agent', agent });
+    });
+    const status = text('span', 'cfg__count', '');
+    actions.append(save, status);
+    section.append(actions);
+    refs.primarySave = save;
+    refs.primaryStatus = status;
+    syncPrimary();
+    return section;
+  }
+
+  /** 单选变化时只切换选中样式与按钮状态，不重建列表（保留焦点）。 */
+  function syncPrimary() {
+    if (!refs.primarySave) return;
+    const wizard = wizardOf();
+    const chosen = state.primaryDraft ?? wizard?.primary ?? null;
+    for (const input of refs.body.querySelectorAll('input[name="cfgPrimary"]')) setData(input.closest('.cfg__choice'), 'selected', input.checked);
+    refs.primarySave.disabled = state.busy || !chosen || chosen === wizard?.primary;
+    const saved = wizard?.primary ? AGENT_META[wizard.primary]?.name ?? wizard.primary : '';
+    const pick = chosen ? AGENT_META[chosen]?.name ?? chosen : '';
+    setText(refs.primaryStatus, !chosen ? '先选一个 Agent' : chosen === wizard?.primary
+      ? `已保存：主 Agent 是 ${saved}`
+      : `保存后主 Agent 变为 ${pick}${saved ? `（现在是 ${saved}）` : ''}`);
+  }
+
+  function modelRow(model) {
+    const item = el('li', 'cfg__model');
+    const top = el('span', 'cfg__model-top');
+    top.append(text('span', 'cfg__model-name', model.id), chip(AGENT_META[model.agent]?.name ?? model.agent, 'idle'));
+    if (model.calls > 0) top.append(chip(model.days === 7 ? `近 ${model.days} 天约 ${model.calls} 次` : `今日 ${model.calls} 次`, 'completed'));
+    if (model.tasks != null) top.append(chip(`历史 ${model.tasks} 个任务`, 'completed'));
+    if (model.speed) top.append(chip(`约 ${model.speed.tokPerSec} tokens/秒`, 'running', `按 ${model.speed.samples} 次带耗时的调用估算`));
+    item.append(top);
+    item.append(text('span', 'cfg__meta', [
+      model.provider || '提供方未记录',
+      model.effort ? `推理强度 ${model.effort}${model.effortFrom === 'name' ? '（取自模型名）' : ''}` : '推理强度未记录',
+      model.lastAtMs ? `最近使用 ${fullTimeOf(model.lastAtMs)}` : '使用时间未记录',
+    ].join(' · ')));
+    return item;
+  }
+
+  // ---- 3. 模型与分工：四步分工卡片，按任务调配执行 Agent / 模型 / 推理强度 ------------------------
+  /** 旧版按 Agent 勾选的派发偏好（装技能包时会镜像进各派发技能包的 scripts/ 下）。 */
+  const savedModels = () => state.config?.wizard?.preference ?? state.config?.dispatchModels ?? {};
+  const savedPlan = () => state.config?.wizard?.dispatchPlan ?? state.config?.dispatchPlan ?? {};
+  const planRows = () => wizardOf()?.plan?.dispatch ?? [];
+  const rowOf = (id) => planRows().find((row) => row.id === id) ?? null;
+  const editableRows = () => DISPATCH_TASKS.map(rowOf).filter(Boolean);
+  const catalogGroupOf = (agentKey) => (wizardOf()?.catalog ?? []).find((group) => group.key === agentKey) ?? null;
+  const catalogModelOf = (agentKey, modelId) => (catalogGroupOf(agentKey)?.models ?? []).find((model) => model.id === modelId) ?? null;
+  const stepSelect = (task, field) => refs.body.querySelector(`.cfg__step[data-step="${task}"] .cfg__select[data-field="${field}"]`);
+
+  const sameChoice = (a, b) => (a?.agent ?? '') === (b?.agent ?? '') && (a?.model ?? '') === (b?.model ?? '') && (a?.effort ?? '') === (b?.effort ?? '');
+  /** 基准 = 服务端算好的生效分工（默认推荐 + 已保存且当前主 Agent 下合法的调配）。 */
+  const planBaseline = () => Object.fromEntries(editableRows().map((row) => [row.id, { agent: row.agentKey ?? '', model: row.model ?? '', effort: row.effort ?? '' }]));
+  const rowDirty = (row) => Boolean(state.planDraft) && !sameChoice(state.planDraft[row.id], planBaseline()[row.id]);
+  const planDirty = () => editableRows().some(rowDirty);
+  /** 保存时只提交与默认推荐不同的任务：与推荐一致的步骤不写入（等于该步恢复默认推荐）。 */
+  function planPayload() {
+    const out = {};
+    for (const row of editableRows()) {
+      const draft = state.planDraft?.[row.id];
+      const rec = row.recommended ?? {};
+      if (!draft?.agent) continue;
+      if (!sameChoice(draft, { agent: rec.agentKey ?? '', model: rec.model ?? '', effort: rec.effort ?? '' })) {
+        out[row.id] = { agent: draft.agent, model: draft.model || '', effort: draft.effort || '' };
+      }
+    }
+    return out;
+  }
+  const planRecText = (row) => {
+    const rec = row.recommended ?? {};
+    const who = rec.agent ?? '（未选择）';
+    const model = rec.model ? ` 用 ${rec.model}` : '';
+    const effort = rec.effort ? `（强度 ${rec.effort}）` : '';
+    return `默认推荐：${who}${model}${effort}${rec.why ? `——${rec.why}` : ''}`;
+  };
+
+  /** 重新检测后同步草稿：没改过就对齐生效分工；改过的保留选择（下拉如实展示，含已不在目录的模型）。 */
+  function syncPlanDraft() {
+    const base = planBaseline();
+    state.planDraft = state.planDraft ? { ...base, ...state.planDraft } : base;
+  }
+
+  const setPlanDraft = (task, choice, message) => {
+    const dropped = dropConfirm('plan');
+    state.planDraft = { ...planBaseline(), ...state.planDraft, [task]: choice };
+    render();
+    announce(dropped ? `${message}；${RECONFIRM.plan}` : message);
+  };
+
+  /** 改动后把焦点还给该步骤的下拉：指定的那个被禁用时（如执行 Agent 不可调配）顺延到该步骤第一个可用的下拉。 */
+  const focusStepSelect = (task, field) => {
+    const nodes = [stepSelect(task, field), ...refs.body.querySelectorAll(`.cfg__step[data-step="${task}"] .cfg__select`)];
+    nodes.find((node) => node && !node.disabled)?.focus();
+  };
+
+  /** 模型选项的精炼元数据：速度、调用次数 / 任务数、推理强度。 */
+  const modelOptionMeta = (model) => {
+    const parts = [];
+    if (model.speed) parts.push(`约 ${model.speed.tokPerSec} tokens/秒`);
+    if (model.calls > 0) parts.push(model.days === 7 ? `近 7 天约 ${model.calls} 次` : `今日 ${model.calls} 次`);
+    else if (model.tasks != null) parts.push(`历史 ${model.tasks} 个任务`);
+    if (model.effort) parts.push(`强度 ${model.effort}`);
+    return parts.join(' · ');
+  };
+
+  const modelOptionNode = (model) => {
+    const node = el('option');
+    node.value = model.id;
+    const meta = modelOptionMeta(model);
+    setText(node, meta ? `${model.id}（${meta}）` : model.id);
+    node.title = [model.name && model.name !== model.id ? model.name : '', model.levels?.length > 1 ? `可选强度 ${model.levels.join(' / ')}` : '', model.origins?.length ? model.origins.join('、') : ''].filter(Boolean).join(' · ') || model.id;
+    return node;
+  };
+
+  /** 执行 Agent 下拉：主 Agent 能派发时可选「它自己 + 命令行可用的目标」，否则禁用并说明由它自己执行。 */
+  function agentField(row, draft) {
+    const wrap = el('div', 'cfg__select-field');
+    const selectId = `cfg-plan-${row.id}-agent`;
+    const label = text('label', 'cfg__select-label', '执行 Agent');
+    label.htmlFor = selectId;
+    const select = el('select', 'cfg__select');
+    select.id = selectId;
+    select.dataset.field = 'agent';
+    select.disabled = state.busy || !row.canChangeAgent;
+    select.setAttribute('aria-label', `${TASK_NAME[row.id]}任务的执行 Agent`);
+    if (!draft.agent) {
+      const node = el('option');
+      node.value = '';
+      setText(node, '（未选择）');
+      node.disabled = true;
+      select.append(node);
+    }
+    for (const option of wizardOf()?.agentOptions ?? []) {
+      const node = el('option');
+      node.value = option.key;
+      const meta = AGENT_META[option.key];
+      let name = meta ? `${meta.name}${meta.sub ? `（${meta.sub}）` : ''}` : option.label;
+      if (option.isPrimary) name = `${meta?.name ?? option.label}（主 Agent 亲自执行）`;
+      if (option.key === row.recommended?.agentKey) name += '（推荐）';
+      if (!option.selectable) {
+        node.disabled = true;
+        if (option.disabledReason) name += `（${option.disabledReason}）`;
+      }
+      setText(node, name);
+      select.append(node);
+    }
+    select.value = draft.agent || '';
+    select.addEventListener('change', () => {
+      const agent = select.value;
+      if (!agent) return;
+      // 智能联动：切换执行 Agent 后，模型自动预选该端在这一任务下的推荐模型（可继续改选）
+      const rec = catalogGroupOf(agent)?.recommendedByTask?.[row.id] ?? null;
+      setPlanDraft(row.id, { agent, model: rec?.model ?? '', effort: rec?.effort ?? '' }, `${TASK_NAME[row.id]}：执行 Agent 改为 ${AGENT_META[agent]?.name ?? agent}`);
+      stepSelect(row.id, 'agent')?.focus();
+    });
+    wrap.append(label, select);
+    if (!row.canChangeAgent) {
+      wrap.append(text('p', 'cfg__select-help', wizardOf()?.planFor ? '当前主 Agent 无派发技能，由它自己执行；仍可调配它用的模型' : '还没选主 Agent：先到「2. 选择主 Agent」里选好，再回来调配'));
+    }
+    return wrap;
+  }
+
+  /** 使用模型下拉：跟随该端默认（不指定）+ 近期用过 + 自带目录其他模型；已选但不在目录的单独一组，防止静默丢失。 */
+  function modelField(row, draft) {
+    const wrap = el('div', 'cfg__select-field');
+    const selectId = `cfg-plan-${row.id}-model`;
+    const label = text('label', 'cfg__select-label', '使用模型');
+    label.htmlFor = selectId;
+    const select = el('select', 'cfg__select');
+    select.id = selectId;
+    select.dataset.field = 'model';
+    select.disabled = state.busy || !draft.agent;
+    select.setAttribute('aria-label', `${TASK_NAME[row.id]}任务使用的模型`);
+    const none = el('option');
+    none.value = '';
+    setText(none, '跟随该端默认设置（不指定模型）');
+    select.append(none);
+    const group = catalogGroupOf(draft.agent);
+    const known = new Set((group?.models ?? []).map((model) => model.id));
+    const usedModels = (group?.models ?? []).filter((model) => model.used);
+    if (usedModels.length) {
+      const optgroup = el('optgroup');
+      optgroup.label = '近期用过';
+      for (const model of usedModels) optgroup.append(modelOptionNode(model));
+      select.append(optgroup);
+    }
+    const catalogModels = (group?.models ?? []).filter((model) => !model.used && model.inCatalog);
+    if (catalogModels.length) {
+      const optgroup = el('optgroup');
+      optgroup.label = '自带目录其他模型';
+      for (const model of catalogModels) optgroup.append(modelOptionNode(model));
+      select.append(optgroup);
+    }
+    if (draft.model && !known.has(draft.model)) {
+      const optgroup = el('optgroup');
+      optgroup.label = '当前已选（不在目录）';
+      const node = el('option');
+      node.value = draft.model;
+      setText(node, draft.model);
+      optgroup.append(node);
+      select.append(optgroup);
+    }
+    select.value = draft.model || '';
+    if (draft.model) {
+      const current = catalogModelOf(draft.agent, draft.model);
+      select.title = current
+        ? [current.name ?? current.id, current.levels?.length > 1 ? `可选强度 ${current.levels.join(' / ')}` : ''].filter(Boolean).join(' · ')
+        : '不在这一端自带的模型清单里：可能已下线，或来自另一份配置';
+    } else select.removeAttribute('title');
+    select.addEventListener('change', () => {
+      const model = select.value;
+      // 换模型后推理强度要看新模型的档位：档位里没有当前强度就回到「沿用默认」
+      const levels = catalogModelOf(draft.agent, model)?.levels ?? [];
+      const effort = model && draft.effort && levels.includes(draft.effort) ? draft.effort : '';
+      setPlanDraft(row.id, { agent: draft.agent, model, effort }, `${TASK_NAME[row.id]}：模型改为 ${model || '跟随该端默认'}`);
+      stepSelect(row.id, 'model')?.focus();
+    });
+    wrap.append(label, select);
+    if (draft.agent && !group) wrap.append(text('p', 'cfg__select-help', '没有读到这一端的模型清单：只能跟随该端默认，稍后点「重新检测」。'));
+    return wrap;
+  }
+
+  /** 推理强度下拉：仅当所选 Agent + 模型在目录里有多个档位（levels.length > 1）时展示，其余情况隐藏。 */
+  function effortField(row, draft) {
+    const model = draft.model ? catalogModelOf(draft.agent, draft.model) : null;
+    const levels = model?.levels ?? [];
+    if (!(levels.length > 1)) return null;
+    const wrap = el('div', 'cfg__select-field');
+    const selectId = `cfg-plan-${row.id}-effort`;
+    const label = text('label', 'cfg__select-label', '推理强度');
+    label.htmlFor = selectId;
+    const select = el('select', 'cfg__select');
+    select.id = selectId;
+    select.dataset.field = 'effort';
+    select.disabled = state.busy;
+    select.setAttribute('aria-label', `${TASK_NAME[row.id]}任务的推理强度`);
+    const none = el('option');
+    none.value = '';
+    setText(none, `沿用默认（${model.effort || '配置默认'}）`);
+    select.append(none);
+    for (const level of levels) {
+      const node = el('option');
+      node.value = level;
+      setText(node, level);
+      select.append(node);
+    }
+    if (draft.effort && !levels.includes(draft.effort)) {
+      const node = el('option');
+      node.value = draft.effort;
+      setText(node, `${draft.effort}（当前已选）`);
+      select.append(node);
+    }
+    select.value = draft.effort || '';
+    select.addEventListener('change', () => {
+      setPlanDraft(row.id, { agent: draft.agent, model: draft.model, effort: select.value }, `${TASK_NAME[row.id]}：推理强度改为 ${select.value || '沿用默认'}`);
+      stepSelect(row.id, 'effort')?.focus();
+    });
+    wrap.append(label, select);
+    return wrap;
+  }
+
+  /** 一张步骤卡：orchestrate 锁定展示（主 Agent 固定）；其余三步带三个下拉与生效说明。 */
+  function stepCard(row) {
+    const item = el('li', 'cfg__step');
+    item.dataset.step = row.id;
+    const head = el('div', 'cfg__step-head');
+    head.append(text('span', 'cfg__step-title', row.step));
+    const body = el('div', 'cfg__step-body');
+    body.append(head);
+
+    if (!row.editable) {
+      item.dataset.locked = '';
+      head.append(chip('主 Agent 固定', 'idle', '理解需求与统筹步骤固定由主 Agent 负责，不可调配'));
+      head.append(chip(row.agent, row.agentKey ? 'completed' : 'blocked'));
+      const who = el('span', 'cfg__step-who');
+      if (row.model) who.append(chip(row.model, 'idle', '复杂统筹的参考模型，需在该 Agent 自己的界面里切换'));
+      if (who.childElementCount) body.append(who);
+      body.append(note(row.why));
+      if (row.effect) body.append(note(row.effect));
+      item.append(body);
+      return item;
+    }
+
+    const draft = state.planDraft?.[row.id] ?? { agent: '', model: '', effort: '' };
+    const rec = row.recommended ?? {};
+    const matchesRec = sameChoice(draft, { agent: rec.agentKey ?? '', model: rec.model ?? '', effort: rec.effort ?? '' });
+    if (rowDirty(row)) item.dataset.dirty = '';
+    head.append(chip(matchesRec ? '默认推荐' : '已调配', matchesRec ? 'idle' : 'completed'));
+    if (!matchesRec) {
+      const reset = button('恢复默认', 'btn--ghost cfg__step-reset', 'refresh', `reset-${row.id}`);
+      reset.addEventListener('click', () => {
+        setPlanDraft(row.id, { agent: rec.agentKey ?? '', model: rec.model ?? '', effort: rec.effort ?? '' }, `${TASK_NAME[row.id]}：已恢复默认推荐`);
+        focusStepSelect(row.id, 'agent');
+      });
+      head.append(reset);
+    }
+
+    const controls = el('div', 'cfg__step-controls');
+    controls.append(agentField(row, draft), modelField(row, draft));
+    const effort = effortField(row, draft);
+    if (effort) controls.append(effort);
+    body.append(controls);
+    if (draft.agent && AGENT_EFFECT[draft.agent]) body.append(note(AGENT_EFFECT[draft.agent]));
+    body.append(note(matchesRec ? `默认推荐依据：${rec.why || row.why}` : planRecText(row)));
+    item.append(body);
+    return item;
+  }
+
+  /** 底部操作栏：保存 / 恢复全部默认 / 撤销未保存修改 + 计数。 */
+  function planActions() {
+    const actions = el('div', 'cfg__actions');
+    const dirty = planDirty();
+    const hasCustom = editableRows().some((row) => row.customized) || Object.keys(planPayload()).length > 0;
+
+    const save = button('保存分工配置', 'btn--primary', 'check', 'save-plan');
+    save.addEventListener('click', () => {
+      state.pending = { kind: 'plan', plan: planPayload() };
+      render();
+    });
+    save.disabled = state.busy || !dirty;
+
+    const restore = button('恢复全部默认', 'btn--ghost', 'refresh', 'reset-plan-all');
+    restore.addEventListener('click', () => {
+      const next = {};
+      for (const row of editableRows()) next[row.id] = { agent: row.recommended?.agentKey ?? '', model: row.recommended?.model ?? '', effort: row.recommended?.effort ?? '' };
+      const dropped = dropConfirm('plan');
+      state.planDraft = next;
+      render();
+      focusStepSelect('implement', 'agent');
+      announce(dropped ? `已全部恢复为默认推荐（还没保存）；${RECONFIRM.plan}` : '已全部恢复为默认推荐（还没保存）');
+    });
+    restore.disabled = state.busy || !(dirty || hasCustom);
+
+    const undo = button('撤销未保存修改', 'btn--ghost', 'refresh', 'undo-plan');
+    undo.hidden = !dirty;
+    undo.addEventListener('click', () => {
+      const dropped = dropConfirm('plan');
+      state.planDraft = planBaseline();
+      render();
+      focusStepSelect('implement', 'agent');
+      announce(dropped ? `已撤销未保存的修改；${RECONFIRM.plan}` : '已撤销未保存的修改');
+    });
+
+    const dirtyTasks = editableRows().filter(rowDirty).map((row) => TASK_NAME[row.id]);
+    const savedCount = editableRows().filter((row) => row.customized).length;
+    actions.append(save, restore, undo, text('span', 'cfg__count', dirtyTasks.length
+      ? `未保存修改：${dirtyTasks.join('、')}`
+      : savedCount ? `已自定义分工（${savedCount} 项）` : '当前与默认推荐一致'));
+    return actions;
+  }
+
+  /** 保存分工配置会动到的文件：看板设置文件 + 插件根的 dispatch-plan.json 镜像（装了技能包且有事可写时）。 */
+  function planWriteTargets(plan) {
+    const skills = state.config?.skills;
+    const planFile = skills?.dispatchPlanFile ?? null;
+    const installed = (skills?.items ?? []).some((item) => item.status !== 'missing');
+    return [state.config.settingsFile, ...((planFile && installed && (wizardOf()?.primary || Object.keys(plan).length)) ? [planFile.path] : [])];
+  }
+
+  function planConfirm() {
+    const { plan } = state.pending;
+    const planFile = state.config?.skills?.dispatchPlanFile ?? null;
+    const stale = planFile?.exists && !planFile.used;
+    const entries = Object.keys(plan);
+    const removed = Object.keys(savedPlan()).filter((task) => !plan[task]);
+    const mirror = planWriteTargets(plan).length > 1;
+    return confirmBlock(
+      `将保存分工配置${entries.length ? `：${entries.map((task) => TASK_NAME[task] ?? task).join('、')}按你的调配执行` : '（全部恢复为默认推荐）'}。看板记在自己的设置文件里${mirror ? '；已安装派发技能包时在插件根目录镜像一份 dispatch-plan.json（只有各任务派给哪端、用什么模型的路由信息，绝无凭据）' : '（派发技能包还没装：安装后保存时会自动镜像到插件目录）'}。${removed.length ? `原先保存的${removed.map((task) => TASK_NAME[task] ?? task).join('、')}的调配将恢复默认推荐。` : ''}${stale ? '已安装的技能文件是旧版，不会读取 dispatch-plan.json：在「6. 安装技能包」勾选「覆盖已有自定义文件」重新安装后才生效。' : ''}`,
+      planWriteTargets(plan),
+      () => send({ action: 'set-dispatch-plan', plan }),
+      'save-plan',
+    );
+  }
+
+  /** 折叠参考区（默认收起）：速度/推理参考、各 Agent 可用模型只读概览、近期用过的模型与统计口径。 */
+  function planReference(plan, models) {
+    const details = el('details', 'cfg__preview');
+    if (state.planNotesOpen) details.open = true;
+    details.addEventListener('toggle', () => { state.planNotesOpen = details.open; });
+    const catalog = wizardOf()?.catalog ?? [];
+    const total = catalog.reduce((sum, group) => sum + group.total, 0);
+    const summary = el('summary');
+    summary.append(icon('chev'), text('span', '', total ? `查看各 Agent 可用模型清单（共 ${total} 个）与本机统计口径` : '统计口径说明'));
+    const body = el('div', 'cfg__explain-body');
+    if (plan.roles.length) {
+      body.append(text('p', '', '哪些模型适合做什么（按本机日志的速度与推理强度）：'));
+      const roles = el('ul', 'cfg__roles');
+      for (const role of plan.roles) {
+        const item = el('li', 'cfg__role');
+        item.append(text('strong', '', role.role), text('span', 'cfg__meta', `${role.model}：${role.why}`));
+        roles.append(item);
+      }
+      body.append(roles);
+    }
+    for (const group of catalog) {
+      const line = text('p', '', group.source
+        ? `${group.label}：自带清单${group.source.revision != null ? `（版本 ${group.source.revision}）` : ''}加上近期用过的共 ${group.total} 个（用过 ${group.usedCount} 个）；${group.effect}`
+        : `${group.label}：没读到自带的模型清单，只列出近期用过的 ${group.total} 个；${group.effect}`);
+      if (group.source?.path) line.title = group.source.path;
+      body.append(line);
+      if (group.models.length) {
+        const chipsRow = el('span', 'chips');
+        for (const model of group.models) chipsRow.append(chip(model.id, model.used ? 'running' : 'idle', modelOptionMeta(model) || model.name || model.id));
+        body.append(chipsRow);
+      }
+      if (group.error) body.append(text('p', '', `${group.label}：自带清单读取失败（${group.error}）`));
+    }
+    if (models.length) {
+      body.append(text('p', '', '本机近期用过的模型与统计：'));
+      const list = el('ul', 'cfg__models');
+      for (const model of models) list.append(modelRow(model));
+      body.append(list);
+    }
+    const history = wizardOf()?.history;
+    if (history?.files) body.append(text('p', '', `近 ${history.days} 天里读了 ${history.files} 个会话文件${history.capped ? '（文件较多，只读了最近的一部分）' : ''}。`));
+    for (const line of plan.notes) body.append(text('p', '', line));
+    details.append(summary, body);
+    return details;
+  }
+
+  function sectionPlan() {
+    const section = el('section', 'cfg__sec');
+    const wizard = wizardOf();
+    if (!wizard) {
+      sectionHead(section, 'gauge', 'cfg-h-plan', '3. 模型与分工');
+      wizardNote(section);
+      return section;
+    }
+    const { plan, models } = wizard;
+    const badge = planStatus();
+    sectionHead(section, 'gauge', 'cfg-h-plan', '3. 模型与分工', chip(badge.label, badge.tone, badge.tone === 'completed' ? '在步骤卡片里点「恢复默认」或下方「恢复全部默认」可改回' : undefined));
+    const alerts = plan.alerts ?? [];
+    section.append(note(`按${wizard.primary ? '你选的' : '推荐的'}主 Agent ${plan.dispatch[0]?.agent ?? '（未选择）'}给出默认推荐，每一步都写明依据。第一步（理解与统筹）固定由主 Agent 负责；实现、查问题、评审三类任务可以按需调配执行 Agent 与模型，改完点「保存分工配置」。`));
+    for (const line of alerts) section.append(note(line, 'blocked'));
+
+    const steps = el('ol', 'cfg__steps');
+    for (const row of plan.dispatch) steps.append(stepCard(row));
+    section.append(steps, planActions());
+    if (state.pending?.kind === 'plan') section.append(planConfirm());
+    if (wizard.registryScanning?.length) {
+      section.append(note(`用量登记还在读取今天的日志（刚启动或重启后需要一会儿）：${wizard.registryScanning.map((key) => AGENT_META[key]?.name ?? key).join('、')}的今日次数与速度稍后补全，稍后点「重新检测」。`));
+    }
+    section.append(planReference(plan, models));
+    return section;
+  }
+
   function sectionMemory() {
     const config = state.config;
     const memory = config.memory;
     const section = el('section', 'cfg__sec');
     section.setAttribute('aria-labelledby', 'cfg-h-memory');
-    const title = titled('h3', 'cfg__title', 'book', '共享记忆目录');
+    const title = titled('h3', 'cfg__title', 'book', '4. 建立共享记忆');
     title.id = 'cfg-h-memory';
     const current = el('div', 'cfg__current');
     const dir = text('code', '', config.memoryDir);
     dir.title = config.memoryDir;
     const status = memoryStatus(memory);
     current.append(text('span', 'cfg__caption', '当前目录'), dir, chip(config.isDefault ? '默认目录' : '自定义目录', config.isDefault ? 'idle' : 'completed'), chip(status.label, status.tone, status.title));
-    section.append(title, current);
+    section.append(title, text('p', 'cfg__desc', '共享记忆是一个目录：MEMORY.md 是总索引，projects/ 下每个项目一份档案。各端遵循同一段约定——开始任务前先读它，完成里程碑后把进展写回对应档案——所以无论在哪个 Agent 里做了任务，记录都落在同一个地方。目录不存在时点「初始化标准模板」创建。'), current);
     if (memory.invalidReason) section.append(note(memory.invalidReason, 'error'));
     else if (config.settingsError) section.append(note(config.settingsError, 'error'));
     else section.append(note('看板的「共享记忆」栏从此目录读取 MEMORY.md 与 projects/；改为其他目录后立即生效，原目录的文件不会被改动。'));
@@ -226,7 +905,10 @@
     const form = el('form', 'cfg__form');
     form.noValidate = true;
     const dirField = field({ id: 'cfgDir', label: '自定义目录', value: state.dirDraft, placeholder: config.defaultMemoryDir, help: '以 ~ 或 / 开头的绝对路径；须位于主目录内，不能指向 .ssh、.zcode 等敏感目录。', validate: checkPath });
-    dirField.input.addEventListener('input', () => { state.dirDraft = dirField.input.value; });
+    dirField.input.addEventListener('input', () => {
+      state.dirDraft = dirField.input.value;
+      dropConfirm('dir', RECONFIRM.dir);
+    });
     const save = button('保存目录', '', null, 'set-dir');
     // button() 统一生成 type="button"，需显式触发 submit 才能走同一条校验路径
     save.addEventListener('click', () => form.requestSubmit());
@@ -244,85 +926,188 @@
     section.append(form);
     if (state.pending?.kind === 'dir') {
       const { dir: next } = state.pending;
-      section.append(confirmBlock(`将把共享记忆目录切换为 ${shortPath(expandHome(next))}。切换后三端已写入的托管块会显示「需更新」，可逐个更新以指向新目录；新旧目录里的文件都不会被改动。`, [expandHome(next)], () => send({ action: 'set-memory-dir', dir: next }), 'set-dir'));
+      section.append(confirmBlock(`将把共享记忆目录切换为 ${shortPath(expandHome(next))}。切换后各端已写入的托管块会显示「需更新」，可逐个更新以指向新目录；新旧目录里的文件都不会被改动。`, [expandHome(next)], () => send({ action: 'set-memory-dir', dir: next }), 'set-dir'));
     }
     return section;
   }
 
   function sectionAgents() {
     const section = el('section', 'cfg__sec');
-    section.setAttribute('aria-labelledby', 'cfg-h-agents');
-    const title = titled('h3', 'cfg__title', 'shield', '三端接入状态');
-    title.id = 'cfg-h-agents';
-    const grid = el('div', 'cfg__agents');
+    const badge = agentsStatus();
+    sectionHead(section, 'shield', 'cfg-h-agents', '5. Agent 接入', chip(badge.label, badge.tone));
+    section.append(note('各端用同一种卡片：上面是状态，中间是生效的文件，下面是需要你做的事。同一种状态在各端的含义和颜色都一样。'));
+    const grid = el('div', 'cfg__agents cfg__agents--pair');
     for (const kind of Object.keys(AGENT_META)) grid.append(agentCard(kind));
-    section.append(title, grid);
+    section.append(grid, visibilityBlock(), explainBlock(), sectionPreview());
     return section;
   }
 
+  const hiddenSaved = () => state.config?.hiddenAgents ?? [];
+  const savedShown = () => HOME_AGENTS.filter((key) => !hiddenSaved().includes(key));
+  const shownDraft = () => state.shownDraft ?? savedShown();
+  const namesOf = (keys) => keys.map((key) => AGENT_META[key].name).join('、');
+
+  /** 「首页展示」：勾选的 Agent 在首页各占一列。只写看板自己的 config.json，不走确认块；保存后已打开的首页（含其它标签页）跟着变。 */
+  function visibilityBlock() {
+    const block = el('div', 'cfg__visibility');
+    block.append(titled('h4', 'cfg__title', 'board', '首页展示'));
+    block.append(note('勾选的 Agent 在首页各占一列；取消勾选的，任务看板、快捷跳转与用量看板里都不再显示。只是不显示：采集照常进行，也不改任何 Agent 的文件。至少保留一个。Claude Code 只接入约定，首页没有它的列。'));
+    if (state.config.hiddenAgentsError) block.append(note(state.config.hiddenAgentsError, 'blocked'));
+    const shown = shownDraft();
+    const group = el('div', 'cfg__checks');
+    group.setAttribute('role', 'group');
+    group.setAttribute('aria-label', '在首页展示的 Agent');
+    for (const key of HOME_AGENTS) {
+      const label = el('label', 'cfg__check');
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = shown.includes(key);
+      input.disabled = state.busy;
+      input.setAttribute('aria-label', `${AGENT_META[key].name}在首页展示`);
+      input.addEventListener('change', () => {
+        // 草稿始终是一份按固定顺序排列的完整清单；其余几项取当前草稿（连续改两个复选框之间不会重新渲染）
+        const current = shownDraft();
+        state.shownDraft = HOME_AGENTS.filter((k) => (k === key ? input.checked : current.includes(k)));
+        syncVisibility();
+      });
+      const mark = text('span', 'agent-mark', AGENT_META[key].mark);
+      mark.dataset.agent = key;
+      mark.setAttribute('aria-hidden', 'true');
+      label.append(input, mark, text('span', '', AGENT_META[key].name));
+      group.append(label);
+    }
+    block.append(group);
+    const actions = el('div', 'cfg__actions');
+    const save = button('保存首页展示', 'btn--primary', 'check', 'save-visibility');
+    save.addEventListener('click', () => {
+      const current = shownDraft();
+      if (current.length) send({ action: 'set-hidden-agents', agents: HOME_AGENTS.filter((key) => !current.includes(key)) });
+    });
+    const status = text('span', 'cfg__count', '');
+    actions.append(save, status);
+    block.append(actions);
+    refs.visibilitySave = save;
+    refs.visibilityStatus = status;
+    syncVisibility();
+    return block;
+  }
+
+  /** 勾选变化时只更新按钮与状态行，不重建区块（保留焦点）。 */
+  function syncVisibility() {
+    if (!refs.visibilitySave) return;
+    const shown = shownDraft();
+    const saved = savedShown();
+    const all = saved.length === HOME_AGENTS.length;
+    const same = shown.length === saved.length && saved.every((key) => shown.includes(key));
+    refs.visibilitySave.disabled = state.busy || same || !shown.length;
+    setText(refs.visibilityStatus, !shown.length ? '至少保留一个 Agent 在首页展示'
+      : same ? (all ? '已保存：全部展示' : `已保存：首页展示 ${namesOf(saved)}`)
+      : `保存后首页展示 ${namesOf(shown)}（现在是${all ? '全部展示' : ` ${namesOf(saved)}`}）`);
+    setData(refs.visibilityStatus, 'tone', !shown.length ? 'error' : undefined);
+  }
+
+  /** 「托管块」说明：默认收起；展开状态记在 state 里，重新渲染后不丢。 */
+  function explainBlock() {
+    const details = el('details', 'cfg__preview');
+    if (state.explainOpen) details.open = true;
+    details.addEventListener('toggle', () => { state.explainOpen = details.open; });
+    const summary = el('summary');
+    summary.append(icon('chev'), text('span', '', '什么是托管块？「写入约定 / 追加托管块 / 更新托管块 / 更新规则文件」分别是什么意思？'));
+    const body = el('div', 'cfg__explain-body');
+    body.append(text('p', '', '托管块是全局指令文件里由看板维护的一小段文字，用 <!-- ai-memory:start --> 和 <!-- ai-memory:end --> 两行标记包住。各端的托管块内容完全一样：开始任务前先读共享记忆目录里的 MEMORY.md，按「项目记忆索引」找到当前项目的档案并读取；完成里程碑或结束任务时，把进展写回对应档案的「交接日志」。这样无论在哪个 Agent 里做了任务，都按同一套规则读写同一个记忆目录。'));
+    const terms = el('dl', 'cfg__terms');
+    for (const [term, description] of [
+      ['写入约定', '文件还不存在：新建文件并写入托管块。'],
+      ['追加托管块', '文件里已经有你手写的记忆约定（提到了 MEMORY.md 或 ai-memory），但还没有托管块：原文一字不改，只在末尾追加托管块，之后由看板统一维护。'],
+      ['更新托管块', '托管块还在，但内容与当前模板不一致（切换了记忆目录，或看板升级了模板）：只替换两个标记之间的内容。'],
+      ['更新规则文件', '只出现在 Antigravity 通过技能包接入时：规则是技能包里一整个文件 rules/shared-memory.md，没有两个标记。点它就用当前模板覆盖这一个文件，覆盖前留 .bak 备份。'],
+      ['已接入 / 需更新', '绿色「已接入」= 托管块（或技能包里的规则）与当前模板一致，不需要操作；琥珀色「需更新」= 内容过期，点卡片上的按钮即可。'],
+    ]) {
+      terms.append(text('dt', '', term), text('dd', '', description));
+    }
+    body.append(terms);
+    body.append(text('p', '', 'Antigravity 有两种生效方式：技能包（随「6. 安装技能包」一起装，推荐）或它自己的全局指令文件 GEMINI.md。两者内容相同，卡片显示的是当前生效的那一种。每次改动前都会在同一目录留一份 .bak 备份；托管块两个标记以外的内容永远不会被改写。'));
+    details.append(summary, body);
+    return details;
+  }
+
+  const addAction = (card, label, act, onClick) => {
+    const actions = el('div', 'cfg__actions');
+    const write = button(label, '', 'pen', act);
+    write.addEventListener('click', onClick);
+    actions.append(write);
+    card.append(actions);
+  };
+
+  /** 一端的接入卡片：状态 → 生效的文件 → 说明 → 需要时一颗按钮。各端走同一套状态与按钮。 */
   function agentCard(kind) {
-    const targets = state.config.targets;
-    const meta = AGENT_META[kind];
     const card = el('article', 'cfg__card');
     card.dataset.agent = kind;
-    const head = el('div', 'cfg__card-head');
-    const mark = text('span', 'agent-mark', meta.mark);
-    mark.dataset.agent = kind;
-    mark.setAttribute('aria-hidden', 'true');
-    head.append(mark, text('h4', '', meta.name));
+    const agent = state.config.agents?.[kind];
+    if (!agent) {
+      card.append(cardHead(kind, '状态未知', 'error'), note('这一端的接入状态没有检测出来，请点「重新检测」。', 'error'));
+      return card;
+    }
+    const stale = agent.state === 'managed' && !agent.upToDate;
+    const entry = stale ? { label: '需更新', tone: 'blocked' } : CONNECTED[agent.state] ?? { label: '状态未知', tone: 'error' };
+    card.append(cardHead(kind, entry.label, entry.tone));
+    const pending = state.pending;
 
-    /** 全局指令文件的检测行与操作按钮（Antigravity 的 GEMINI.md、Codex 的 AGENTS.md）。 */
-    const showTarget = (info, target, act) => {
-      // 记忆目录切换后托管块会过期：与项目列表的文件标签保持一致，显示「需更新」
-      const stale = info.state === 'managed' && info.action === 'update';
-      head.append(chip(stale ? '需更新' : FILE_STATE[info.state].label, stale ? 'blocked' : FILE_STATE[info.state].tone));
-      card.append(fileLine('file', info.path, '指令文件'));
-      if (info.state === 'managed' && info.upToDate) card.append(note(`托管块与当前模板一致${info.mtimeMs ? `，最近修改 ${fullTimeOf(info.mtimeMs)}` : ''}。`, 'ok'));
-      else if (info.note) card.append(note(info.note, 'error'));
-      else if (ACTION[info.action]) card.append(note(hintFor(info)));
-      if (info.action) {
-        const actions = el('div', 'cfg__actions');
-        const write = button(ACTION[info.action].label, '', 'pen', act);
-        write.addEventListener('click', () => {
-          state.pending = { kind: 'global', target, file: info.path, action: info.action, exists: info.exists };
+    if (agent.channel === 'plugin') {
+      card.append(fileLine('layers', agent.file.path, '生效的规则'));
+      if (!stale) {
+        card.append(note('通过 Antigravity 的共享记忆技能包接入：规则文件随技能包安装，读写的仍是同一个共享记忆目录。', 'ok'));
+      } else {
+        card.append(note(PLUGIN_UPDATE.hint));
+        addAction(card, PLUGIN_UPDATE.label, `update-${kind}`, () => {
+          state.pending = { kind: 'plugin-rule' };
           render();
         });
-        actions.append(write);
-        card.append(actions);
+        if (pending?.kind === 'plugin-rule') {
+          const skills = state.config.skills;
+          const rule = (skills?.items ?? []).find((item) => item.id === 'shared-memory-rule');
+          const files = (rule?.files ?? []).map((file) => `${skills.pluginDir}/${file.rel}`);
+          card.append(confirmBlock('将更新 Antigravity 技能包里的共享记忆规则（覆盖模式，更新前自动留 .bak 备份）：', files, () => send({ action: 'install-skills', items: ['shared-memory-rule'], overwrite: true }), `update-${kind}`));
+        }
       }
-    };
-
-    if (kind === 'zcode') {
-      const global = targets.zcode.global;
-      head.append(chip(global.hasConvention ? '全局约定已包含' : global.exists ? '全局约定未包含' : '无全局约定', global.hasConvention ? 'completed' : 'idle', 'ZCode 的全局指令文件只做检测，不改动'));
-      card.append(head, fileLine('file', global.path, '全局指令（只读检测）'));
-      card.append(note('ZCode 按项目接入：在下方勾选项目，写入其根目录的 AGENTS.md（可选 CLAUDE.md）。'));
+      // 技能包生效时，GEMINI.md 里过期的托管块会指向旧的记忆目录，需要一并更新；手写的约定与技能包规则重复，保留即可
+      const gemini = state.config.targets.antigravity.gemini;
+      const geminiStale = gemini.state === 'managed' && !gemini.upToDate;
+      if (gemini.exists) {
+        card.append(fileLine('file', gemini.path, '另有全局指令文件'));
+        if (geminiStale) {
+          card.append(note('这里的托管块指向旧的记忆目录，建议一并更新；只替换两个标记之间的内容。'));
+          addAction(card, ACTION.update.label, 'update-antigravity-gemini', () => {
+            state.pending = { kind: 'global', target: kind, file: gemini.path, action: 'update', exists: true };
+            render();
+          });
+        } else if (gemini.state === 'manual') card.append(note('里面有手写的记忆约定：与技能包规则重复，保留即可。'));
+        else if (gemini.state === 'managed') card.append(note('里面也有一份与模板一致的托管块。'));
+        else if (gemini.note) card.append(note(gemini.note, 'error'));
+      }
+      if (pending?.kind === 'global' && pending.target === kind) card.append(globalConfirm(pending, kind, geminiStale ? 'update-antigravity-gemini' : undefined));
       return card;
     }
 
-    card.append(head);
-    if (kind === 'antigravity') {
-      const { plugin, gemini } = targets.antigravity;
-      if (plugin.enabled) {
-        head.append(chip('已通过插件启用', 'running', '插件规则已包含共享记忆约定，无需重复写入'));
-        card.append(fileLine('layers', plugin.path, '插件规则'));
-        if (gemini.exists || gemini.action) showTarget(gemini, 'antigravity', 'write-antigravity');
-        else card.append(note('GEMINI.md 不存在；插件已生效，无需重复写入。', 'ok'));
-      } else {
-        head.append(chip(plugin.exists ? '插件规则未包含约定' : '未安装插件', 'idle'));
-        showTarget(gemini, 'antigravity', 'write-antigravity');
-      }
-    } else {
-      showTarget(targets.codex, 'codex', 'write-codex');
+    card.append(fileLine('file', agent.file.path, '全局指令文件'));
+    if (agent.state === 'managed') {
+      card.append(note(stale ? ACTION.update.hint : `托管块与当前模板一致${agent.file.mtimeMs ? `，最近修改 ${fullTimeOf(agent.file.mtimeMs)}` : ''}，不需要操作。`, stale ? undefined : 'ok'));
+    } else if (agent.note) card.append(note(agent.note, 'error'));
+    else if (ACTION[agent.action]) card.append(note(hintFor(agent)));
+    if (ACTION[agent.action]) {
+      addAction(card, ACTION[agent.action].label, `${agent.action}-${kind}`, () => {
+        state.pending = { kind: 'global', target: kind, file: agent.file.path, action: agent.action, exists: agent.file.exists };
+        render();
+      });
     }
-
-    const pending = state.pending;
-    if (pending?.kind === 'global' && pending.target === kind) {
-      const hint = hintFor(pending);
-        card.append(confirmBlock(`将写入 ${shortPath(pending.file)}。${hint}只改动 <!-- ai-memory:start --> 与 <!-- ai-memory:end --> 之间的内容，首次修改前备份为 .bak。`, [pending.file], () => send({ action: 'write-global', target: pending.target }), `write-${kind}`));
-    }
+    if (kind === 'zcode') card.append(note('全局文件对 ZCode 的所有项目生效，通常用这一个就够了；需要按项目写入时见「7. 按项目接入」。'));
+    if (kind === 'claude') card.append(note('Claude Code 把这个文件当作全局指令，对所有项目生效。它只在这里接入约定：不能选作主 Agent，也不参与分工与派发；看板不监控它的会话，首页没有它的列。'));
+    if (pending?.kind === 'global' && pending.target === kind) card.append(globalConfirm(pending, kind));
     return card;
   }
+
+  /** 写入全局指令文件前的确认：说明只动标记之间的内容、先备份。backTo 是取消后焦点回到的那颗按钮。 */
+  const globalConfirm = (pending, kind, backTo) => confirmBlock(`将写入 ${shortPath(pending.file)}。${hintFor(pending)}只改动 <!-- ai-memory:start --> 与 <!-- ai-memory:end --> 之间的内容，首次修改前备份为 .bak。`, [pending.file], () => send({ action: 'write-global', target: pending.target }), backTo ?? `${pending.action}-${kind}`);
 
   const fullTimeOf = (ms) => {
     const d = new Date(ms);
@@ -350,6 +1135,7 @@
       else state.selected.delete(item.path);
       if (box.checked) label.dataset.selected = '';
       else delete label.dataset.selected;
+      dropConfirm('projects', RECONFIRM.projects);
       syncProjects();
     });
     const main = el('span', 'cfg__pmain');
@@ -383,11 +1169,11 @@
     const projects = state.config.projects;
     const section = el('section', 'cfg__sec');
     section.setAttribute('aria-labelledby', 'cfg-h-projects');
-    const title = titled('h3', 'cfg__title', 'layers', 'ZCode 项目接入');
+    const title = titled('h3', 'cfg__title', 'layers', '7. 按项目接入（可选）');
     title.id = 'cfg-h-projects';
     const lead = projects.setting.exists
-      ? `最近项目来自 ${shortPath(projects.setting.path)} 与任务索引；勾选后写入约定，也可在下方手动添加。`
-      : '未找到 ZCode 的设置文件，可在下方手动添加项目路径。';
+      ? `各 Agent 的全局指令文件（见「Agent 接入」）对所有项目生效，通常不必再按项目写入。只有当你不想改全局文件，或者想让某个项目里的 Claude Code 也遵循同一套约定时，才在这里勾选项目：约定会写进项目根目录的 AGENTS.md（可选 CLAUDE.md）。候选项目取自 ${shortPath(projects.setting.path)} 与任务索引（只取路径），也可在下方手动添加。`
+      : '各 Agent 的全局指令文件（见「Agent 接入」）对所有项目生效，通常不必再按项目写入。需要按项目写入时，在下方手动添加项目路径（未找到 ZCode 的设置文件）。';
     section.append(title, note(lead));
     if (projects.setting.error) section.append(note(projects.setting.error, 'error'));
 
@@ -433,6 +1219,7 @@
         else {
           state.projectDraft = '';
           state.selected = new Set([...state.selected, absolute]);
+          dropConfirm('projects', RECONFIRM.projects);
         }
       } catch (error) {
         loadFailed = error.message;
@@ -451,7 +1238,10 @@
     const claude = el('input');
     claude.type = 'checkbox';
     claude.checked = state.withClaude;
-    claude.addEventListener('change', () => { state.withClaude = claude.checked; });
+    claude.addEventListener('change', () => {
+      state.withClaude = claude.checked;
+      dropConfirm('projects', RECONFIRM.claude);
+    });
     check.append(claude, text('span', '', '同时写入 CLAUDE.md'));
     const count = text('span', 'cfg__count', '');
     options.append(check, count);
@@ -499,11 +1289,10 @@
     const skills = state.config.skills;
     const section = el('section', 'cfg__section');
     const head = el('div', 'cfg__head');
-    head.append(titled('h3', 'cfg__title', 'folder', '4. 自动安装跨工具技能包'));
+    head.append(titled('h3', 'cfg__title', 'layers', '6. 安装技能包（可选）'));
     if (skills) {
-      const deps = skills.dependencies ?? {};
-      const readyCount = [deps.codexCli?.ready, deps.zcodeCli?.ready, deps.nodeBin?.ready].filter(Boolean).length;
-      head.append(chip(`CLI 依赖 ${readyCount}/3 就绪`, readyCount === 3 ? 'running' : 'completed'));
+      const badge = skillsStatus();
+      head.append(chip(badge.label, badge.tone));
     }
     section.append(head);
     if (!skills) {
@@ -512,9 +1301,17 @@
     }
 
     section.append(
-      text('p', 'cfg__desc', '一键将共享记忆规则、同步技能与 Codex / ZCode 直派技能安装到 Antigravity 插件目录，换机或重装时无需手动配置。'),
+      text('p', 'cfg__desc', '把共享记忆规则、同步技能和 Codex / ZCode 派发技能装进 Antigravity 的插件目录，让主 Agent（Antigravity）能把任务直接派给其它 Agent 的命令行；换机或重装时不用手动配置。这些是 Antigravity 的技能包，Codex 与 ZCode 不安装：它们靠各自的全局指令文件遵循共享记忆（见「Agent 接入」）。'),
       fileLine('folder', skills.pluginDir, '插件目录：'),
     );
+
+    // 派发脚本运行时要找的三个可执行文件：都按当前用户的主目录与应用包位置查找，找不到时对应技能运行会报错
+    const deps = skills.dependencies ?? {};
+    const depRow = (label, dep) => [label, dep?.ready ? (CLI_SOURCE[dep.source] ?? '已找到') : '未找到', dep?.ready ? 'ok' : 'off'];
+    section.append(factList([depRow('Codex 命令行', deps.codexCli), depRow('ZCode 命令行', deps.zcodeCli), depRow('Node', deps.nodeBin)]));
+    if (![deps.codexCli?.ready, deps.zcodeCli?.ready, deps.nodeBin?.ready].every(Boolean)) {
+      section.append(note('没找到的依赖不影响安装，但用到它的派发技能运行时会报「找不到」。装好对应的 Agent，或用环境变量 CODEX_BIN / AGENT_BOARD_ZCODE_APP / AGENT_BOARD_NODE 指定位置后点「重新检测」。'));
+    }
 
     const list = el('div', 'cfg__projects');
     for (const item of skills.items ?? []) {
@@ -527,6 +1324,7 @@
       box.addEventListener('change', () => {
         if (box.checked) state.skillSelected.add(item.id);
         else state.skillSelected.delete(item.id);
+        dropConfirm('install-skills', RECONFIRM.skills);
         if (refs.skillBtn) refs.skillBtn.disabled = state.busy || !state.skillSelected.size;
       });
       const st = SKILL_STATUS[item.status] ?? { label: item.status, tone: 'idle' };
@@ -534,18 +1332,36 @@
       const titleRow = el('div', 'cfg__project-top');
       titleRow.append(text('span', 'cfg__project-name', item.name), chip(st.label, st.tone));
       body.append(titleRow, text('p', 'cfg__file', item.summary));
+      // 派发技能包：偏好文件有没有人读、是不是看板维护的，直接写在包的下面
+      const pref = item.preferenceFile;
+      const warn = (message) => {
+        const line = text('span', 'cfg__note', message);
+        line.dataset.tone = 'blocked';
+        body.append(line);
+      };
+      if (pref && item.status !== 'missing' && !pref.used) warn('已安装的派发脚本与当前模板不一致（旧版或缺文件），不会读取派发偏好文件：勾选下方「覆盖已有自定义文件」重新安装后才生效。');
+      if (pref?.exists && !pref.owned) warn(`已有同名文件 ${pref.rel} 不是看板维护的，看板不会覆盖它；派发偏好只保存在看板的设置里。`);
       label.append(box, body);
       row.append(label);
       list.append(row);
     }
     section.append(list);
+    // 旧版技能文件不读分工路由：提示重装后才生效
+    const planFile = skills.dispatchPlanFile;
+    if (planFile?.exists && !planFile.used) {
+      const warnNote = note('已安装的技能文件是旧版，不会读取插件根的 dispatch-plan.json（分工路由）：勾选下方「覆盖已有自定义文件」重新安装后才生效。', 'blocked');
+      section.append(warnNote);
+    }
 
-    const overwriteLabel = el('label', 'check cfg__opt');
+    const overwriteLabel = el('label', 'cfg__check cfg__opt');
     const overwriteBox = el('input');
     overwriteBox.type = 'checkbox';
     overwriteBox.checked = state.skillOverwrite;
     overwriteBox.disabled = state.busy;
-    overwriteBox.addEventListener('change', () => { state.skillOverwrite = overwriteBox.checked; });
+    overwriteBox.addEventListener('change', () => {
+      state.skillOverwrite = overwriteBox.checked;
+      dropConfirm('install-skills', RECONFIRM.overwrite);
+    });
     overwriteLabel.append(overwriteBox, text('span', '', '覆盖已有自定义文件（覆盖前自动备份为 .bak）'));
 
     const actions = el('div', 'cfg__actions');
@@ -556,12 +1372,20 @@
       state.pending = { action: 'install-skills', items: [...state.skillSelected], overwrite: state.skillOverwrite };
       render();
     });
-    const selectMissingBtn = button('全选未安装 / 缺失项', 'btn--ghost', null);
+    const selectMissingBtn = button('全选未安装 / 缺失项', 'btn--ghost', null, 'select-missing-skills');
     selectMissingBtn.addEventListener('click', () => {
+      let added = 0;
       for (const item of skills.items ?? []) {
-        if (item.status !== 'up-to-date') state.skillSelected.add(item.id);
+        if (item.status !== 'up-to-date' && !state.skillSelected.has(item.id)) {
+          state.skillSelected.add(item.id);
+          added += 1;
+        }
       }
+      const dropped = dropConfirm('install-skills');
       render();
+      // 重新渲染后按钮是新的节点：把焦点还回去，键盘操作时位置不丢
+      focusAction('select-missing-skills')?.focus({ preventScroll: true });
+      announce([added ? `已勾选 ${added} 个未安装 / 缺失项的技能包` : '未安装 / 缺失项的技能包都已勾选', dropped ? RECONFIRM.skills : ''].filter(Boolean).join('；'));
     });
     actions.append(installBtn, selectMissingBtn);
     section.append(overwriteLabel, actions);
@@ -570,7 +1394,14 @@
       const pending = state.pending;
       const targetFiles = (skills.items ?? [])
         .filter((item) => pending.items.includes(item.id))
-        .flatMap((item) => item.files.map((f) => `${skills.pluginDir}/${f.rel}`));
+        .flatMap((item) => [
+          ...item.files.map((f) => `${skills.pluginDir}/${f.rel}`),
+          // 派发技能包装到与模板一致时会一并写入派发偏好文件（里面只有模型名）
+          ...(item.preferenceFile && savedModels()[item.preferenceFile.agent]?.length ? [item.preferenceFile.path] : []),
+        ]);
+      // 装技能包时还会把「3. 模型与分工」的分工路由镜像到插件根（选过主 Agent 或调配过才会写）
+      const planFile = skills.dispatchPlanFile;
+      if (planFile && (wizardOf()?.primary || Object.keys(savedPlan()).length)) targetFiles.push(planFile.path);
       const modeText = pending.overwrite ? '（覆盖模式：更新前自动留 .bak 备份）' : '（安全模式：仅写入缺失文件，跳过已有自定义文件）';
       section.append(confirmBlock(`将安装 ${pending.items.length} 个技能/规则包到 Antigravity 插件目录${modeText}：`, targetFiles, () => send({ action: 'install-skills', items: pending.items, overwrite: pending.overwrite }), 'install-skills'));
     }
@@ -632,26 +1463,148 @@
     } else {
       state.skillSelected = new Set([...state.skillSelected].filter((id) => skillIds.has(id)));
     }
+    syncPlanDraft();
+  }
+
+  // ---- 功能区块 tab ------------------------------------------------------------
+  /** tab 下的状态行：与各区块标题上的徽章是同一份文字和颜色，不点进去也能看到哪一步还差什么。 */
+  function scanStatus() {
+    const wizard = wizardOf();
+    const installed = wizard.agents.filter((agent) => agent.installed).length;
+    return { label: `已安装 ${installed}/${wizard.agents.length}`, tone: installed ? 'completed' : 'idle' };
+  }
+
+  function primaryStatus() {
+    const primary = wizardOf().primary;
+    const saved = primary ? AGENT_META[primary]?.name ?? primary : '';
+    return saved ? { label: `当前：${saved}`, tone: 'running' } : { label: '尚未选择', tone: 'blocked' };
+  }
+
+  function planStatus() {
+    const customized = wizardOf().plan.dispatch.filter((row) => row.customized).length;
+    return customized
+      ? { label: `已自定义分工（${customized} 项）`, tone: 'completed' }
+      : { label: '使用默认推荐', tone: 'idle' };
+  }
+
+  function agentsStatus() {
+    const agents = Object.values(state.config.agents ?? {});
+    const done = agents.filter((agent) => agent?.state === 'managed' && agent.upToDate).length;
+    return { label: `已接入 ${done}/${agents.length}`, tone: done === agents.length ? 'running' : done ? 'completed' : 'idle' };
+  }
+
+  function skillsStatus() {
+    const deps = state.config.skills?.dependencies ?? {};
+    const ready = [deps.codexCli?.ready, deps.zcodeCli?.ready, deps.nodeBin?.ready].filter(Boolean).length;
+    return { label: `命令行依赖 ${ready}/3 就绪`, tone: ready === 3 ? 'running' : 'completed' };
+  }
+
+  function projectsStatus() {
+    const projects = state.config.projects;
+    if (projects.setting.error) return { label: '读不到 ZCode 设置', tone: 'blocked' };
+    const count = projects.items.filter((item) => item.valid).length;
+    return { label: count ? `可选项目 ${count} 个` : '暂无可选项目', tone: 'idle' };
+  }
+
+  /** 一个功能区块一个 tab，顺序仍是 1 → 7；status 对应区块标题上的徽章。 */
+  const TABS = [
+    { id: 'scan', icon: 'users', label: '1. 环境扫描', render: sectionScan, status: scanStatus },
+    { id: 'primary', icon: 'cpu', label: '2. 选择主 Agent', render: sectionPrimary, status: primaryStatus },
+    { id: 'plan', icon: 'gauge', label: '3. 模型与分工', render: sectionPlan, status: planStatus },
+    { id: 'memory', icon: 'book', label: '4. 建立共享记忆', render: sectionMemory, status: () => memoryStatus(state.config.memory) },
+    { id: 'agents', icon: 'shield', label: '5. Agent 接入', render: sectionAgents, status: agentsStatus },
+    { id: 'skills', icon: 'layers', label: '6. 安装技能包', optional: true, render: sectionSkills, status: skillsStatus },
+    { id: 'projects', icon: 'folder', label: '7. 按项目接入', optional: true, render: sectionProjects, status: projectsStatus },
+  ];
+
+  /** 宽屏 tab 竖排在左，窄屏排在上方：与样式表里的断点一致。 */
+  const wideTabs = () => window.matchMedia('(min-width: 760px)').matches;
+
+  function tabNode(tab) {
+    const node = el('button', 'cfg__tab');
+    node.type = 'button';
+    node.id = `cfg-tab-${tab.id}`;
+    node.setAttribute('role', 'tab');
+    node.setAttribute('aria-controls', `cfg-panel-${tab.id}`);
+    node.setAttribute('aria-selected', String(tab.id === state.tab));
+    // 只有一处落点：Tab 键进 tab 列表后直接进当前区块，方向键在区块间移动
+    node.tabIndex = tab.id === state.tab ? 0 : -1;
+    node.disabled = state.busy;
+    node.addEventListener('click', () => selectTab(tab.id));
+    const label = text('span', 'cfg__tab-label', tab.label);
+    if (tab.optional) label.append(text('span', 'cfg__tab-opt', '（可选）'));
+    node.append(icon(tab.icon), label);
+    const status = state.config ? tab.status?.() : null;
+    if (status) {
+      const line = text('span', 'cfg__tab-status', status.label);
+      setData(line, 'tone', status.tone);
+      node.append(line);
+    }
+    return node;
+  }
+
+  /** 切换区块：只换右侧内容，草稿都在 state 里不受影响；焦点跟到新选中的 tab 上。 */
+  function selectTab(id) {
+    if (state.busy || id === state.tab || !TABS.some((tab) => tab.id === id)) return;
+    state.tab = id;
+    state.focusTab = true;
+    render();
+  }
+
+  /** 方向键 / Home / End 在 tab 之间移动并直接选中（焦点跟过去）：上下、左右都响应，竖排横排都适用。 */
+  function onTabKey(event) {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+    const index = TABS.findIndex((tab) => tab.id === state.tab);
+    const step = { ArrowDown: 1, ArrowRight: 1, ArrowUp: -1, ArrowLeft: -1 }[event.key];
+    const target = event.key === 'Home' ? 0 : event.key === 'End' ? TABS.length - 1 : step ? (index + step + TABS.length) % TABS.length : -1;
+    if (target < 0) return;
+    event.preventDefault();
+    selectTab(TABS[target].id);
   }
 
   // ---- 渲染与数据 ------------------------------------------------------------
   function render() {
-    const top = refs.body.scrollTop;
+    // 滚动位置按区块各记各的：切回来还在上次看到的地方，同一区块内重新渲染不跳动
+    if (refs.panel) state.tabScroll[refs.panel.dataset.tab] = refs.panel.scrollTop;
+    // tab 上原本有焦点时（键盘切换等），重新渲染后焦点还落在当前 tab 上
+    const focusTab = state.focusTab || Boolean(refs.tabs?.contains(document.activeElement));
+    state.focusTab = false;
     refs.projWrite = null;
     refs.projCount = null;
     refs.skillBtn = null;
-    const fragment = document.createDocumentFragment();
-    if (state.loadError) {
-      fragment.append(note(state.loadError, 'error'));
-    } else if (!state.config) {
-      fragment.append(text('p', 'cfg__status', '正在检测…'));
-    } else {
-      fragment.append(sectionMemory(), sectionAgents(), sectionProjects(), sectionSkills(), sectionPreview());
-    }
-    if (state.results) fragment.append(sectionResults());
-    refs.body.replaceChildren(fragment);
+    refs.primarySave = null;
+    refs.primaryStatus = null;
+    refs.visibilitySave = null;
+    refs.visibilityStatus = null;
+    const current = TABS.find((tab) => tab.id === state.tab) ?? TABS[0];
+    state.tab = current.id;
+
+    const list = el('div', 'cfg__tabs');
+    list.id = 'cfgTabs';
+    list.setAttribute('role', 'tablist');
+    list.setAttribute('aria-label', '记忆配置的功能区块');
+    list.setAttribute('aria-orientation', wideTabs() ? 'vertical' : 'horizontal');
+    list.addEventListener('keydown', onTabKey);
+    for (const tab of TABS) list.append(tabNode(tab));
+
+    const panel = el('div', 'cfg__panel');
+    panel.id = `cfg-panel-${current.id}`;
+    panel.dataset.tab = current.id;
+    panel.setAttribute('role', 'tabpanel');
+    panel.setAttribute('aria-labelledby', `cfg-tab-${current.id}`);
+    panel.tabIndex = 0;
+    if (state.loadError) panel.append(note(state.loadError, 'error'));
+    else if (!state.config) panel.append(text('p', 'cfg__status', '正在检测…'));
+    else panel.append(current.render());
+    // 结果留在发起操作的区块里（send() 渲染前会切回那个 tab）
+    if (state.results && state.resultsTab === current.id) panel.append(sectionResults());
+
+    refs.body.replaceChildren(list, panel);
+    refs.tabs = list;
+    refs.panel = panel;
     refs.body.setAttribute('aria-busy', state.busy ? 'true' : 'false');
-    refs.body.scrollTop = top;
+    panel.scrollTop = state.tabScroll[current.id] ?? 0;
+    if (focusTab) list.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
     refs.reload.disabled = state.busy;
   }
 
@@ -676,13 +1629,18 @@
       state.loadError = `检测失败：${error.message}`;
     }
     pruneSelection();
+    // 检测结果可能变了：依赖选项的确认块一并作废，要写入重新点一次
+    const dropped = Boolean(state.pending && EDITABLE_CONFIRM.has(state.pending.kind ?? state.pending.action));
+    if (dropped) state.pending = null;
     render();
+    if (dropped) announce('重新检测完成；选项可能有变，确认块已撤销，请重新点一次要做的操作');
   }
 
   async function send(payload) {
     state.busy = true;
     state.pending = null;
     state.results = null;
+    state.resultsTab = state.tab;
     render();
     try {
       const response = await fetch('/api/memory-config/apply', {
@@ -694,6 +1652,9 @@
       if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
       // 失败时保留草稿，方便修改后重试
       if (payload.action === 'set-memory-dir') state.dirDraft = '';
+      if (payload.action === 'set-primary-agent') state.primaryDraft = null;
+      if (payload.action === 'set-hidden-agents') state.shownDraft = null;
+      if (payload.action === 'set-dispatch-plan') state.planDraft = null;
       state.results = data.results ?? [];
       try {
         await load();
@@ -705,6 +1666,8 @@
       state.results = [{ outcome: 'failed', message: error.message }];
     } finally {
       state.busy = false;
+      // 结果块跟着发起操作的区块走：请求期间关掉过弹窗、或停在别的区块时，这里切回去再渲染
+      state.tab = state.resultsTab;
       render();
       refs.body.querySelector('.cfg__results')?.focus();
       announce(`操作结果：${summaryOf(state.results)}`);
@@ -735,6 +1698,10 @@
     document.getElementById('configClose').addEventListener('click', () => refs.dialog.close());
     document.getElementById('configDone').addEventListener('click', () => refs.dialog.close());
     refs.reload.addEventListener('click', () => { if (!state.busy) refresh(); });
+    // 窗口跨过断点时 tab 从竖排变横排（或反过来）：只同步方向语义，布局交给样式表
+    window.addEventListener('resize', () => {
+      if (refs.tabs) refs.tabs.setAttribute('aria-orientation', wideTabs() ? 'vertical' : 'horizontal');
+    });
     // Esc 触发 close 事件；写入进行中也不打断请求，结果保留到下次打开
     refs.dialog.addEventListener('close', () => {
       document.documentElement.classList.remove('modal-open');

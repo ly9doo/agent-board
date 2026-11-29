@@ -74,6 +74,9 @@
   --hue-codex-soft: rgba(125, 211, 252, 0.14);
   --hue-zcode: #4ADE80;
   --hue-zcode-soft: rgba(74, 222, 128, 0.14);
+  /* Claude Code（陶土橙的浅色变体：深色底上与其余三个标识同一档亮度） */
+  --hue-claude: #F0A585;
+  --hue-claude-soft: rgba(240, 165, 133, 0.14);
 }
 
 [data-theme="light"] {
@@ -123,6 +126,8 @@
   --hue-codex-soft: rgba(3, 105, 161, 0.1);
   --hue-zcode: #166534;
   --hue-zcode-soft: rgba(22, 101, 52, 0.1);
+  --hue-claude: #9A3412;
+  --hue-claude-soft: rgba(154, 52, 18, 0.1);
 }
 
 /* ---- 基础 ------------------------------------------------------------------ */
@@ -313,6 +318,11 @@ code { font-family: var(--font-mono); }
 /* ---- 布局 ------------------------------------------------------------------ */
 .layout { display: grid; gap: var(--sp-4); padding: var(--sp-4); grid-template-columns: minmax(0, 1fr); }
 .board { display: grid; gap: var(--sp-4); grid-template-columns: minmax(0, 1fr); min-width: 0; }
+/* 首页展示设置（「记忆配置 → 5. Agent 接入」）：隐藏的列不占位，剩下的几列平分宽度。
+   app.js 在首屏绘制前把上次保存的值写到 <html> 上，正文一出来就是对的，不会先画三列再收起 */
+html[data-hidden-agents~="antigravity"] #col-antigravity,
+html[data-hidden-agents~="codex"] #col-codex,
+html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
 .col { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; scroll-margin-top: calc(var(--topbar-real) + var(--sp-2)); }
 .memory {
   display: flex;
@@ -348,7 +358,10 @@ code { font-family: var(--font-mono); }
   .clock .icon { display: none; }
 }
 @media (min-width: 900px) {
-  .board { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* auto-fit：隐藏的列（display: none）空出的轨道自动收起，剩下的列平分整行；240px 保证 900px 宽时仍排得下三列 */
+  .board { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
+  /* 只剩一列时不铺满整行（两列时每列约 616px，再宽的卡片一行字太长不好读）：640px 以内与两列时一样宽 */
+  .col { max-width: 640px; }
   .col__head { position: sticky; top: var(--topbar-real); z-index: 10; }
   .memory__panel { grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); align-items: start; }
 }
@@ -365,7 +378,7 @@ code { font-family: var(--font-mono); }
 @media (pointer: coarse) {
   .btn, .btn--icon { min-height: 44px; min-width: 44px; }
   .jump__link, .tab { min-height: 44px; }
-  .input { min-height: 44px; }
+  .input, .cfg__select { min-height: 44px; }
   .cfg__check { min-height: 44px; }
   .cfg__pitem { padding: var(--sp-3); }
 }
@@ -410,6 +423,7 @@ code { font-family: var(--font-mono); }
 [data-agent="antigravity"] { --hue: var(--hue-antigravity); --hue-soft: var(--hue-antigravity-soft); }
 [data-agent="codex"] { --hue: var(--hue-codex); --hue-soft: var(--hue-codex-soft); }
 [data-agent="zcode"] { --hue: var(--hue-zcode); --hue-soft: var(--hue-zcode-soft); }
+[data-agent="claude"] { --hue: var(--hue-claude); --hue-soft: var(--hue-claude-soft); }
 .agent-mark {
   display: grid;
   place-items: center;
@@ -827,9 +841,84 @@ html.modal-open { overflow: hidden; }
 .modal__actions { display: flex; gap: var(--sp-2); margin-left: auto; }
 
 /* ---- 记忆配置弹窗内容 --------------------------------------------------------- */
-.cfg { display: grid; gap: var(--sp-4); align-content: start; }
+/* 左 tab 右内容：宽屏两列（tab 列定宽，内容区占满剩余宽度并自己滚动，tab 列不跟着滚）；
+   窄屏（≤759px，断点同 config-panel.js 的 wideTabs()）改成 tab 在上方按网格换行。
+   弹窗在宽屏下给定高度：内容多少、切到哪个 tab，高度都不跳；≤600px 仍是整屏。 */
+@media (min-width: 601px) {
+  #configModal[open] { width: min(1040px, calc(100vw - 32px)); height: min(88vh, 1000px); }
+}
+/* #configBody 同时是 .modal__body 与 .cfg：这里只关掉它自己的滚动，布局仍由下面的 .cfg 网格决定 */
+#configModal[open] .modal__body { overflow: hidden; }
+.cfg {
+  display: grid;
+  grid-template-columns: 216px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  column-gap: var(--sp-4);
+}
+.cfg__tabs {
+  display: grid;
+  gap: var(--sp-1);
+  align-content: start;
+  align-self: start;
+  min-height: 0;
+  max-height: 100%;
+  padding: var(--sp-2);
+  overflow-y: auto;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+.cfg__tab {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--sp-2);
+  width: 100%;
+  min-height: 44px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--fg-muted);
+  font: 600 var(--fs-13)/1.4 var(--font-sans);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--dur), border-color var(--dur), color var(--dur);
+}
+.cfg__tab:hover { color: var(--fg); background: var(--surface); }
+/* 选中态与单选卡片（.cfg__choice[data-selected]）同一套语言：强调色描边 + 浅绿底 */
+.cfg__tab[aria-selected="true"] { color: var(--fg); border-color: var(--accent); background: var(--running-soft); }
+.cfg__tab[aria-selected="true"] .cfg__tab-label { font-weight: 700; }
+.cfg__tab:disabled { opacity: 0.5; cursor: not-allowed; }
+.cfg__tab .icon { margin-top: 1px; }
+.cfg__tab-label { display: block; min-width: 0; overflow-wrap: anywhere; }
+/* 「（可选）」整体成行：标题放不下时整段折到下一行，不会只剩半个括号 */
+.cfg__tab-opt { display: inline-block; font-weight: 600; }
+/* 状态行固定在文字列（图标列只放图标，不被状态文字撑宽） */
+.cfg__tab-status { display: block; grid-column: 2; margin-top: 2px; font-size: var(--fs-12); font-weight: 500; color: var(--fg-muted); overflow-wrap: anywhere; }
+.cfg__tab-status[data-tone="running"] { color: var(--running); }
+.cfg__tab-status[data-tone="completed"] { color: var(--completed); }
+.cfg__tab-status[data-tone="blocked"] { color: var(--blocked); }
+.cfg__tab-status[data-tone="error"] { color: var(--error); }
+.cfg__panel {
+  display: grid;
+  align-content: start;
+  gap: var(--sp-4);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  container: cfg-panel / inline-size;
+}
+@media (max-width: 759px) {
+  .cfg { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); row-gap: var(--sp-3); }
+  .cfg__tabs { grid-template-columns: repeat(auto-fit, minmax(84px, 1fr)); max-height: none; }
+  .cfg__tab { grid-template-columns: minmax(0, 1fr); align-content: center; justify-items: center; padding: var(--sp-2) var(--sp-1); font-size: var(--fs-12); text-align: center; }
+  /* 窄屏 tab 只留标题，只在空格处换行（不在汉字中间断开） */
+  .cfg__tab-label { word-break: keep-all; }
+  .cfg__tab .icon, .cfg__tab-opt, .cfg__tab-status { display: none; }
+}
 .cfg__status { font-size: var(--fs-13); color: var(--fg-muted); }
-.cfg__sec { display: grid; gap: var(--sp-3); min-width: 0; padding: var(--sp-4); border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--bg); }
+.cfg__sec, .cfg__section { display: grid; gap: var(--sp-3); min-width: 0; padding: var(--sp-4); border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--bg); }
 .cfg__title { display: flex; align-items: center; gap: var(--sp-2); font-size: var(--fs-14); font-weight: 700; line-height: 1.4; }
 .cfg__title > .icon { color: var(--fg-muted); }
 .cfg__current { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
@@ -865,13 +954,35 @@ html.modal-open { overflow: hidden; }
 .field__error { color: var(--error); font-weight: 600; }
 
 .cfg__agents { display: grid; gap: var(--sp-3); grid-template-columns: minmax(0, 1fr); }
-@media (min-width: 760px) { .cfg__agents { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
 .cfg__card { display: grid; gap: var(--sp-2); align-content: start; min-width: 0; padding: var(--sp-3); border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface); }
 .cfg__card-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
 .cfg__card-head h4 { flex: 1 1 auto; min-width: 0; font-size: var(--fs-14); font-weight: 700; line-height: 1.3; }
 .cfg__file { display: flex; align-items: flex-start; gap: 6px; min-width: 0; font-size: var(--fs-12); color: var(--fg-muted); }
 .cfg__file > .icon { margin-top: 2px; }
 .cfg__file code { min-width: 0; overflow-wrap: anywhere; }
+
+/* 区块 4「自动安装跨工具技能包」：标题与徽章同行；技能行 = 复选框 + 名称 + 状态 + 说明 */
+.cfg__head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
+.cfg__head .cfg__title { flex: 1 1 auto; }
+.cfg__desc { margin: 0; font-size: var(--fs-12); line-height: 1.55; color: var(--fg-muted); }
+.cfg__projects { display: grid; gap: var(--sp-2); grid-template-columns: minmax(0, 1fr); }
+.cfg .check {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color var(--dur), background-color var(--dur);
+}
+.cfg .check:hover { border-color: var(--border); }
+.cfg .check:focus-within { border-color: var(--accent); }
+.cfg .check > input[type="checkbox"] { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); cursor: inherit; }
+.cfg__project-body { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.cfg__project-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
+.cfg__project-name { font-size: var(--fs-13); font-weight: 700; line-height: 1.4; min-width: 0; overflow-wrap: anywhere; }
 
 .confirm { display: grid; gap: var(--sp-2); padding: var(--sp-3); border: 1px solid var(--accent); border-radius: var(--radius-md); background: var(--running-soft); }
 .confirm__text { font-size: var(--fs-13); line-height: 1.55; }
@@ -904,6 +1015,128 @@ html.modal-open { overflow: hidden; }
 .cfg__check { display: inline-flex; align-items: center; gap: var(--sp-2); min-height: 36px; font-size: var(--fs-13); font-weight: 600; cursor: pointer; }
 .cfg__check input { width: 18px; height: 18px; accent-color: var(--accent); }
 
+/* 「5. Agent 接入」里的首页展示：一组带 Agent 标识的复选框 + 保存按钮 + 状态行 */
+.cfg__visibility { display: grid; gap: var(--sp-2); min-width: 0; padding: var(--sp-3); border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface); }
+.cfg__visibility .cfg__title { font-size: var(--fs-13); }
+.cfg__checks { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-4); }
+.cfg__checks .agent-mark { width: 20px; height: 20px; }
+.cfg__visibility .cfg__count { flex: 1 1 180px; margin-left: 0; line-height: 1.5; overflow-wrap: anywhere; }
+.cfg__visibility .cfg__count[data-tone="error"] { color: var(--error); font-weight: 600; }
+
+/* 新机器向导：检测行（名称在左、结果在右，放不下就整行换行）、主 Agent 单选卡片、分工步骤、模型行 */
+.cfg__facts { display: grid; gap: 4px; margin: 0; min-width: 0; }
+.cfg__fact { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 0 var(--sp-2); min-width: 0; font-size: var(--fs-12); line-height: 1.5; }
+.cfg__fact dt { flex: none; color: var(--fg-muted); }
+.cfg__fact dd { flex: 0 1 auto; max-width: 100%; margin: 0; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
+.cfg__fact dd[data-tone="ok"] { color: var(--running); }
+.cfg__fact dd[data-tone="off"] { color: var(--fg-muted); font-weight: 500; }
+.cfg__meta { font-size: var(--fs-12); line-height: 1.5; color: var(--fg-muted); overflow-wrap: anywhere; }
+
+.cfg__choices { display: grid; gap: var(--sp-2); grid-template-columns: minmax(0, 1fr); }
+.cfg__choice {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--sp-3);
+  min-height: 44px;
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  cursor: pointer;
+  transition: border-color var(--dur), background-color var(--dur);
+}
+.cfg__choice:hover { border-color: var(--border); }
+.cfg__choice:focus-within { border-color: var(--accent); }
+.cfg__choice[data-selected] { border-color: var(--accent); background: var(--running-soft); }
+.cfg__choice > input[type="radio"] { flex: none; width: 18px; height: 18px; margin: 2px 0 0; accent-color: var(--accent); cursor: inherit; }
+.cfg__choice-main { display: grid; gap: 4px; flex: 1; min-width: 0; }
+.cfg__choice-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
+.cfg__choice-name { font-size: var(--fs-13); font-weight: 700; line-height: 1.4; }
+.cfg__reasons { display: grid; gap: 2px; margin: 0; padding-left: 18px; font-size: var(--fs-12); line-height: 1.5; color: var(--fg-muted); overflow-wrap: anywhere; }
+
+.cfg__sub { font-size: var(--fs-13); font-weight: 700; line-height: 1.4; }
+.cfg__steps { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; counter-reset: step; }
+.cfg__step {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: var(--sp-2);
+  padding: var(--sp-2) var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  counter-increment: step;
+}
+.cfg__step::before {
+  content: counter(step);
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: var(--running-soft);
+  color: var(--running);
+  font: 700 var(--fs-11)/1 var(--font-mono);
+}
+.cfg__step-body { display: grid; gap: 4px; min-width: 0; }
+.cfg__step-title { font-size: var(--fs-13); font-weight: 700; line-height: 1.4; overflow-wrap: anywhere; }
+.cfg__step-who { display: flex; flex-wrap: wrap; gap: 6px; }
+.cfg__roles { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; }
+.cfg__role {
+  display: grid;
+  gap: 2px;
+  padding: var(--sp-2) var(--sp-3);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+  background: var(--surface);
+  font-size: var(--fs-13);
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cfg__models { display: grid; gap: var(--sp-2); margin: 0; padding: 0; list-style: none; grid-template-columns: minmax(0, 1fr); }
+.cfg__model { display: grid; gap: 4px; min-width: 0; padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--surface); }
+.cfg__model-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; min-width: 0; }
+.cfg__model-name { min-width: 0; font: 600 var(--fs-13)/1.4 var(--font-mono); overflow-wrap: anywhere; }
+
+/* 区块 3「模型与分工」：四步分工卡片。步骤头 = 标题 + 状态徽章 + 行内「恢复默认」；
+   调配控件 = 执行 Agent / 使用模型 / 推理强度 三个下拉（内容区够宽时横向三列，否则单列堆叠，零横向溢出） */
+.btn:disabled, .btn:disabled:hover { opacity: 0.5; cursor: not-allowed; filter: none; border-color: var(--border); transform: none; }
+.btn[hidden] { display: none; }
+.btn--ghost { background: transparent; border-color: transparent; color: var(--fg-muted); }
+.btn--ghost:hover { background: var(--surface-2); border-color: transparent; }
+.cfg__note[data-tone="blocked"] { color: var(--blocked); font-weight: 600; }
+.cfg__step-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px var(--sp-2); min-width: 0; }
+.cfg__step-head .cfg__step-title { flex: 1 1 220px; min-width: 0; }
+.cfg__step-reset { flex: none; min-height: 28px; padding: 0 var(--sp-2); font-size: var(--fs-12); }
+/* 锁定步骤（主 Agent 固定）：虚线边框示意只读；有未保存修改的步骤：绿色边框提示 */
+.cfg__step[data-locked] { border-style: dashed; }
+.cfg__step[data-dirty] { border-color: var(--accent); }
+.cfg__step-controls { display: grid; gap: var(--sp-2); grid-template-columns: minmax(0, 1fr); margin-top: var(--sp-1); }
+.cfg__select-field { display: grid; gap: 4px; min-width: 0; }
+.cfg__select-label { font-size: var(--fs-12); font-weight: 700; }
+.cfg__select {
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--fg);
+  font: 500 var(--fs-13)/1.4 var(--font-sans);
+  transition: border-color var(--dur);
+}
+.cfg__select:focus { border-color: var(--accent); }
+.cfg__select:disabled { opacity: 0.55; cursor: not-allowed; }
+.cfg__select optgroup { font-weight: 700; }
+.cfg__select-help { margin: 0; font-size: var(--fs-12); line-height: 1.5; color: var(--fg-muted); }
+
+/* 「托管块」说明：折叠面板，外观与下方的约定预览一致 */
+.cfg__explain-body { display: grid; gap: var(--sp-2); padding: var(--sp-3) var(--sp-4) var(--sp-4); border-top: 1px solid var(--border-soft); font-size: var(--fs-13); line-height: 1.6; overflow-wrap: anywhere; }
+.cfg__explain-body p { margin: 0; color: var(--fg-muted); }
+.cfg__terms { display: grid; gap: var(--sp-2) 0; margin: 0; }
+.cfg__terms dt { font-weight: 700; }
+.cfg__terms dd { margin: 0; color: var(--fg-muted); }
+
 .cfg__preview { border: 1px solid var(--border-soft); border-radius: var(--radius-md); background: var(--bg); }
 .cfg__preview summary { display: flex; align-items: center; gap: var(--sp-2); min-height: 44px; padding: 0 var(--sp-4); font-size: var(--fs-13); font-weight: 600; cursor: pointer; list-style: none; }
 .cfg__preview summary::-webkit-details-marker { display: none; }
@@ -920,13 +1153,25 @@ html.modal-open { overflow: hidden; }
 .cfg__results li[data-tone="error"] { color: var(--error); }
 .cfg__results code { font-size: var(--fs-12); }
 
+/* 区块里的多列网格按内容区的实际宽度断点（容器查询）：左侧有 tab 列，内容区比视口窄一截，不能再看视口宽度。
+   放在各条基础规则之后，同优先级时以后出现的为准。 */
+@container cfg-panel (min-width: 560px) { .cfg__agents { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@container cfg-panel (min-width: 620px) { .cfg__step-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container cfg-panel (min-width: 680px) {
+  .cfg__agents { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .cfg__projects, .cfg__models { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cfg__choices { grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); }
+}
+/* 「Agent 接入」是四张卡片：排成两行两列，而不是三张一排、第四张单独一行 */
+@container cfg-panel (min-width: 680px) { .cfg__agents--pair { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+
 @media (max-width: 600px) {
   .modal { inset: 0; width: 100%; max-width: 100%; height: 100vh; height: 100dvh; max-height: 100vh; max-height: 100dvh; margin: 0; border: 0; border-radius: 0; }
   .modal__head, .modal__body, .modal__foot { padding-left: var(--sp-3); padding-right: var(--sp-3); }
   .modal__note { flex-basis: 100%; }
   .modal__actions { width: 100%; }
   .modal__actions .btn { flex: 1; }
-  .cfg__sec { padding: var(--sp-3); }
+  .cfg__sec, .cfg__section { padding: var(--sp-3); }
   .cfg__row > .btn { margin-top: 22px; }
 }
 
