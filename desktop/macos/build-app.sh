@@ -187,6 +187,8 @@ swiftc -O \
   -o "$MACOS_DIR/$APP_NAME"
 
 chmod +x "$MACOS_DIR/$APP_NAME"
+# 链接器留下的签名只盖住可执行文件，整包再签一次（ad-hoc，不需要开发者证书），否则 codesign 校验报资源清单缺失
+codesign --force --sign - "$APP_BUNDLE" >/dev/null
 echo "已生成桌面应用：$APP_BUNDLE"
 
 if [[ "${1:-}" == "--install" ]]; then
