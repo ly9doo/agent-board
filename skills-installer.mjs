@@ -5,17 +5,26 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.5.0';
+const PLUGIN_VERSION = '1.6.0';
 
 export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
 /** 派发技能包与被派发的一端一一对应；用户的派发偏好镜像在各自包的 scripts/ 下，派发技能运行时读它。 */
 const DISPATCH_AGENT_OF = Object.freeze({ 'delegate-to-codex': 'codex', 'delegate-to-zcode': 'zcode' });
 const DISPATCH_PACKAGE_OF = Object.freeze({ codex: 'delegate-to-codex', zcode: 'delegate-to-zcode' });
-const DISPATCH_PREF_REL = Object.freeze({
-  codex: 'skills/delegate-to-codex/scripts/dispatch-models.json',
-  zcode: 'skills/delegate-to-zcode/scripts/dispatch-models.json',
+/**
+ * 两个安装位置：plugin = Antigravity 的插件目录（包在 skills/<包名>/ 下）；agents = 用户级技能目录 ~/.agents/skills
+ * （Codex 与 ZCode 都从这里读取技能，包在 <包名>/ 下）。两个派发技能包在两处各装一份，这样无论主 Agent 选哪一端都能派发。
+ */
+const PREF_REL = Object.freeze({
+  plugin: Object.freeze({ codex: 'skills/delegate-to-codex/scripts/dispatch-models.json', zcode: 'skills/delegate-to-zcode/scripts/dispatch-models.json' }),
+  agents: Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-models.json', zcode: 'delegate-to-zcode/scripts/dispatch-models.json' }),
 });
+/** 用户级技能目录里只允许写两个派发技能包自己的文件夹。 */
+const AGENTS_ROOT_ALLOWED = Object.freeze(['delegate-to-codex/', 'delegate-to-zcode/']);
+/** 用户级技能目录里，分工路由跟着每个派发脚本走（脚本同目录）。 */
+const PACKAGE_PLAN_REL = Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-plan.json', zcode: 'delegate-to-zcode/scripts/dispatch-plan.json' });
+const ROOT_LABEL = Object.freeze({ plugin: 'Antigravity 插件目录', agents: 'Codex / ZCode 技能目录' });
 const PREF_OWNER = 'agent-board';
 
 /** 镜像进派发技能包的偏好文件：只有模型名；maintainedBy 用来认出看板自己写的文件（不是看板写的同名文件不覆盖）。 */
@@ -136,7 +145,8 @@ trigger: always_on
 4. **跨工具派活**：
    - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护；没写的任务按主 Agent 当场的判断）；
    - 派发给 Codex 执行、续跑或评审时，使用 \`delegate-to-codex\` 技能，并带 \`--task <implement|debug|review>\`；
-   - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能。
+   - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能；
+   - **只有主 Agent 发起派发，且只派一层**：被派发出去的会话只是执行者，它们的环境里带着 \`AGENT_BOARD_DISPATCHED\`，不得再派发（派发脚本会直接拒绝）。你自己就是被派发来的执行者时，请自己完成任务。
 `;
 }
 
@@ -166,19 +176,37 @@ description: 将当前会话的项目进展、关键决策、最新分支/commit
 `;
 }
 
-function delegateToCodexSkillMd(memoryDir) {
+/** 派发技能包装在两个位置：Antigravity 插件目录，以及 Codex 与 ZCode 都读取技能的用户级技能目录。说明里的路径与口吻跟着位置走。 */
+const SKILL_HOME = Object.freeze({
+  plugin: Object.freeze({ where: 'Antigravity 的插件目录', script: '~/.gemini/config/plugins/shared-memory/skills', scriptWin: '.gemini\\config\\plugins\\shared-memory\\skills' }),
+  agents: Object.freeze({ where: '用户级技能目录（Codex 与 ZCode 都从这里读取技能）', script: '~/.agents/skills', scriptWin: '.agents\\skills' }),
+});
+
+/** 技能说明里「谁可以派发」一节：防循环派发的规则，两个派发技能、两个安装位置都一样。 */
+function dispatchRuleMd(selfAgent) {
+  return `## 谁可以派发（强制）
+
+- **只有主 Agent 发起派发，且只派一层。** 主 Agent 是 Agent Board「记忆配置 → 2. 选择主 Agent」里选定的那一端；被派发出去的会话只是执行者，由它自己完成任务。
+- **你自己就是被派发来的执行者时**（环境里有 \`AGENT_BOARD_DISPATCHED\`），不要使用任何派发技能：派发脚本会直接拒绝从这类会话里再发起派发（只读的 list-* 除外）。
+- 主 Agent 是 ${selfAgent} 时不要用本技能（那是派给你自己）：要把任务派给另一端，用另一个派发技能。
+- 派发脚本会自动在任务说明前加一段「你是被派发的执行者，不要再派发」的前言，并把 \`AGENT_BOARD_DISPATCHED\` 传给被派发的会话，不需要你自己写。
+`;
+}
+
+function delegateToCodexSkillMd(memoryDir, root = 'plugin') {
+  const home = SKILL_HOME[root];
   return `---
 name: delegate-to-codex
-description: 从 Antigravity 直接通过本机 Codex CLI 将开发、排查、代码评审或续跑旧会话的任务派发给 Codex 执行，无需用户手动复制粘贴。当用户说“让 Codex 干”、“交给 Codex”、“让 Codex 接着上次会话做”、“让 Codex 做 Code Review”或要求跨工具派活时使用。
+description: 当你是主 Agent 时，直接通过本机 Codex CLI 将开发、排查、代码评审或续跑旧会话的任务派发给 Codex 执行，无需用户手动复制粘贴。当用户说“让 Codex 干”、“交给 Codex”、“让 Codex 接着上次会话做”、“让 Codex 做 Code Review”或要求跨工具派活时使用。
 ---
 
 # 直接派发任务给本机 Codex CLI
 
 本机已安装 Codex CLI，复用 \`~/.codex\` 现有登录态、模型配置、技能与历史会话：
 - **Codex 二进制**：macOS 上 ChatGPT.app 内置的 Codex CLI 优先，找不到时用 PATH 上的 \`codex\`；Windows 上先找 PATH 上的 \`codex\`（.exe / .cmd / .bat），再找 npm 全局目录与 WinGet 的 Links 目录。两个平台都可用环境变量 \`CODEX_BIN\` 指定
-- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`~/.gemini/config/plugins/shared-memory/skills/delegate-to-codex/scripts/codex-dispatch.sh\`；Windows 用同目录的 \`codex-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-codex/scripts/codex-dispatch.sh\`；Windows 用同目录的 \`codex-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）。装在${home.where}
 
-## 安全与边界红线（强制）
+${dispatchRuleMd('Codex')}## 安全与边界红线（强制）
 
 1. **默认只读**：未获用户明确要求改代码/写文件时，默认使用 \`read-only\` 沙箱。
 2. **改代码需明确范围**：需要 Codex 修改工作区文件时，使用 \`--write\`（\`workspace-write\` 沙箱，并自动挂载 \`--add-dir ${memoryDir}\`）；并行开发时可加 \`--worktree\`。
@@ -187,34 +215,20 @@ description: 从 Antigravity 直接通过本机 Codex CLI 将开发、排查、�
 
 ## 用哪个模型与推理强度
 
-- 派发时带 \`--task <implement|debug|review>\`：脚本按插件根 \`../../../dispatch-plan.json\` 里对应任务的路由（\`tasks\` 里 \`agent\` 为 \`codex\` 的条目）选模型与推理强度——模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
+- 派发时带 \`--task <implement|debug|review>\`：脚本按分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）里对应任务的路由（\`tasks\` 里 \`agent\` 为 \`codex\` 的条目）选模型与推理强度——模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
 - 临时换模型 / 档位：加 \`--model <模型名>\` 或 \`--effort <档位>\`（也可设环境变量 \`CODEX_DISPATCH_MODEL\` / \`CODEX_DISPATCH_EFFORT\`）。取值优先级：命令行 > 环境变量 > \`dispatch-plan.json\` 的任务路由 > 同目录旧版 \`dispatch-models.json\`（\`models\` 的第一个）> Codex 自身默认。
 - 路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配并保存后写入，不要手工改这些文件。
 
 ## 常用派活模式
 
-macOS / Linux：
-
 \`\`\`bash
-cat <<'EOF' | "$HOME/.gemini/config/plugins/shared-memory/skills/delegate-to-codex/scripts/codex-dispatch.sh" exec \\
+cat <<'EOF' | "$HOME/${root === 'plugin' ? '.gemini/config/plugins/shared-memory/skills' : '.agents/skills'}/delegate-to-codex/scripts/codex-dispatch.sh" exec \\
   --cwd /path/to/repo \\
   --out /tmp/codex-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
 EOF
 \`\`\`
-
-Windows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。
-
-\`\`\`powershell
-$prompt = @'
-请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
-'@
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\.gemini\\config\\plugins\\shared-memory\\skills\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`
-  --cwd C:\\path\\to\\repo \`
-  --out "$env:TEMP\\codex-last-msg.md" \`
-  $prompt
-\`\`\`
-`;
+\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\codex-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
 function codexDispatchSh(memoryDir) {
@@ -233,10 +247,14 @@ if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
 fi
 AI_MEMORY_DIR="${memoryDir}"
 
-# 脚本在 skills/delegate-to-codex/scripts/ 下，往上三级（scripts → delegate-to-codex → skills）才是插件根：看板维护的分工路由 dispatch-plan.json 在那里
+# 分工路由 dispatch-plan.json 先找脚本同目录（装在 Codex / ZCode 技能目录时，每个派发脚本各带一份），
+# 没有再找往上三级的插件根（scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
-PLAN_FILE="$PLUGIN_ROOT/dispatch-plan.json"
+PLAN_FILE="$SCRIPT_DIR/dispatch-plan.json"
+if [[ ! -f "$PLAN_FILE" && -f "$PLUGIN_ROOT/dispatch-plan.json" ]]; then
+  PLAN_FILE="$PLUGIN_ROOT/dispatch-plan.json"
+fi
 # 旧版偏好文件（与脚本同目录）：dispatch-plan.json 里没有对应任务时才轮到它
 PREF_FILE="$SCRIPT_DIR/dispatch-models.json"
 DEFAULT_MODEL=""
@@ -273,6 +291,18 @@ except Exception:
 PY
 }
 
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
+plan_primary() {
+  python3 - "$PLAN_FILE" 2>/dev/null <<'PY' || printf 'unknown'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1])) or {}
+    print(str(data.get("primaryAgent") or "unknown"))
+except Exception:
+    print("unknown")
+PY
+}
+
 if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
   echo "Error: Codex CLI not found (looked in the ChatGPT.app bundle and on PATH); set CODEX_BIN to override" >&2
   exit 1
@@ -287,7 +317,10 @@ Usage:
   codex-dispatch.sh list-threads [KEYWORD] [LIMIT]
 
 模型与推理强度的取值优先级：--model / --effort > CODEX_DISPATCH_MODEL / CODEX_DISPATCH_EFFORT >
-插件根 dispatch-plan.json 里对应 --task 的路由（agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+dispatch-plan.json 里对应 --task 的路由（先找脚本同目录，再找插件根；agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+
+防循环派发：只有主 Agent 发起派发，且只派一层。被派发出去的会话带着 AGENT_BOARD_DISPATCHED，
+从这类会话里再调用本脚本会被拒绝（list-threads 除外）。
 EOF
 }
 
@@ -295,6 +328,18 @@ if [[ $# -lt 1 ]]; then
   usage
   exit 1
 fi
+
+# 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-threads 是只读查询，不受限制
+if [[ -n "\${AGENT_BOARD_DISPATCHED:-}" && "$1" != "list-threads" ]]; then
+  echo "Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=\${AGENT_BOARD_DISPATCHED}），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务" >&2
+  exit 1
+fi
+
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+export AGENT_BOARD_DISPATCHED="$(plan_primary)"
+export AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))"
+# 被派发的会话只做执行者：任务说明前自动加这段前言（用参数或标准输入传入的任务说明都适用）
+PREAMBLE="【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。"
 
 SUBCMD="$1"
 shift
@@ -390,9 +435,11 @@ PY
     fi
 
     if [[ -n "$PROMPT_ARG" ]]; then
-      exec "$CODEX_BIN" "\${ARGS[@]}" "$PROMPT_ARG"
+      exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
+
+$PROMPT_ARG"
     else
-      exec "$CODEX_BIN" "\${ARGS[@]}" -
+      exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
     fi
     ;;
 
@@ -462,9 +509,11 @@ PY
     fi
 
     if [[ -n "$PROMPT_ARG" ]]; then
-      exec "$CODEX_BIN" "\${ARGS[@]}" "$PROMPT_ARG"
+      exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
+
+$PROMPT_ARG"
     else
-      exec "$CODEX_BIN" "\${ARGS[@]}" -
+      exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
     fi
     ;;
 
@@ -546,16 +595,45 @@ if (-not $codexBin) {
 }
 $aiMemoryDir = '${memoryDir.replace(/'/g, "''")}'
 
-# 脚本在 skills/delegate-to-codex/scripts/ 下，往上三级（scripts → delegate-to-codex → skills）才是插件根：看板维护的分工路由 dispatch-plan.json 在那里
+# 分工路由 dispatch-plan.json 先找脚本同目录（装在 Codex / ZCode 技能目录时，每个派发脚本各带一份），没有再找往上三级的插件根
+# （scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）
 $scriptDir = $PSScriptRoot
-$pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path
-$planFile = Join-Path $pluginRoot 'dispatch-plan.json'
+$pluginRoot = $null
+try { $pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path } catch {}
+$planFile = Join-Path $scriptDir 'dispatch-plan.json'
+if (-not (Test-Path -LiteralPath $planFile -PathType Leaf) -and $pluginRoot -and (Test-Path -LiteralPath (Join-Path $pluginRoot 'dispatch-plan.json') -PathType Leaf)) {
+  $planFile = Join-Path $pluginRoot 'dispatch-plan.json'
+}
 # 旧版偏好文件（与脚本同目录）：dispatch-plan.json 里没有对应任务时才轮到它
 $prefFile = Join-Path $scriptDir 'dispatch-models.json'
 
 function Read-JsonSafe([string]$file) {
   if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
   try { return (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
+$dispatchSource = 'unknown'
+$planForSource = $null
+if (Test-Path -LiteralPath $planFile -PathType Leaf) {
+  try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
+}
+if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+$env:AGENT_BOARD_DISPATCHED = $dispatchSource
+$dispatchDepth = 0
+[void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
+$env:AGENT_BOARD_DISPATCH_DEPTH = [string]($dispatchDepth + 1)
+# 被派发的会话只做执行者：任务说明前自动加这段前言。单行的任务说明用空格接上（经 npm 装出来的 .cmd 包装会让多行参数被截断），多行的空一行
+$preamble = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。'
+function Add-Preamble([string]$promptText) {
+  $separator = if ($promptText.Contains([string][char]10)) { [string][char]10 + [char]10 } else { ' ' }
+  return $preamble + $separator + $promptText
+}
+# 标准输入读全部内容，按 UTF-8 解码（不随控制台代码页变化）
+function Read-StandardInputText {
+  $reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
 # 旧版偏好文件里的默认模型：models 的第一个；文件缺失、坏了或清单为空时为空串
@@ -622,6 +700,7 @@ Usage:
 模型与推理强度的取值优先级：--model / --effort > CODEX_DISPATCH_MODEL / CODEX_DISPATCH_EFFORT >
 插件根 dispatch-plan.json 里对应 --task 的路由（agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
 PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
+防循环派发：只有主 Agent 发起派发，且只派一层。被派发出去的会话带着 AGENT_BOARD_DISPATCHED，从这类会话里再调用本脚本会被拒绝（list-threads 除外）。
 '@
   Write-Output $usage
 }
@@ -629,6 +708,12 @@ PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即�
 if ($args.Count -lt 1) { Show-Usage; exit 1 }
 $subcmd = [string]$args[0]
 $rest = @($args | Select-Object -Skip 1)
+
+# 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-threads 是只读查询，不受限制
+if ($env:AGENT_BOARD_DISPATCHED -and $subcmd -ne 'list-threads') {
+  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$($env:AGENT_BOARD_DISPATCHED)），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
+  exit 1
+}
 
 switch ($subcmd) {
   'list-threads' {
@@ -705,8 +790,17 @@ switch ($subcmd) {
     if ($resolved.effort) { $codexArgs += @('-c', ('model_reasoning_effort=' + $resolved.effort)) }
     if ($outFile) { $codexArgs += @('-o', $outFile) }
     if (-not (Test-InsideGitWorkTree $cwd)) { $codexArgs += '--skip-git-repo-check' }
-    # PROMPT 省略时由 codex 自己读标准输入（原样透传，不经 PowerShell 解码）
-    if ($promptArg) { & $codexBin @codexArgs $promptArg } else { & $codexBin @codexArgs '-' }
+    # 任务说明：给了参数就用它；没给且标准输入有内容就读进来（按 UTF-8 解码）；两者都没有时交给 codex 自己读标准输入。
+    # 任务说明前加上前言（被派发的会话只做执行者，不要再派发）
+    if ($promptArg) {
+      $promptText = Add-Preamble $promptArg
+    } elseif ([Console]::IsInputRedirected) {
+      $stdinText = Read-StandardInputText
+      $promptText = if ($stdinText.Trim()) { Add-Preamble $stdinText } else { '' }
+    } else {
+      $promptText = ''
+    }
+    if ($promptText) { & $codexBin @codexArgs $promptText } else { & $codexBin @codexArgs '-' }
     exit $LASTEXITCODE
   }
 
@@ -754,7 +848,15 @@ switch ($subcmd) {
     if ($outFile) { $codexArgs += @('-o', $outFile) }
     if ($cwd -and -not (Test-InsideGitWorkTree $cwd)) { $codexArgs += '--skip-git-repo-check' }
     if ($useLast) { $codexArgs += '--last' } else { $codexArgs += $thread }
-    if ($promptArg) { & $codexBin @codexArgs $promptArg } else { & $codexBin @codexArgs '-' }
+    if ($promptArg) {
+      $promptText = Add-Preamble $promptArg
+    } elseif ([Console]::IsInputRedirected) {
+      $stdinText = Read-StandardInputText
+      $promptText = if ($stdinText.Trim()) { Add-Preamble $stdinText } else { '' }
+    } else {
+      $promptText = ''
+    }
+    if ($promptText) { & $codexBin @codexArgs $promptText } else { & $codexBin @codexArgs '-' }
     exit $LASTEXITCODE
   }
 
@@ -792,54 +894,41 @@ switch ($subcmd) {
 `;
 }
 
-function delegateToZcodeSkillMd(memoryDir) {
+function delegateToZcodeSkillMd(memoryDir, root = 'plugin') {
+  const home = SKILL_HOME[root];
   return `---
 name: delegate-to-zcode
-description: 从 Antigravity 直接通过本机 ZCode CLI（zcode.cjs）将开发、排查或续跑任务派发给智谱 ZCode 执行，无需手动复制粘贴。当用户说“让 ZCode 干”、“派给智谱”、“交给 ZCode”或要求跨工具派活时使用。
+description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs）将开发、排查或续跑任务派发给智谱 ZCode 执行，无需手动复制粘贴。当用户说“让 ZCode 干”、“派给智谱”、“交给 ZCode”或要求跨工具派活时使用。
 ---
 
 # 直接派发任务给本机 ZCode CLI
 
 本机已安装 ZCode 桌面版内置 CLI，复用 \`~/.zcode\` 现有自建中转模型配置与历史会话：
 - **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node
-- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`~/.gemini/config/plugins/shared-memory/skills/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）。Windows 上不建软链接：脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，zcode.cjs 才找得到它
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。装在${home.where}
 
-## 安全与边界红线（强制）
+${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
 
 1. **默认只读**：未获用户明确要求改代码/写文件时，默认使用 \`--mode plan\`（只读分析/规划）。
 2. **改代码需明确范围**：需要 ZCode 修改工作区文件或跑构建测试时，使用 \`--write\`（脚本会切到 \`--mode yolo\`：无头 \`--prompt\` 模式没有交互式权限客户端，\`build\` 档会被写文件确认拦住，\`yolo\` 才能真正落盘；只读分析仍是 \`--mode plan\`）。
-3. **禁止泄露凭据**：严禁向 ZCode 提示词写入密码、Token 或完整 API Key，也不要让其读取 \`~/.zcode/v2/provider_config.json\`。
+3. **禁止泄露凭据**：严禁向 ZCode 提示词写入密码、Token 或完整 API Key，也不要让其读取 ZCode 的提供方配置文件。
 
 ## 用哪个模型
 
 - ZCode 的命令行没有指定模型的参数，派发时用的是 ZCode 自己的默认模型设置；本脚本不传模型参数。
-- 各任务派给哪端由插件根 \`../../../dispatch-plan.json\` 的分工路由决定（\`tasks\` 里 \`agent\` 为 \`zcode\` 的条目是调配给 ZCode 的任务），路由里记录的模型只是给主 Agent 的参考：任务需要换模型时，提示用户在 ZCode 里切换默认模型，不要去改它的配置文件。路由由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配后写入，不要手工改。
+- 各任务派给哪端由分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）决定（\`tasks\` 里 \`agent\` 为 \`zcode\` 的条目是调配给 ZCode 的任务），路由里记录的模型只是给主 Agent 的参考：任务需要换模型时，提示用户在 ZCode 里切换默认模型，不要去改它的配置文件。路由由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配后写入，不要手工改。
 - 旧版按 Agent 勾选的派发偏好仍镜像在同目录 \`dispatch-models.json\`（\`models\` 的第一个是首选），与路由一起维护，同样只作参考。
 
 ## 常用派活模式
 
-macOS / Linux：
-
 \`\`\`bash
-cat <<'EOF' | "$HOME/.gemini/config/plugins/shared-memory/skills/delegate-to-zcode/scripts/zcode-dispatch.sh" exec \\
+cat <<'EOF' | "$HOME/${root === 'plugin' ? '.gemini/config/plugins/shared-memory/skills' : '.agents/skills'}/delegate-to-zcode/scripts/zcode-dispatch.sh" exec \\
   --cwd /path/to/repo \\
   --out /tmp/zcode-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
 EOF
 \`\`\`
-
-Windows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。
-
-\`\`\`powershell
-$prompt = @'
-请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
-'@
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\.gemini\\config\\plugins\\shared-memory\\skills\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`
-  --cwd C:\\path\\to\\repo \`
-  --out "$env:TEMP\\zcode-last-msg.md" \`
-  $prompt
-\`\`\`
-`;
+\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
 function zcodeDispatchSh() {
@@ -878,6 +967,36 @@ if [[ -z "$ZCODE_APP" || ! -f "$ZCODE_CJS" ]]; then
   echo "Error: ZCode desktop app not found (looked in /Applications and ~/Applications); set AGENT_BOARD_ZCODE_APP to override" >&2
   exit 1
 fi
+
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的。
+# 路由文件先找脚本同目录（装在 Codex / ZCode 技能目录时），没有再找往上三级的插件根（装在 Antigravity 插件目录时）
+SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
+PLAN_FILE="$SCRIPT_DIR/dispatch-plan.json"
+if [[ ! -f "$PLAN_FILE" && -f "$SCRIPT_DIR/../../../dispatch-plan.json" ]]; then
+  PLAN_FILE="$SCRIPT_DIR/../../../dispatch-plan.json"
+fi
+plan_primary() {
+  python3 - "$PLAN_FILE" 2>/dev/null <<'PY' || printf 'unknown'
+import json, sys
+try:
+    data = json.load(open(sys.argv[1])) or {}
+    print(str(data.get("primaryAgent") or "unknown"))
+except Exception:
+    print("unknown")
+PY
+}
+
+# 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-sessions 是只读查询，不受限制
+if [[ -n "\${AGENT_BOARD_DISPATCHED:-}" && "\${1:-}" != "list-sessions" ]]; then
+  echo "Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=\${AGENT_BOARD_DISPATCHED}），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务" >&2
+  exit 1
+fi
+
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+export AGENT_BOARD_DISPATCHED="$(plan_primary)"
+export AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))"
+# 被派发的会话只做执行者：任务说明前自动加这段前言
+PREAMBLE="【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。"
 
 mkdir -p "$HOME/.zcode/cli"
 ln -sf "$ZCODE_CJS" "$ZCODE_ENTRY"
@@ -973,7 +1092,10 @@ PY
       esac
     done
 
-    PROMPT_TEXT="$(read_prompt "$PROMPT_ARG")"
+    # 被派发的会话只做执行者：任务说明前加上前言（参数或标准输入传入的任务说明都适用）
+    PROMPT_TEXT="$PREAMBLE
+
+$(read_prompt "$PROMPT_ARG")"
     ARGS=("$ZCODE_ENTRY" --cwd "$CWD" --mode "$MODE" --locale zh-CN --no-color)
 
     if [[ -n "$MAX_TURNS" ]]; then ARGS+=(--max-turns "$MAX_TURNS"); fi
@@ -1058,6 +1180,33 @@ if (-not $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE -and (Test-Path -LiteralPath $p
   $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = $providerFile
 }
 
+# 分工路由里记的主 Agent（路由文件先找脚本同目录，没有再找往上三级的插件根）：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的
+$scriptDir = $PSScriptRoot
+$pluginRoot = $null
+try { $pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path } catch {}
+$planFile = Join-Path $scriptDir 'dispatch-plan.json'
+if (-not (Test-Path -LiteralPath $planFile -PathType Leaf) -and $pluginRoot -and (Test-Path -LiteralPath (Join-Path $pluginRoot 'dispatch-plan.json') -PathType Leaf)) {
+  $planFile = Join-Path $pluginRoot 'dispatch-plan.json'
+}
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
+$dispatchSource = 'unknown'
+$planForSource = $null
+if (Test-Path -LiteralPath $planFile -PathType Leaf) {
+  try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
+}
+if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+$env:AGENT_BOARD_DISPATCHED = $dispatchSource
+$dispatchDepth = 0
+[void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
+$env:AGENT_BOARD_DISPATCH_DEPTH = [string]($dispatchDepth + 1)
+# 被派发的会话只做执行者：任务说明前自动加这段前言。单行的任务说明用空格接上（经 npm 装出来的 .cmd 包装会让多行参数被截断），多行的空一行
+$preamble = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。'
+function Add-Preamble([string]$promptText) {
+  $separator = if ($promptText.Contains([string][char]10)) { [string][char]10 + [char]10 } else { ' ' }
+  return $preamble + $separator + $promptText
+}
+
 function Show-Usage {
 $usage = @'
 Usage:
@@ -1066,6 +1215,7 @@ Usage:
   zcode-dispatch.ps1 list-sessions [KEYWORD] [LIMIT]
 
 PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
+防循环派发：只有主 Agent 发起派发，且只派一层。被派发出去的会话带着 AGENT_BOARD_DISPATCHED，从这类会话里再调用本脚本会被拒绝（list-sessions 除外）。
 '@
   Write-Output $usage
 }
@@ -1115,7 +1265,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
       exit 1
     }
   }
-  $promptText = Read-Prompt $promptArg
+  $promptText = Add-Preamble (Read-Prompt $promptArg)
   # Windows 的命令行有长度上限（约 32K 字符），提示词是经参数传给 zcode.cjs 的：过长时给出明确的报错，而不是启动失败
   if ($promptText.Length -gt 30000) {
     [Console]::Error.WriteLine('Error: prompt is too long for a Windows command line (over 30000 characters); put the details in a file and reference it instead')
@@ -1146,6 +1296,12 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
 if ($args.Count -lt 1) { Show-Usage; exit 1 }
 $subcmd = [string]$args[0]
 $rest = @($args | Select-Object -Skip 1)
+
+# 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-sessions 是只读查询，不受限制
+if ($env:AGENT_BOARD_DISPATCHED -and $subcmd -ne 'list-sessions') {
+  [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$($env:AGENT_BOARD_DISPATCHED)），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
+  exit 1
+}
 
 switch ($subcmd) {
   'exec' { Invoke-Zcode 'exec' $rest }
@@ -1204,7 +1360,15 @@ for (const row of rows) {
 `;
 }
 
-function buildPackages(memoryDir) {
+/** 带 platform 标记的模板文件（Windows 的 .ps1 派发脚本）只在对应的平台上安装、也只计入对应平台的技能包状态，其它平台上与没有这些文件时完全一样。 */
+const appliesTo = (platform) => (fileSpec) => fileSpec.platform == null || fileSpec.platform === platform;
+
+function buildPackages(memoryDir, platform = process.platform) {
+  const keep = appliesTo(platform);
+  const codexScript = codexDispatchSh(memoryDir);
+  const codexWinScript = codexDispatchPs1(memoryDir);
+  const zcodeScript = zcodeDispatchSh();
+  const zcodeWinScript = zcodeDispatchPs1();
   return [
     {
       id: 'shared-memory-rule',
@@ -1224,52 +1388,71 @@ function buildPackages(memoryDir) {
       id: 'delegate-to-codex',
       name: 'delegate-to-codex 派发技能',
       kind: 'skill',
-      summary: '从 Antigravity 直接调用本机 Codex CLI 执行、续跑或评审',
+      summary: '主 Agent 直接调用本机 Codex CLI 执行、续跑或评审',
+      // files：Antigravity 插件目录里的那一份；agentFiles：Codex / ZCode 技能目录里的那一份（脚本相同，说明按读取它的那一端的口吻）
       files: [
-        { rel: 'skills/delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir) },
-        { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexDispatchSh(memoryDir) },
+        { rel: 'skills/delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir, 'plugin') },
+        { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexScript },
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
-        { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexDispatchPs1(memoryDir), platform: 'win32' },
-      ],
+        { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexWinScript, platform: 'win32' },
+      ].filter(keep),
+      agentFiles: [
+        { rel: 'delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir, 'agents') },
+        { rel: 'delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexScript },
+        // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
+        { rel: 'delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexWinScript, platform: 'win32' },
+      ].filter(keep),
     },
     {
       id: 'delegate-to-zcode',
       name: 'delegate-to-zcode 派发技能',
       kind: 'skill',
-      summary: '从 Antigravity 直接调用本机 ZCode CLI（zcode.cjs）执行或续跑',
+      summary: '主 Agent 直接调用本机 ZCode CLI（zcode.cjs）执行或续跑',
       files: [
-        { rel: 'skills/delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir) },
-        { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeDispatchSh() },
-        { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeDispatchPs1(), platform: 'win32' },
-      ],
+        { rel: 'skills/delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'plugin') },
+        { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
+        // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
+        { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
+      ].filter(keep),
+      agentFiles: [
+        { rel: 'delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'agents') },
+        { rel: 'delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
+        // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
+        { rel: 'delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
+      ].filter(keep),
     },
   ];
 }
 
 /**
  * dispatchModels：用户保存的派发偏好（{ codex: [模型…], zcode: […] }），安装或保存后镜像进对应的派发技能包。
- * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到插件根 dispatch-plan.json。
- * platform：运行看板的平台（process.platform）。带 platform 标记的模板文件（Windows 的 .ps1 派发脚本）只在对应的平台上安装、
- * 也只计入对应平台的技能包状态，其它平台上的安装结果与没有这些文件时完全一样。
+ * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到各安装位置的 dispatch-plan.json。
  */
 export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), platform = process.platform }) {
-  const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory');
-  const appliesHere = (fileSpec) => fileSpec.platform == null || fileSpec.platform === platform;
-  const filesOf = (pkg) => pkg.files.filter(appliesHere);
+  const roots = Object.freeze({
+    plugin: Object.freeze({ id: 'plugin', label: ROOT_LABEL.plugin, dir: path.join(home, '.gemini', 'config', 'plugins', 'shared-memory') }),
+    agents: Object.freeze({ id: 'agents', label: ROOT_LABEL.agents, dir: path.join(home, '.agents', 'skills') }),
+  });
 
-  function resolvePluginTarget(rel) {
+  /** 某个安装位置里的目标路径；相对路径不能越出该位置的根，用户级技能目录里还只能写两个派发技能包自己的文件夹。 */
+  function resolveTarget(rootId, rel) {
+    const root = roots[rootId].dir;
     const cleaned = path.posix.normalize(rel);
     if (path.posix.isAbsolute(cleaned) || cleaned.startsWith('..')) {
       throw new SkillsError(`非法相对路径：${rel}`);
     }
-    const target = path.resolve(pluginDir, ...cleaned.split('/'));
-    if (target !== pluginDir && !target.startsWith(`${pluginDir}${path.sep}`)) {
+    if (rootId === 'agents' && !AGENTS_ROOT_ALLOWED.some((prefix) => cleaned.startsWith(prefix))) {
+      throw new SkillsError(`Codex / ZCode 技能目录里只允许写入两个派发技能包：${rel}`);
+    }
+    const target = path.resolve(root, ...cleaned.split('/'));
+    if (target !== root && !target.startsWith(`${root}${path.sep}`)) {
       throw new SkillsError(`路径越界：${rel}`);
     }
     return target;
   }
+  const resolvePluginTarget = (rel) => resolveTarget('plugin', rel);
 
-  /** 与生成的派发脚本同一套查找规则（locate.mjs）：环境变量指定的优先，其次应用包内置，然后 PATH 上的同名命令；Windows 上 Codex 在 PATH 之后补查常见安装位置。 */
+  /** 与生成的派发脚本同一套查找规则（locate.mjs）：环境变量指定的优先，其次应用包内置，最后 PATH 上的同名命令。 */
   function inspectDependencies() {
     const codex = locateCodexCli({ home });
     const zcode = locateZcodeCli({ home });
@@ -1281,13 +1464,13 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     };
   }
 
-  /** 一个技能包的状态：broken 有文件读不了 / up-to-date 与模板一致 / custom 文件齐全但被改过 / partial 装了一部分 / missing。只看当前平台的文件。 */
-  function packageStatus(pkg) {
+  /** 一组文件在某个安装位置的状态：broken 有文件读不了 / up-to-date 与模板一致 / custom 文件齐全但被改过 / partial 装了一部分 / missing。 */
+  function filesStatus(files, rootId) {
     let existing = 0;
     let matching = 0;
     let broken = false;
-    const files = filesOf(pkg).map((fileSpec) => {
-      const target = resolvePluginTarget(fileSpec.rel);
+    const rows = files.map((fileSpec) => {
+      const target = resolveTarget(rootId, fileSpec.rel);
       const res = readSafeText(target);
       if (res.state === 'ok') {
         existing += 1;
@@ -1295,44 +1478,51 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
       } else if (res.state !== 'missing') {
         broken = true;
       }
-      return { rel: fileSpec.rel, state: res.state, matchesTemplate: res.state === 'ok' && res.text === fileSpec.content };
+      return { rel: fileSpec.rel, path: target, state: res.state, matchesTemplate: res.state === 'ok' && res.text === fileSpec.content };
     });
     let status = 'missing';
     if (broken) status = 'broken';
     else if (matching === files.length) status = 'up-to-date';
     else if (existing === files.length) status = 'custom';
     else if (existing > 0) status = 'partial';
-    return { status, installedFiles: existing, totalFiles: files.length, files };
+    return { status, installedFiles: existing, totalFiles: files.length, files: rows };
   }
+
+  /** 一个技能包在 Antigravity 插件目录里的状态。 */
+  const packageStatus = (pkg) => filesStatus(pkg.files, 'plugin');
+  /** 派发技能包在 Codex / ZCode 技能目录里的状态；其余技能包没有这一份，返回 null。 */
+  const agentPackageStatus = (pkg) => (pkg.agentFiles ? filesStatus(pkg.agentFiles, 'agents') : null);
+  const filesAt = (pkg, rootId) => (rootId === 'plugin' ? pkg.files : pkg.agentFiles ?? []);
 
   /**
    * 已安装的这一包会不会参考偏好文件：模板里提到 dispatch-models.json 的文件（派发脚本、技能说明）都已装成当前版本。
    * 只看「任一文件提到过」不够——技能说明是新版、派发脚本还是旧版时，脚本照样不读偏好。
    */
-  function usesPreference(pkg) {
-    const aware = filesOf(pkg).filter((fileSpec) => fileSpec.content.includes('dispatch-models.json'));
+  function usesPreference(pkg, rootId) {
+    const files = filesAt(pkg, rootId);
+    const aware = files.filter((fileSpec) => fileSpec.content.includes('dispatch-models.json'));
     return aware.length > 0 && aware.every((fileSpec) => {
-      const res = readSafeText(resolvePluginTarget(fileSpec.rel));
+      const res = readSafeText(resolveTarget(rootId, fileSpec.rel));
       return res.state === 'ok' && res.text === fileSpec.content;
     });
   }
 
   /** 看板镜像的偏好文件：在不在、是不是看板写的、已安装的这一包会不会参考它。 */
-  function describePreferenceFile(agent, pkg) {
-    const rel = DISPATCH_PREF_REL[agent];
-    const target = resolvePluginTarget(rel);
+  function describePreferenceFile(agent, pkg, rootId) {
+    const rel = PREF_REL[rootId][agent];
+    const target = resolveTarget(rootId, rel);
     const res = readSafeText(target);
     return {
-      agent, rel, path: target,
+      agent, root: rootId, rel, path: target,
       exists: res.state !== 'missing',
       owned: res.state === 'ok' && isOwnedPreference(res.text),
-      used: usesPreference(pkg),
+      used: usesPreference(pkg, rootId),
     };
   }
 
   function inspect(memoryDir) {
-    const packages = buildPackages(memoryDir);
-    const manifestPath = resolvePluginTarget('plugin.json');
+    const packages = buildPackages(memoryDir, platform);
+    const manifestPath = resolveTarget('plugin', 'plugin.json');
     const manifestRead = readSafeText(manifestPath);
     let manifestStatus = 'missing';
     if (manifestRead.state === 'ok') {
@@ -1343,134 +1533,200 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
 
     const items = packages.map((pkg) => {
       const agent = DISPATCH_AGENT_OF[pkg.id] ?? null;
+      const plugin = packageStatus(pkg);
+      const agents = agentPackageStatus(pkg);
       return {
         id: pkg.id,
         name: pkg.name,
         kind: pkg.kind,
         summary: pkg.summary,
-        ...packageStatus(pkg),
-        // 派发技能包多一项；其余技能包为 null
-        preferenceFile: agent ? describePreferenceFile(agent, pkg) : null,
+        ...plugin,
+        // 两个安装位置都装到与模板一致，才算这一包是最新
+        upToDate: plugin.status === 'up-to-date' && (!agents || agents.status === 'up-to-date'),
+        // 派发技能包在 Codex / ZCode 技能目录里的那一份；其余技能包为 null
+        agents: agents ? { dir: roots.agents.dir, ...agents } : null,
+        // 偏好文件：插件目录里的（旧字段，保留）与 Codex / ZCode 技能目录里的
+        preferenceFile: agent ? describePreferenceFile(agent, pkg, 'plugin') : null,
+        agentsPreferenceFile: agent ? describePreferenceFile(agent, pkg, 'agents') : null,
       };
     });
 
     return {
-      pluginDir,
+      pluginDir: roots.plugin.dir,
+      agentsDir: roots.agents.dir,
       manifestPath,
       manifestStatus,
       dependencies: inspectDependencies(),
       items,
       dispatchPlanFile: describePlanFile(packages),
+      dispatchPlanFiles: describePlanFiles(packages),
     };
   }
 
-  function writeManagedFile(rel, content, mode, overwrite) {
-    const target = resolvePluginTarget(rel);
+  function writeManagedFile(rootId, rel, content, mode, overwrite) {
+    const target = resolveTarget(rootId, rel);
     const sym = hasSymlinkAncestor(target, home);
-    if (sym) return { file: target, outcome: 'skipped', message: `路径含符号链接（${sym}），已跳过` };
+    if (sym) return { root: rootId, file: target, outcome: 'skipped', message: `路径含符号链接（${sym}），已跳过` };
 
     const cur = readSafeText(target);
     if (cur.state !== 'missing' && cur.state !== 'ok') {
-      return { file: target, outcome: 'skipped', message: `目标不可写（${cur.state}）` };
+      return { root: rootId, file: target, outcome: 'skipped', message: `目标不可写（${cur.state}）` };
     }
     if (cur.state === 'ok') {
-      if (cur.text === content) return { file: target, outcome: 'unchanged', message: '已是最新模板，未写入' };
-      if (!overwrite) return { file: target, outcome: 'skipped', message: '已存在自定义文件，如需更新请勾选覆盖' };
+      if (cur.text === content) return { root: rootId, file: target, outcome: 'unchanged', message: '已是最新模板，未写入' };
+      if (!overwrite) return { root: rootId, file: target, outcome: 'skipped', message: '已存在自定义文件，如需更新请勾选覆盖' };
       const bak = `${target}.bak`;
       if (!lstat(bak)) fs.copyFileSync(target, bak);
       atomicWrite(target, content, mode);
-      return { file: target, outcome: 'updated', message: '已备份原文件（.bak）并更新' };
+      return { root: rootId, file: target, outcome: 'updated', message: '已备份原文件（.bak）并更新' };
     }
     atomicWrite(target, content, mode);
-    return { file: target, outcome: 'created', message: '已安装' };
+    return { root: rootId, file: target, outcome: 'created', message: '已安装' };
   }
 
   /**
-   * 把某一端的派发偏好镜像进对应的派发技能包（scripts/dispatch-models.json）。包没装时返回 null（不写）；
-   * 没装全、路径含符号链接、已有同名文件不是看板写的，都跳过并说明原因。文件里只有模型名。
+   * 把一份由看板维护的 JSON 镜像写进某个安装位置（原子写入）：路径含符号链接、目标不可写、已有同名文件不是看板写的，都跳过并说明原因。
+   * effect 为空表示已安装的脚本会读它；不为空时附在结果说明里（旧版脚本不读，要重装才生效）。
+   * skipMissing：还没有可写的内容且文件不存在时不凭空建文件（返回 null）。
    */
-  function writeDispatchPreference(agent, memoryDir) {
-    const pkg = buildPackages(memoryDir).find((item) => item.id === DISPATCH_PACKAGE_OF[agent]) ?? null;
-    if (!pkg) return null;
-    const state = packageStatus(pkg);
-    if (state.status === 'missing') return null;
-    const rel = DISPATCH_PREF_REL[agent];
-    const target = resolvePluginTarget(rel);
-    const base = { file: target, rel };
-    if (state.status !== 'up-to-date' && state.status !== 'custom') {
-      return { ...base, outcome: 'skipped', message: '派发技能包没有装全，偏好文件未写入；在「安装技能包」里装好后会自动写入' };
-    }
+  function writeOwnedJson(rootId, rel, content, { createdMessage, updatedMessage, effect = '', skipMissing = false }) {
+    const target = resolveTarget(rootId, rel);
+    const base = { root: rootId, file: target, rel };
     const sym = hasSymlinkAncestor(target, home);
     if (sym) return { ...base, outcome: 'skipped', message: `路径含符号链接（${sym}），已跳过` };
-    const models = dispatchModels()[agent] ?? [];
-    const content = dispatchPreferenceJson(agent, models);
     const cur = readSafeText(target);
     if (cur.state !== 'missing' && cur.state !== 'ok') return { ...base, outcome: 'skipped', message: `目标不可写（${cur.state}）` };
-    // 已安装的是旧版技能包时，偏好文件写了也没人读：照写（重装后立即生效），但在结果里说明
-    const effect = usesPreference(pkg) ? '' : '；已安装的派发技能包是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
     if (cur.state === 'ok') {
-      if (cur.text === content) return { ...base, outcome: 'unchanged', message: '偏好文件已是最新，未写入' };
+      if (cur.text === content) return { ...base, outcome: 'unchanged', message: '内容已是最新，未写入' };
       if (!isOwnedPreference(cur.text)) return { ...base, outcome: 'skipped', message: '已有同名文件不是看板维护的，未覆盖' };
       atomicWrite(target, content, 0o644);
-      return { ...base, outcome: 'updated', message: `已更新派发技能包里的偏好文件${effect}` };
+      return { ...base, outcome: 'updated', message: `${updatedMessage}${effect}` };
     }
-    // 还没有勾选任何模型时不凭空建文件
-    if (!models.length) return null;
+    if (skipMissing) return null;
     atomicWrite(target, content, 0o644);
-    return { ...base, outcome: 'created', message: `已把派发偏好写进派发技能包${effect}` };
+    return { ...base, outcome: 'created', message: `${createdMessage}${effect}` };
   }
 
-  /** 已安装的技能文件会不会参考插件根的分工路由：模板里提到 dispatch-plan.json 的文件（共享规则、两个派发技能的说明、派发脚本）都已装成当前版本。 */
-  function usesDispatchPlan(packages) {
-    const aware = packages.flatMap((pkg) => filesOf(pkg).filter((fileSpec) => fileSpec.content.includes(PLAN_REL)));
-    return aware.length > 0 && aware.every((fileSpec) => {
-      const res = readSafeText(resolvePluginTarget(fileSpec.rel));
-      return res.state === 'ok' && res.text === fileSpec.content;
+  /**
+   * 把某一端的派发偏好镜像进对应派发技能包的 scripts/dispatch-models.json（指定安装位置）。包没装时返回 null（不写）；
+   * 没装全、路径含符号链接、已有同名文件不是看板写的，都跳过并说明原因。文件里只有模型名。
+   */
+  function writePreferenceTo(agent, memoryDir, rootId) {
+    const pkg = buildPackages(memoryDir, platform).find((item) => item.id === DISPATCH_PACKAGE_OF[agent]) ?? null;
+    if (!pkg) return null;
+    const files = filesAt(pkg, rootId);
+    const state = filesStatus(files, rootId);
+    if (state.status === 'missing') return null;
+    const rel = PREF_REL[rootId][agent];
+    if (state.status !== 'up-to-date' && state.status !== 'custom') {
+      return { root: rootId, file: resolveTarget(rootId, rel), rel, outcome: 'skipped', message: '派发技能包没有装全，偏好文件未写入；在「安装技能包」里装好后会自动写入' };
+    }
+    const models = dispatchModels()[agent] ?? [];
+    // 已安装的是旧版技能包时，偏好文件写了也没人读：照写（重装后立即生效），但在结果里说明
+    const effect = usesPreference(pkg, rootId) ? '' : '；已安装的派发技能包是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
+    return writeOwnedJson(rootId, rel, dispatchPreferenceJson(agent, models), {
+      createdMessage: '已把派发偏好写进派发技能包',
+      updatedMessage: '已更新派发技能包里的偏好文件',
+      effect,
+      // 还没有勾选任何模型时不凭空建文件
+      skipMissing: models.length === 0,
     });
   }
 
-  /** 插件根分工路由文件的状态：在不在、是不是看板写的、已安装的技能文件会不会读它。 */
+  /** 只管 Antigravity 插件目录里那一份（旧接口，保留）。 */
+  const writeDispatchPreference = (agent, memoryDir) => writePreferenceTo(agent, memoryDir, 'plugin');
+  /** 两个安装位置各镜像一份（装了才写），返回结果数组。 */
+  const writeDispatchPreferences = (agent, memoryDir) => ['plugin', 'agents'].map((rootId) => writePreferenceTo(agent, memoryDir, rootId)).filter(Boolean);
+
+  /**
+   * 已安装的技能文件会不会参考分工路由：模板里提到 dispatch-plan.json 的文件，在某个安装位置里已经装了的那些是不是都是当前版本
+   * （没装的不算；一个都没装时为 false）。
+   */
+  function usesDispatchPlan(packages, rootId) {
+    const aware = packages.flatMap((pkg) => filesAt(pkg, rootId).filter((fileSpec) => fileSpec.content.includes(PLAN_REL)));
+    const installed = aware
+      .map((fileSpec) => ({ fileSpec, res: readSafeText(resolveTarget(rootId, fileSpec.rel)) }))
+      .filter(({ res }) => res.state !== 'missing');
+    return installed.length > 0 && installed.every(({ fileSpec, res }) => res.state === 'ok' && res.text === fileSpec.content);
+  }
+
+  /** Antigravity 插件根分工路由文件的状态：在不在、是不是看板写的、已安装的技能文件会不会读它。 */
   function describePlanFile(packages) {
-    const target = resolvePluginTarget(PLAN_REL);
+    const target = resolveTarget('plugin', PLAN_REL);
     const res = readSafeText(target);
     return {
+      root: 'plugin',
       rel: PLAN_REL,
       path: target,
       exists: res.state !== 'missing',
       owned: res.state === 'ok' && isOwnedPreference(res.text),
-      used: usesDispatchPlan(packages),
+      used: usesDispatchPlan(packages, 'plugin'),
     };
   }
 
+  /** 全部分工路由文件：Antigravity 插件根一份，加上 Codex / ZCode 技能目录里每个已安装的派发技能包各一份（只列装了的）。 */
+  function describePlanFiles(packages) {
+    const files = [describePlanFile(packages)];
+    for (const pkg of packages) {
+      const agent = DISPATCH_AGENT_OF[pkg.id] ?? null;
+      const state = agentPackageStatus(pkg);
+      if (!agent || !state || state.status === 'missing') continue;
+      const rel = PACKAGE_PLAN_REL[agent];
+      const target = resolveTarget('agents', rel);
+      const res = readSafeText(target);
+      files.push({
+        root: 'agents', item: pkg.id, rel, path: target,
+        exists: res.state !== 'missing',
+        owned: res.state === 'ok' && isOwnedPreference(res.text),
+        used: usesDispatchPlan(packages, 'agents'),
+      });
+    }
+    return files;
+  }
+
+  // 既没选主 Agent 也没调配过时没有可写的内容
+  const hasPlanContent = () => Boolean(primaryAgent()) || Object.keys(dispatchPlan()).length > 0;
+
   /**
-   * 把分工路由镜像到插件根目录的 dispatch-plan.json（原子写入）。装了任一技能包才会写（一个都没装时返回 null）；
+   * 把分工路由镜像到 Antigravity 插件根目录的 dispatch-plan.json（旧接口，保留；那里装的派发脚本读它）。装了任一技能包才会写；
    * 路径含符号链接、目标不可写、已有同名文件不是看板写的，都跳过并说明原因。文件里只有主 Agent 与任务路由元信息。
    */
   function writeDispatchPlan(memoryDir) {
-    const packages = buildPackages(memoryDir);
-    const target = resolvePluginTarget(PLAN_REL);
-    const base = { file: target, rel: PLAN_REL };
+    const packages = buildPackages(memoryDir, platform);
     if (!packages.some((pkg) => packageStatus(pkg).status !== 'missing')) return null;
-    const primary = primaryAgent();
-    const plan = dispatchPlan();
-    const cur = readSafeText(target);
-    // 既没选主 Agent 也没调配过时没有可写的内容：不凭空建文件；已有文件则更新为空态（去掉过期路由）
-    if (!primary && !Object.keys(plan).length && cur.state === 'missing') return null;
-    const sym = hasSymlinkAncestor(target, home);
-    if (sym) return { ...base, outcome: 'skipped', message: `路径含符号链接（${sym}），已跳过` };
-    if (cur.state !== 'missing' && cur.state !== 'ok') return { ...base, outcome: 'skipped', message: `目标不可写（${cur.state}）` };
-    const content = dispatchPlanJson(primary, plan);
+    if (!hasPlanContent() && readSafeText(resolveTarget('plugin', PLAN_REL)).state === 'missing') return null;
     // 已安装的技能文件是旧版（不读路由文件）时照写，但在结果里说明要重装才生效
-    const effect = usesDispatchPlan(packages) ? '' : '；已安装的技能文件是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
-    if (cur.state === 'ok') {
-      if (cur.text === content) return { ...base, outcome: 'unchanged', message: '分工路由文件已是最新，未写入' };
-      if (!isOwnedPreference(cur.text)) return { ...base, outcome: 'skipped', message: '已有同名文件不是看板维护的，未覆盖' };
-      atomicWrite(target, content, 0o644);
-      return { ...base, outcome: 'updated', message: `已更新插件目录里的分工路由文件${effect}` };
-    }
-    atomicWrite(target, content, 0o644);
-    return { ...base, outcome: 'created', message: `已把分工路由写进插件目录${effect}` };
+    const effect = usesDispatchPlan(packages, 'plugin') ? '' : '；已安装的技能文件是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
+    return writeOwnedJson('plugin', PLAN_REL, dispatchPlanJson(primaryAgent(), dispatchPlan()), {
+      createdMessage: '已把分工路由写进插件目录',
+      updatedMessage: '已更新插件目录里的分工路由文件',
+      effect,
+    });
   }
+
+  /** Codex / ZCode 技能目录里每个已安装的派发技能包各带一份分工路由（脚本同目录）；还没选主 Agent 且没调配时不凭空建。 */
+  function writeAgentPlanFiles(memoryDir) {
+    const packages = buildPackages(memoryDir, platform);
+    const results = [];
+    for (const pkg of packages) {
+      const agent = DISPATCH_AGENT_OF[pkg.id] ?? null;
+      const state = agentPackageStatus(pkg);
+      if (!agent || !state || state.status === 'missing') continue;
+      const rel = PACKAGE_PLAN_REL[agent];
+      if (!hasPlanContent() && readSafeText(resolveTarget('agents', rel)).state === 'missing') continue;
+      const effect = usesDispatchPlan(packages, 'agents') ? '' : '；已安装的派发脚本是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
+      const res = writeOwnedJson('agents', rel, dispatchPlanJson(primaryAgent(), dispatchPlan()), {
+        createdMessage: '已把分工路由写进 Codex / ZCode 技能目录里的派发技能包',
+        updatedMessage: '已更新 Codex / ZCode 技能目录里的分工路由文件',
+        effect,
+      });
+      if (res) results.push({ ...res, item: pkg.id });
+    }
+    return results;
+  }
+
+  /** 所有安装位置的分工路由一起镜像（装了才写），返回结果数组。 */
+  const writeDispatchPlans = (memoryDir) => [writeDispatchPlan(memoryDir), ...writeAgentPlanFiles(memoryDir)].filter(Boolean);
 
   function install({ items, overwrite = false, memoryDir }) {
     if (!Array.isArray(items) || !items.length) throw new SkillsError('请至少选择一个要安装的技能包');
@@ -1479,32 +1735,46 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
       if (!SKILL_IDS.includes(id)) throw new SkillsError(`未知的技能包：${id}`);
     }
 
-    const symRoot = hasSymlinkAncestor(pluginDir, home);
-    if (symRoot) throw new SkillsError(`插件目录含符号链接（${symRoot}），已拒绝写入`);
+    for (const root of Object.values(roots)) {
+      const symRoot = hasSymlinkAncestor(root.dir, home);
+      if (symRoot) throw new SkillsError(`${root.label}含符号链接（${symRoot}），已拒绝写入`);
+    }
 
     const results = [];
-    const manifestRes = writeManagedFile('plugin.json', pluginManifestJson(), 0o644, Boolean(overwrite));
+    const manifestRes = writeManagedFile('plugin', 'plugin.json', pluginManifestJson(), 0o644, Boolean(overwrite));
     results.push({ action: 'install-skills', item: 'plugin.json', ...manifestRes });
 
-    for (const pkg of buildPackages(memoryDir)) {
+    for (const pkg of buildPackages(memoryDir, platform)) {
       if (!selectedIds.has(pkg.id)) continue;
+      // 共享记忆规则、同步技能与派发技能都有一份在 Antigravity 插件目录；派发技能另有一份在 Codex / ZCode 技能目录
       for (const fileSpec of pkg.files) {
-        if (!appliesHere(fileSpec)) continue;
-        const res = writeManagedFile(fileSpec.rel, fileSpec.content, fileSpec.mode, Boolean(overwrite));
+        const res = writeManagedFile('plugin', fileSpec.rel, fileSpec.content, fileSpec.mode, Boolean(overwrite));
         results.push({ action: 'install-skills', item: pkg.id, ...res });
       }
-      // 派发技能包：装到与模板一致（脚本会读偏好）时再镜像这一端的派发偏好；旧脚本没被覆盖时写了也没人读
+      for (const fileSpec of pkg.agentFiles ?? []) {
+        const res = writeManagedFile('agents', fileSpec.rel, fileSpec.content, fileSpec.mode, Boolean(overwrite));
+        results.push({ action: 'install-skills', item: pkg.id, ...res });
+      }
+      // 派发技能包：装到与模板一致（脚本会读偏好）的位置再镜像这一端的派发偏好；旧脚本没被覆盖时写了也没人读
       const agent = DISPATCH_AGENT_OF[pkg.id] ?? null;
-      if (agent && packageStatus(pkg).status === 'up-to-date') {
-        const res = writeDispatchPreference(agent, memoryDir);
-        if (res) results.push({ action: 'install-skills', item: pkg.id, ...res });
+      if (agent) {
+        for (const rootId of ['plugin', 'agents']) {
+          if (filesStatus(filesAt(pkg, rootId), rootId).status !== 'up-to-date') continue;
+          const res = writePreferenceTo(agent, memoryDir, rootId);
+          if (res) results.push({ action: 'install-skills', item: pkg.id, ...res });
+        }
       }
     }
-    // 分工路由也镜像到插件根（装了任一技能包才会写）；还没选主 Agent 且没调配时返回 null，不写
-    const planRes = writeDispatchPlan(memoryDir);
-    if (planRes) results.push({ action: 'install-skills', item: PLAN_REL, ...planRes });
+    // 分工路由镜像到各安装位置（装了任一技能包才会写）；还没选主 Agent 且没调配时不写
+    for (const res of writeDispatchPlans(memoryDir)) results.push({ action: 'install-skills', item: res.item ?? PLAN_REL, ...res });
     return results;
   }
 
-  return { inspect, install, writeDispatchPreference, writeDispatchPlan, pluginDir: () => pluginDir };
+  return {
+    inspect, install,
+    writeDispatchPreference, writeDispatchPreferences,
+    writeDispatchPlan, writeDispatchPlans,
+    pluginDir: () => roots.plugin.dir,
+    agentsDir: () => roots.agents.dir,
+  };
 }

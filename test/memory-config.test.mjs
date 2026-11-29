@@ -374,11 +374,16 @@ test('set-dispatch-models：装了派发技能包时，偏好镜像进对应的�
   config.apply({ action: 'install-skills', items: ['delegate-to-codex', 'delegate-to-zcode'] });
   const results = config.apply({ action: 'set-dispatch-models', models: { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-6.1-sol'], zcode: ['glm-5.4'] } });
   const prefFile = (agent) => path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', `delegate-to-${agent}`, 'scripts', 'dispatch-models.json');
-  assert.deepEqual(results.map((item) => [item.outcome, item.agent ?? null, item.rel ?? null]), [
-    ['updated', null, null],
-    ['created', 'codex', 'skills/delegate-to-codex/scripts/dispatch-models.json'],
-    ['created', 'zcode', 'skills/delegate-to-zcode/scripts/dispatch-models.json'],
+  const agentsPrefFile = (agent) => path.join(home, '.agents', 'skills', `delegate-to-${agent}`, 'scripts', 'dispatch-models.json');
+  // 两个安装位置各镜像一份：Antigravity 插件目录（派发脚本在 skills/<包名>/scripts/ 下）与 Codex / ZCode 技能目录（<包名>/scripts/ 下）
+  assert.deepEqual(results.map((item) => [item.outcome, item.agent ?? null, item.root ?? null, item.rel ?? null]), [
+    ['updated', null, null, null],
+    ['created', 'codex', 'plugin', 'skills/delegate-to-codex/scripts/dispatch-models.json'],
+    ['created', 'codex', 'agents', 'delegate-to-codex/scripts/dispatch-models.json'],
+    ['created', 'zcode', 'plugin', 'skills/delegate-to-zcode/scripts/dispatch-models.json'],
+    ['created', 'zcode', 'agents', 'delegate-to-zcode/scripts/dispatch-models.json'],
   ]);
+  assert.equal(fs.readFileSync(agentsPrefFile('codex'), 'utf8'), fs.readFileSync(prefFile('codex'), 'utf8'), '两处内容相同');
   assert.deepEqual(JSON.parse(fs.readFileSync(prefFile('codex'), 'utf8')), {
     maintainedBy: 'agent-board', agent: 'codex', models: ['gpt-6.1-sol'], note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；models 里第一个是默认模型，其余是备选',
   }, '每个包里只有自己这一端的模型名');
@@ -387,13 +392,16 @@ test('set-dispatch-models：装了派发技能包时，偏好镜像进对应的�
     ['delegate-to-codex', true, true, true],
     ['delegate-to-zcode', true, true, true],
   ]);
-  assert.deepEqual(config.apply({ action: 'set-dispatch-models', models: { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-6.1-sol'], zcode: ['glm-5.4'] } }).map((item) => item.outcome), ['unchanged', 'unchanged', 'unchanged']);
-  // 先装技能包、后保存偏好：装的时候没有偏好不凭空建文件；保存后镜像进去
+  assert.deepEqual(config.apply({ action: 'set-dispatch-models', models: { antigravity: ['gemini-4-hydrogen-high'], codex: ['gpt-6.1-sol'], zcode: ['glm-5.4'] } }).map((item) => item.outcome), ['unchanged', 'unchanged', 'unchanged', 'unchanged', 'unchanged']);
+  // 先装技能包、后保存偏好：装的时候没有偏好不凭空建文件；保存后镜像进去（两处都是）
   const second = sandbox();
   const secondConfig = setup(second).config;
   secondConfig.apply({ action: 'install-skills', items: ['delegate-to-codex'] });
-  assert.equal(exists(path.join(second, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-codex', 'scripts', 'dispatch-models.json')), false);
-  assert.deepEqual(secondConfig.apply({ action: 'set-dispatch-models', models: { codex: ['gpt-5.6-sol'] } }).map((item) => [item.outcome, item.agent ?? null]), [['updated', null], ['created', 'codex']]);
+  assert.deepEqual([
+    exists(path.join(second, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-codex', 'scripts', 'dispatch-models.json')),
+    exists(path.join(second, '.agents', 'skills', 'delegate-to-codex', 'scripts', 'dispatch-models.json')),
+  ], [false, false]);
+  assert.deepEqual(secondConfig.apply({ action: 'set-dispatch-models', models: { codex: ['gpt-5.6-sol'] } }).map((item) => [item.outcome, item.agent ?? null, item.root ?? null]), [['updated', null, null], ['created', 'codex', 'plugin'], ['created', 'codex', 'agents']]);
 });
 
 test('set-dispatch-plan：整份保存到 config.json、不覆盖其它字段；非法值整份拒绝；坏掉的字段不影响启动', () => {
@@ -433,36 +441,49 @@ test('set-dispatch-plan：整份保存到 config.json、不覆盖其它字段；
   assert.deepEqual([lenient.inspect().settingsError, lenient.dispatchPlan()], [null, { debug: { agent: 'zcode', model: 'glm-5.4', effort: '' } }]);
 });
 
-test('set-dispatch-plan：装了技能包时镜像到插件根 dispatch-plan.json；切换主 Agent 同步更新镜像；非看板文件不覆盖', () => {
+test('set-dispatch-plan：装了技能包时镜像到插件根与 Codex / ZCode 技能目录里的 dispatch-plan.json；切换主 Agent 同步更新镜像；非看板文件不覆盖', () => {
   const home = sandbox();
   const { config } = setup(home);
   config.apply({ action: 'install-skills', items: ['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode'] });
   const planFile = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'dispatch-plan.json');
-  assert.equal(exists(planFile), false, '装了包但既没选主 Agent 也没调配：不凭空建文件');
-  // 保存主 Agent 的同时镜像出路由文件（文件里只有 primaryAgent 与 tasks，绝无凭据）
-  assert.deepEqual(config.apply({ action: 'set-primary-agent', agent: 'antigravity' }).map((item) => item.outcome), ['updated', 'created']);
+  const pkgPlan = (agent) => path.join(home, '.agents', 'skills', `delegate-to-${agent}`, 'scripts', 'dispatch-plan.json');
+  assert.deepEqual([exists(planFile), exists(pkgPlan('codex')), exists(pkgPlan('zcode'))], [false, false, false], '装了包但既没选主 Agent 也没调配：不凭空建文件');
+  // 保存主 Agent 的同时镜像出路由文件（文件里只有 primaryAgent 与 tasks，绝无凭据）：插件根一份，技能目录里每个派发技能包各一份
+  assert.deepEqual(config.apply({ action: 'set-primary-agent', agent: 'antigravity' }).map((item) => [item.outcome, item.root ?? null]), [['updated', null], ['created', 'plugin'], ['created', 'agents'], ['created', 'agents']]);
   assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), {
     maintainedBy: 'agent-board',
     primaryAgent: 'antigravity',
     tasks: { implement: null, debug: null, review: null },
     note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认',
   });
-  // 保存调配：路由文件跟着更新
+  assert.equal(fs.readFileSync(pkgPlan('codex'), 'utf8'), fs.readFileSync(planFile, 'utf8'), '技能目录里的那一份内容相同');
+  // 保存调配：三处路由文件跟着更新
   const results = config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } });
-  assert.deepEqual(results.map((item) => [item.outcome, item.rel ?? null]), [['updated', null], ['updated', 'dispatch-plan.json']]);
+  assert.deepEqual(results.map((item) => [item.outcome, item.rel ?? null]), [
+    ['updated', null],
+    ['updated', 'dispatch-plan.json'],
+    ['updated', 'delegate-to-codex/scripts/dispatch-plan.json'],
+    ['updated', 'delegate-to-zcode/scripts/dispatch-plan.json'],
+  ]);
   assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')).tasks, { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' }, debug: null, review: null });
-  assert.deepEqual(config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } }).map((item) => item.outcome), ['unchanged', 'unchanged']);
+  assert.deepEqual(config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } } }).map((item) => item.outcome), ['unchanged', 'unchanged', 'unchanged', 'unchanged']);
   // 清空：tasks 全部为 null（文件不删）
   config.apply({ action: 'set-dispatch-plan', plan: {} });
   assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')).tasks, { implement: null, debug: null, review: null });
-  // 检测得到插件根路由文件的状态
-  assert.deepEqual((() => { const f = config.inspect().skills.dispatchPlanFile; return [f.rel, f.exists, f.owned, f.used]; })(), ['dispatch-plan.json', true, true, true]);
-  // 非看板维护的同名文件：保存照常落到 config.json，但镜像不覆盖
+  // 检测得到全部路由文件的状态：插件根一份 + 技能目录里两个包各一份，都是看板写的、已安装的脚本都会读
+  assert.deepEqual(config.inspect().skills.dispatchPlanFiles.map((file) => [file.root, file.item ?? null, file.exists, file.owned, file.used]), [
+    ['plugin', null, true, true, true],
+    ['agents', 'delegate-to-codex', true, true, true],
+    ['agents', 'delegate-to-zcode', true, true, true],
+  ]);
+  // 非看板维护的同名文件：保存照常落到 config.json，但那一处镜像不覆盖，其它处照常
   fs.writeFileSync(planFile, '{"tasks":{"implement":{"agent":"codex"}}}');
   const skipped = config.apply({ action: 'set-dispatch-plan', plan: { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } } });
   assert.deepEqual(skipped.map((item) => [item.outcome, item.rel ?? null, item.message]), [
     ['updated', null, '已保存分工配置'],
     ['skipped', 'dispatch-plan.json', '已有同名文件不是看板维护的，未覆盖'],
+    ['updated', 'delegate-to-codex/scripts/dispatch-plan.json', '已更新 Codex / ZCode 技能目录里的分工路由文件'],
+    ['updated', 'delegate-to-zcode/scripts/dispatch-plan.json', '已更新 Codex / ZCode 技能目录里的分工路由文件'],
   ]);
   assert.equal(fs.readFileSync(planFile, 'utf8'), '{"tasks":{"implement":{"agent":"codex"}}}');
   assert.deepEqual(config.inspect().dispatchPlan, { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } });

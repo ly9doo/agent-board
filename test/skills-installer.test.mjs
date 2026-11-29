@@ -12,6 +12,12 @@ const PREF_REL = Object.freeze({
   codex: 'skills/delegate-to-codex/scripts/dispatch-models.json',
   zcode: 'skills/delegate-to-zcode/scripts/dispatch-models.json',
 });
+/** Codex / ZCode 技能目录（~/.agents/skills）里，包直接在 <包名>/ 下。 */
+const AGENTS_PREF_REL = Object.freeze({
+  codex: 'delegate-to-codex/scripts/dispatch-models.json',
+  zcode: 'delegate-to-zcode/scripts/dispatch-models.json',
+});
+const PLAN_NOTE = '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认';
 const hasCommand = (name) => spawnSync(name, ['--version'], { stdio: 'ignore' }).status === 0;
 
 function makeTempHome() {
@@ -113,21 +119,30 @@ test('skills-installer: 派发偏好镜像进对应的派发技能包——文�
     const prefFile = (agent) => path.join(installer.pluginDir(), PREF_REL[agent]);
     const prefInfo = (who, id) => who.inspect(memoryDir).items.find((item) => item.id === id).preferenceFile;
 
-    // 技能包没装：不写
+    // 技能包没装：不写（两个安装位置都不写）
     assert.deepEqual(installer.inspect(memoryDir).items.map((item) => item.preferenceFile), [
       null, null,
-      { agent: 'codex', rel: PREF_REL.codex, path: prefFile('codex'), exists: false, owned: false, used: false },
-      { agent: 'zcode', rel: PREF_REL.zcode, path: prefFile('zcode'), exists: false, owned: false, used: false },
+      { agent: 'codex', root: 'plugin', rel: PREF_REL.codex, path: prefFile('codex'), exists: false, owned: false, used: false },
+      { agent: 'zcode', root: 'plugin', rel: PREF_REL.zcode, path: prefFile('zcode'), exists: false, owned: false, used: false },
+    ]);
+    const agentsPrefFile = (agent) => path.join(installer.agentsDir(), AGENTS_PREF_REL[agent]);
+    assert.deepEqual(installer.inspect(memoryDir).items.map((item) => item.agentsPreferenceFile), [
+      null, null,
+      { agent: 'codex', root: 'agents', rel: AGENTS_PREF_REL.codex, path: agentsPrefFile('codex'), exists: false, owned: false, used: false },
+      { agent: 'zcode', root: 'agents', rel: AGENTS_PREF_REL.zcode, path: agentsPrefFile('zcode'), exists: false, owned: false, used: false },
     ]);
     assert.equal(installer.writeDispatchPreference('codex', memoryDir), null);
     assert.equal(fs.existsSync(prefFile('codex')), false);
 
-    // 安装时镜像进去
+    // 安装时两个安装位置各镜像一份：插件目录里的在 skills/<包名>/scripts/ 下，Codex / ZCode 技能目录里的在 <包名>/scripts/ 下
     const results = installer.install({ items: ['delegate-to-codex', 'delegate-to-zcode'], memoryDir });
-    assert.deepEqual(results.filter((row) => row.rel).map((row) => [row.item, row.outcome, row.rel]), [
-      ['delegate-to-codex', 'created', PREF_REL.codex],
-      ['delegate-to-zcode', 'created', PREF_REL.zcode],
+    assert.deepEqual(results.filter((row) => row.rel).map((row) => [row.item, row.root, row.outcome, row.rel]), [
+      ['delegate-to-codex', 'plugin', 'created', PREF_REL.codex],
+      ['delegate-to-codex', 'agents', 'created', AGENTS_PREF_REL.codex],
+      ['delegate-to-zcode', 'plugin', 'created', PREF_REL.zcode],
+      ['delegate-to-zcode', 'agents', 'created', AGENTS_PREF_REL.zcode],
     ]);
+    assert.equal(fs.readFileSync(path.join(installer.agentsDir(), AGENTS_PREF_REL.codex), 'utf8'), dispatchPreferenceJson('codex', ['gpt-6.1-sol', 'gpt-5.6-sol']), '技能目录里的那份偏好文件内容相同');
     assert.equal(fs.readFileSync(prefFile('codex'), 'utf8'), dispatchPreferenceJson('codex', ['gpt-6.1-sol', 'gpt-5.6-sol']));
     // Windows 没有权限位：0o644 只在类 Unix 上断言
     if (process.platform !== 'win32') assert.equal(fs.statSync(prefFile('codex')).mode & 0o777, 0o644);
@@ -159,10 +174,16 @@ test('skills-installer: 派发偏好镜像进对应的派发技能包——文�
     const stale = installer.writeDispatchPreference('codex', memoryDir);
     assert.deepEqual([stale.outcome, stale.rel], ['created', PREF_REL.codex]);
     assert.match(stale.message, /已安装的派发技能包是旧版，不会读取它，重新安装（勾选覆盖）后才生效/);
-    assert.equal(installer.install({ items: ['delegate-to-codex'], memoryDir }).some((row) => row.rel), false);
+    // 不勾选覆盖的重装：插件目录里是旧脚本，不写偏好；Codex / ZCode 技能目录里是新装的，照常写
+    const reinstallNoOverwrite = installer.install({ items: ['delegate-to-codex'], memoryDir });
+    assert.equal(reinstallNoOverwrite.some((row) => row.root === 'plugin' && row.rel), false);
+    assert.deepEqual(reinstallNoOverwrite.filter((row) => row.rel).map((row) => [row.root, row.outcome]), [['agents', 'updated']]);
     preference = { codex: ['gpt-x', 'gpt-y'] };
     const reinstall = installer.install({ items: ['delegate-to-codex'], overwrite: true, memoryDir });
-    assert.deepEqual(reinstall.filter((row) => row.rel).map((row) => [row.outcome, row.message]), [['updated', '已更新派发技能包里的偏好文件']]);
+    assert.deepEqual(reinstall.filter((row) => row.rel).map((row) => [row.root, row.outcome, row.message]), [
+      ['plugin', 'updated', '已更新派发技能包里的偏好文件'],
+      ['agents', 'updated', '已更新派发技能包里的偏好文件'],
+    ]);
     assert.equal(fs.readFileSync(`${script}.bak`, 'utf8'), '#!/usr/bin/env bash\necho old\n');
     assert.deepEqual(JSON.parse(fs.readFileSync(prefFile('codex'), 'utf8')).models, ['gpt-x', 'gpt-y']);
     assert.equal(prefInfo(installer, 'delegate-to-codex').used, true);
@@ -230,7 +251,7 @@ test('skills-installer: 插件根的 dispatch-plan.json 镜像——装包后写
     assert.equal(fs.existsSync(planFile), false);
     // 选了主 Agent：写入（只有 primaryAgent 与 tasks 路由元信息，绝无凭据）
     primary = 'antigravity';
-    assert.deepEqual(installer.writeDispatchPlan(memoryDir), { file: planFile, rel: 'dispatch-plan.json', outcome: 'created', message: '已把分工路由写进插件目录' });
+    assert.deepEqual(installer.writeDispatchPlan(memoryDir), { root: 'plugin', file: planFile, rel: 'dispatch-plan.json', outcome: 'created', message: '已把分工路由写进插件目录' });
     assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), { maintainedBy: 'agent-board', primaryAgent: 'antigravity', tasks: { implement: null, debug: null, review: null }, note });
     // 变了更新、没变不写、清空后 tasks 全为 null（文件不删）
     plan = { implement: { agent: 'codex', model: 'gpt-x', effort: 'high' } };
@@ -362,6 +383,9 @@ function writeStub(home, name, envNames, exitCode) {
   fs.writeFileSync(wrapper, `@echo off\r\n"${process.execPath}" "%~dp0${name}.cjs" %*\r\n`);
   return wrapper;
 }
+/** .ps1 派发脚本加在任务说明前的前言：单行的任务说明用空格接上，多行的空一行（经 npm 装出来的 .cmd 包装会让多行参数被截断）。 */
+const PS_PREAMBLE = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。';
+const psWithPreamble = (text) => (text.includes('\n') ? `${PS_PREAMBLE}\n\n${text}` : `${PS_PREAMBLE} ${text}`);
 
 test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的任务路由取模型与推理强度（--task），命令行 / 环境变量 / 旧版偏好依次优先；沙箱里用假的 codex 验证，不启动真的 Agent', { skip: needsPowerShell }, () => {
   const home = makeTempHome();
@@ -413,7 +437,7 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
     // 路由：implement 派给 codex（带模型与强度）；debug 派给 zcode（不取）；review 派给 codex（只有强度）
     const routed = run(['exec', '--cwd', home, '--task', 'implement', 'hello']);
     assert.deepEqual([modelOf(routed), effortOf(routed)], ['gpt-plan', 'high'], '--task implement 取路由的模型与推理强度');
-    assert.deepEqual(routed.argv, [...head, '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', ...tail, 'hello'], '参数与 bash 版一致，-m 与 -c model_reasoning_effort=… 按路由传');
+    assert.deepEqual(routed.argv, [...head, '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', ...tail, psWithPreamble('hello')], '参数与 bash 版一致，-m 与 -c model_reasoning_effort=… 按路由传；任务说明前带前言');
     assert.deepEqual(routed.stdin, '', '提示词作为参数传入时不读标准输入');
     assert.deepEqual([modelOf(run(['exec', '--cwd', home, '--task', 'review', 'hello'])), effortOf(run(['exec', '--cwd', home, '--task', 'review', 'hello']))], [null, 'xhigh'], '路由里 model 为空串 = 不指定模型，只带强度');
     assert.deepEqual([modelOf(run(['exec', '--cwd', home, '--task', 'debug', 'hello'])), effortOf(run(['exec', '--cwd', home, '--task', 'debug', 'hello']))], ['gpt-6.1-sol', null], '任务派给 zcode 时不取它的路由，回落旧版偏好');
@@ -423,7 +447,7 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
     assert.deepEqual([modelOf(run(['exec', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_MODEL: 'env-m' })), effortOf(run(['exec', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_EFFORT: 'env-e' }))], ['env-m', 'env-e'], '环境变量优先于路由');
     const resumed = run(['resume', '--last', '--task', 'implement', 'hi']);
     assert.deepEqual([modelOf(resumed), effortOf(resumed)], ['gpt-plan', 'high'], 'resume 同样生效');
-    assert.deepEqual(resumed.argv, ['exec', 'resume', '--all', '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', '--last', 'hi'], 'resume 的参数顺序与 bash 版一致');
+    assert.deepEqual(resumed.argv, ['exec', 'resume', '--all', '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', '--last', psWithPreamble('hi')], 'resume 的参数顺序与 bash 版一致');
 
     // 没有路由也没有旧版偏好：不带 -m（删掉两个文件）
     fs.rmSync(planFile);
@@ -437,9 +461,9 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
     fs.writeFileSync(planFile, '{ not json');
     assert.equal(modelOf(run(['exec', '--cwd', home, '--task', 'implement', 'hello'])), 'gpt-6.1-sol');
 
-    // 提示词省略：由 codex 自己读标准输入，内容原样透传（含中文与换行）
+    // 提示词省略：脚本按 UTF-8 读进标准输入，加上前言后作为参数传给 codex（含中文与换行）
     const piped = run(['exec', '--cwd', home], {}, '第一行\nsecond line\n');
-    assert.deepEqual([piped.argv.at(-1), piped.stdin], ['-', '第一行\nsecond line\n']);
+    assert.deepEqual([piped.argv.at(-1), piped.stdin], [psWithPreamble('第一行\nsecond line\n'), '']);
     // 可选项：--write 切到 workspace-write 并挂载共享记忆目录；--worktree / --ephemeral / --out 原样传递。
     // 此时路由文件是坏的，所以模型回落到上面恢复的旧版偏好
     const written = run(['exec', '--cwd', home, '--write', '--worktree', '--ephemeral', '--out', path.join(home, 'last-message.md')]);
@@ -505,16 +529,16 @@ test('skills-installer: zcode-dispatch.ps1 用 Node 运行安装目录里的 zco
     // 默认只读（--mode plan）；提示词作为参数传给 zcode.cjs（--cwd 显式传入：PowerShell 会把临时目录的 8.3 短路径名还原成长名）。
     // 入口脚本就是被 node 运行的那一个：桩用 __filename 报告
     const plain = run(['exec', '--cwd', home, 'hello world']);
-    assert.deepEqual([plain.script, plain.argv], [entry, [...common, '--prompt', 'hello world']]);
+    assert.deepEqual([plain.script, plain.argv], [entry, [...common, '--prompt', psWithPreamble('hello world')]]);
     assert.equal(plain.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, providerFile, '不建软链接：用环境变量把应用包内置模板的位置告诉 zcode.cjs');
     // --write 切到 --mode yolo；--max-turns 原样传递
-    assert.deepEqual(run(['exec', '--cwd', home, '--write', '--max-turns', '3', 'do it']).argv, ['--cwd', home, '--mode', 'yolo', '--locale', 'zh-CN', '--no-color', '--max-turns', '3', '--prompt', 'do it']);
+    assert.deepEqual(run(['exec', '--cwd', home, '--write', '--max-turns', '3', 'do it']).argv, ['--cwd', home, '--mode', 'yolo', '--locale', 'zh-CN', '--no-color', '--max-turns', '3', '--prompt', psWithPreamble('do it')]);
     // 续跑：--last → --continue；--session → --resume（都排在 --prompt 前面）
-    assert.deepEqual(run(['resume', '--cwd', home, '--last', 'continue']).argv, [...common, '--continue', '--prompt', 'continue']);
-    assert.deepEqual(run(['resume', '--cwd', home, '--session', 'sess_abc', 'continue']).argv, [...common, '--resume', 'sess_abc', '--prompt', 'continue']);
+    assert.deepEqual(run(['resume', '--cwd', home, '--last', 'continue']).argv, [...common, '--continue', '--prompt', psWithPreamble('continue')]);
+    assert.deepEqual(run(['resume', '--cwd', home, '--session', 'sess_abc', 'continue']).argv, [...common, '--resume', 'sess_abc', '--prompt', psWithPreamble('continue')]);
     // 提示词省略：从标准输入读全部内容，按 UTF-8 解码后作为 --prompt 传入（含中文与换行）
     const piped = run(['exec'], {}, '请先阅读 MEMORY.md\n第二行\n');
-    assert.deepEqual(piped.argv.slice(-2), ['--prompt', '请先阅读 MEMORY.md\n第二行\n']);
+    assert.deepEqual(piped.argv.slice(-2), ['--prompt', psWithPreamble('请先阅读 MEMORY.md\n第二行\n')]);
     // --out：标准输出既打印又写进文件（UTF-8，无 BOM），退出码仍是假 node 的
     const savedFile = path.join(home, 'out', 'last-message.md');
     const saved = runPowerShell(script, ['exec', '--out', savedFile, 'hi'], { cwd: home, env: baseEnv });
@@ -568,6 +592,222 @@ test('skills-installer: zcode-dispatch.ps1 的 list-sessions 用 Node 只读查�
     assert.deepEqual(listed.stdout.trim().split(/\r?\n/), ['2026-11-29 12:00:00 | running | sess_a | 天气 | C:\\work\\a', '2026-11-29 10:00:00 | completed | sess_b | Fix login | C:\\work\\b']);
     assert.deepEqual(runPowerShell(script, ['list-sessions', 'fix', '5'], { cwd: home, env }).stdout.trim().split(/\r?\n/), ['2026-11-29 10:00:00 | completed | sess_b | Fix login | C:\\work\\b'], '按关键字过滤');
     assert.deepEqual(fs.readdirSync(v2), ['tasks-index.sqlite'], '只读查询：没有生成 -wal / -shm 等旁路文件');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+
+test('skills-installer: 派发技能包同时装进 Codex / ZCode 技能目录（~/.agents/skills）；那里只允许写两个派发技能包，含符号链接时拒绝', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    const installer = createSkillsInstaller({ home });
+    const agentsDir = installer.agentsDir();
+    assert.equal(agentsDir, path.join(home, '.agents', 'skills'));
+
+    const before = installer.inspect(memoryDir);
+    const codexBefore = before.items.find((item) => item.id === 'delegate-to-codex');
+    assert.deepEqual([before.agentsDir, codexBefore.status, codexBefore.agents.status, codexBefore.agents.dir, codexBefore.upToDate], [agentsDir, 'missing', 'missing', agentsDir, false]);
+    assert.deepEqual([before.items.find((item) => item.id === 'sync-memory').agents, before.items.find((item) => item.id === 'shared-memory-rule').agents], [null, null], '共享记忆规则与同步技能只装 Antigravity 插件目录');
+
+    installer.install({ items: ['shared-memory-rule', 'delegate-to-codex'], memoryDir });
+    const skill = path.join(agentsDir, 'delegate-to-codex', 'SKILL.md');
+    const script = path.join(agentsDir, 'delegate-to-codex', 'scripts', 'codex-dispatch.sh');
+    assert.equal(fs.statSync(script).mode & 0o111, 0o111, '脚本带可执行位');
+    const skillText = fs.readFileSync(skill, 'utf8');
+    assert.match(skillText, /~\/\.agents\/skills\/delegate-to-codex\/scripts\/codex-dispatch\.sh/, '说明里的脚本路径指向技能目录里的那一份');
+    assert.match(skillText, /只有主 Agent 发起派发，且只派一层/);
+    assert.match(skillText, /主 Agent 是 Codex 时不要用本技能/);
+    assert.equal(fs.existsSync(path.join(agentsDir, 'sync-memory')), false);
+    assert.equal(fs.existsSync(path.join(agentsDir, 'rules')), false);
+    const after = installer.inspect(memoryDir).items.find((item) => item.id === 'delegate-to-codex');
+    assert.deepEqual([after.status, after.agents.status, after.upToDate, after.agents.files.map((file) => file.path)], ['up-to-date', 'up-to-date', true, [skill, script]]);
+
+    // 只有技能目录里那份说明被改掉：那一处显示「已有自定义」，整包不再算最新；不勾选覆盖不动它，勾选后备份并恢复模板
+    fs.writeFileSync(skill, 'mine\n');
+    const custom = installer.inspect(memoryDir).items.find((item) => item.id === 'delegate-to-codex');
+    assert.deepEqual([custom.status, custom.agents.status, custom.upToDate], ['up-to-date', 'custom', false]);
+    assert.equal(installer.install({ items: ['delegate-to-codex'], memoryDir }).find((row) => row.file === skill).outcome, 'skipped');
+    assert.equal(fs.readFileSync(skill, 'utf8'), 'mine\n');
+    assert.equal(installer.install({ items: ['delegate-to-codex'], overwrite: true, memoryDir }).find((row) => row.file === skill).outcome, 'updated');
+    assert.equal(fs.readFileSync(`${skill}.bak`, 'utf8'), 'mine\n');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+  // 技能目录本身是符号链接：拒绝写入
+  const linked = makeTempHome();
+  try {
+    fs.mkdirSync(path.join(linked, '.agents'), { recursive: true });
+    const outside = path.join(linked, 'outside');
+    fs.mkdirSync(outside, { recursive: true });
+    fs.symlinkSync(outside, path.join(linked, '.agents', 'skills'));
+    assert.throws(() => createSkillsInstaller({ home: linked }).install({ items: ['delegate-to-codex'], memoryDir: path.join(linked, '.ai-memory') }), /Codex \/ ZCode 技能目录含符号链接/);
+    assert.deepEqual(fs.readdirSync(outside), [], '没有写进符号链接指向的目录');
+  } finally {
+    fs.rmSync(linked, { recursive: true, force: true });
+  }
+});
+
+test('skills-installer: 分工路由在 Codex / ZCode 技能目录里跟着每个派发脚本走（脚本同目录）；两处一起更新，非看板文件不覆盖', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    let primary = 'codex';
+    let plan = { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } };
+    const installer = createSkillsInstaller({ home, primaryAgent: () => primary, dispatchPlan: () => plan });
+    const pluginPlan = path.join(installer.pluginDir(), 'dispatch-plan.json');
+    const pkgPlan = (agent) => path.join(installer.agentsDir(), `delegate-to-${agent}`, 'scripts', 'dispatch-plan.json');
+    // 一个包都没装：两处都不写；检测只列插件根那一份
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir), []);
+    assert.deepEqual(installer.inspect(memoryDir).dispatchPlanFiles.map((file) => [file.root, file.rel, file.exists]), [['plugin', 'dispatch-plan.json', false]]);
+    // 只装一个派发技能包：插件根一份 + 这一个包在 Codex / ZCode 技能目录里的一份；没装的包不写
+    installer.install({ items: ['delegate-to-zcode'], memoryDir });
+    assert.deepEqual([fs.existsSync(pluginPlan), fs.existsSync(pkgPlan('zcode')), fs.existsSync(pkgPlan('codex'))], [true, true, false]);
+    assert.equal(JSON.parse(fs.readFileSync(pkgPlan('zcode'), 'utf8')).primaryAgent, 'codex');
+    assert.deepEqual(installer.inspect(memoryDir).dispatchPlanFiles.map((file) => [file.root, file.item ?? null, file.exists, file.owned, file.used]), [
+      ['plugin', null, true, true, true],
+      ['agents', 'delegate-to-zcode', true, true, true],
+    ]);
+    // 主 Agent 或分工变了：两处一起更新；没变不写
+    plan = { implement: { agent: 'zcode', model: 'glm-5.4', effort: 'high' } };
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir).map((res) => [res.root, res.item ?? null, res.outcome]), [['plugin', null, 'updated'], ['agents', 'delegate-to-zcode', 'updated']]);
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir).map((res) => [res.root, res.outcome]), [['plugin', 'unchanged'], ['agents', 'unchanged']]);
+    // 技能目录里那一份不是看板写的：不覆盖，另一处照常
+    fs.writeFileSync(pkgPlan('zcode'), '{"tasks":{}}');
+    plan = {};
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir).map((res) => [res.root, res.outcome]), [['plugin', 'updated'], ['agents', 'skipped']]);
+    assert.equal(fs.readFileSync(pkgPlan('zcode'), 'utf8'), '{"tasks":{}}');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// 假 codex / 假 node：回显收到的参数与环境标记，再回显标准输入；不启动任何真的 Agent
+const echoStub = '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\nprintf \'ENV:%s:%s\\n\' "${AGENT_BOARD_DISPATCHED:-}" "${AGENT_BOARD_DISPATCH_DEPTH:-}"\nprintf \'STDIN<<\'; cat; printf \'>>\\n\'\n';
+const PREAMBLE_HEAD = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者';
+
+test('skills-installer: 防循环派发——被派发出来的会话里再调用 Codex 派发脚本会被拒绝；正常派发时带上环境标记与任务前言，脚本同目录的分工路由生效', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    const installer = createSkillsInstaller({
+      home, primaryAgent: () => 'antigravity',
+      dispatchPlan: () => ({ implement: { agent: 'codex', model: 'gpt-plan', effort: '' } }),
+    });
+    installer.install({ items: ['delegate-to-codex'], memoryDir });
+    const script = path.join(installer.agentsDir(), 'delegate-to-codex', 'scripts', 'codex-dispatch.sh');
+    assert.deepEqual([spawnSync('bash', ['-n', script], { encoding: 'utf8' }).status], [0], '脚本语法正确');
+    const stub = path.join(home, 'fake-codex.sh');
+    fs.writeFileSync(stub, echoStub);
+    fs.chmodSync(stub, 0o755);
+    const run = (args, extraEnv = {}, input) => spawnSync('bash', [script, ...args], { cwd: home, encoding: 'utf8', env: { ...process.env, CODEX_BIN: stub, ...extraEnv }, input });
+
+    // 被派发出来的会话（环境里有 AGENT_BOARD_DISPATCHED）：exec / resume / review 一律拒绝，不会启动任何进程
+    for (const args of [['exec', 'hello'], ['resume', '--last', 'hi'], ['review', '--uncommitted']]) {
+      const refused = run(args, { AGENT_BOARD_DISPATCHED: 'antigravity' });
+      assert.deepEqual([refused.status, refused.stdout], [1, ''], `${args[0]} 被拒绝`);
+      assert.match(refused.stderr, /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=antigravity）.*循环派发/);
+    }
+
+    // 正常派发：子进程拿到 AGENT_BOARD_DISPATCHED = 路由里记的主 Agent，层数 +1；任务说明前带前言；模型取自技能目录里脚本同目录的分工路由
+    const ok = run(['exec', '--task', 'implement', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, /\nENV:antigravity:1\n/, ok.stdout);
+    assert.match(ok.stdout, new RegExp(`ARG<<${PREAMBLE_HEAD}[^\\n]*\\n\\nhello>>\\n`), '参数传入的任务说明前加了前言');
+    assert.match(ok.stdout, /ARG<<-m>>\nARG<<gpt-plan>>\n/, '脚本同目录的 dispatch-plan.json 生效');
+
+    // 标准输入传入任务说明：同样加前言
+    // 不带任务说明参数、从标准输入传入（技能说明里的用法）：同样加前言
+    const viaStdin = run(['exec'], {}, 'read-only task');
+    assert.equal(viaStdin.status, 0, viaStdin.stderr);
+    assert.match(viaStdin.stdout, new RegExp(`STDIN<<${PREAMBLE_HEAD}[^\\n]*\\n\\nread-only task>>\\n`));
+    assert.match(viaStdin.stdout, /\nENV:antigravity:1\n/);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('skills-installer: ZCode 派发脚本同样拒绝从被派发的会话里再派发，并带上环境标记与任务前言（假 node 只回显参数，HOME 指向沙箱）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'codex' });
+    installer.install({ items: ['delegate-to-zcode'], memoryDir });
+    const script = path.join(installer.agentsDir(), 'delegate-to-zcode', 'scripts', 'zcode-dispatch.sh');
+    assert.deepEqual([spawnSync('bash', ['-n', script], { encoding: 'utf8' }).status], [0], '脚本语法正确');
+    // 假的 ZCode 应用包与假 node：脚本只要求入口文件存在
+    const app = path.join(home, 'FakeZCode.app');
+    const entry = path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, '// fake\n');
+    fs.mkdirSync(path.join(app, 'Contents', 'Resources', 'config', 'provider'), { recursive: true });
+    const stub = path.join(home, 'fake-node.sh');
+    fs.writeFileSync(stub, echoStub);
+    fs.chmodSync(stub, 0o755);
+    const env = { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stub };
+    const run = (args, extraEnv = {}) => spawnSync('bash', [script, ...args], { cwd: home, encoding: 'utf8', env: { ...env, ...extraEnv } });
+
+    const refused = run(['exec', 'hello'], { AGENT_BOARD_DISPATCHED: 'codex' });
+    assert.equal(refused.status, 1);
+    assert.match(refused.stderr, /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=codex）.*循环派发/);
+
+    const ok = run(['exec', 'hello']);
+    assert.equal(ok.status, 0, ok.stderr);
+    assert.match(ok.stdout, new RegExp(`ARG<<${PREAMBLE_HEAD}[^\\n]*\\n\\nhello>>\\n`));
+    assert.match(ok.stdout, /\nENV:codex:1\n/);
+    // 脚本在 $HOME/.zcode/cli 下建的入口软链接落在沙箱里，不碰真实主目录
+    assert.equal(fs.lstatSync(path.join(home, '.zcode', 'cli', 'zcode-entry.cjs')).isSymbolicLink(), true);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('skills-installer: 两个 .ps1 派发脚本同样拒绝从被派发的会话里再派发，并带上环境标记与任务前言（Windows 专用；假的 codex / node，不启动真的 Agent）', { skip: needsPowerShell }, () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    fs.mkdirSync(memoryDir, { recursive: true });
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'antigravity' });
+    installer.install({ items: ['delegate-to-codex', 'delegate-to-zcode'], memoryDir });
+    const envNames = ['AGENT_BOARD_DISPATCHED', 'AGENT_BOARD_DISPATCH_DEPTH'];
+
+    // Codex：被派发出来的会话里 exec / resume / review 一律拒绝，不会启动任何进程（桩没有写出结果文件）
+    const outCodex = path.join(home, 'stub-codex.json');
+    const stubCodex = writeStub(home, 'fake-codex', envNames, 7);
+    const codexScript = path.join(installer.pluginDir(), 'skills/delegate-to-codex/scripts/codex-dispatch.ps1');
+    const envCodex = { ...process.env, CODEX_BIN: stubCodex, AGENT_BOARD_DISPATCHED: '', AGENT_BOARD_DISPATCH_DEPTH: '', STUB_OUT: outCodex };
+    for (const args of [['exec', 'hello'], ['resume', '--last', 'hi'], ['review', '--uncommitted']]) {
+      fs.rmSync(outCodex, { force: true });
+      const refused = runPowerShell(codexScript, args, { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCHED: 'antigravity' } });
+      assert.deepEqual([refused.status, fs.existsSync(outCodex), /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=antigravity）.*循环派发/.test(refused.stderr)], [1, false, true], `${args[0]} 被拒绝`);
+    }
+    // 正常派发：子进程拿到 AGENT_BOARD_DISPATCHED = 路由里记的主 Agent，层数 +1；任务说明前带前言
+    fs.rmSync(outCodex, { force: true });
+    const normal = runPowerShell(codexScript, ['exec', '--cwd', home, '--task', 'implement', 'hello'], { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCH_DEPTH: '0' } });
+    assert.equal(normal.status, 7, normal.stderr || normal.stdout);
+    const seen = JSON.parse(fs.readFileSync(outCodex, 'utf8'));
+    assert.deepEqual([seen.env.AGENT_BOARD_DISPATCHED, seen.env.AGENT_BOARD_DISPATCH_DEPTH, seen.argv.at(-1)], ['antigravity', '1', psWithPreamble('hello')]);
+    // 只读的 list-threads 不受限制
+    fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.codex', 'session_index.jsonl'), `${JSON.stringify({ id: 't1', thread_name: 'Fix login', updated_at: '2026-11-29T10:00:00Z' })}\n`);
+    const listed = runPowerShell(codexScript, ['list-threads'], { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCHED: 'antigravity', USERPROFILE: home } });
+    assert.deepEqual([listed.status, listed.stdout.trim()], [0, '2026-11-29T10:00 | t1 | Fix login']);
+
+    // ZCode：同理（入口 zcode.cjs 就是桩脚本，由真实的 node.exe 运行）
+    const app = path.join(home, 'Apps', 'ZCode');
+    const entry = path.join(app, 'resources', 'glm', 'zcode.cjs');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, stubScript(envNames, 5));
+    const outZcode = path.join(home, 'stub-zcode.json');
+    const zcodeScript = path.join(installer.pluginDir(), 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1');
+    const envZcode = { ...process.env, AGENT_BOARD_NODE: process.execPath, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_DISPATCHED: '', AGENT_BOARD_DISPATCH_DEPTH: '', STUB_OUT: outZcode };
+    const refusedZ = runPowerShell(zcodeScript, ['exec', 'hello'], { cwd: home, env: { ...envZcode, AGENT_BOARD_DISPATCHED: 'codex' } });
+    assert.deepEqual([refusedZ.status, fs.existsSync(outZcode), /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=codex）/.test(refusedZ.stderr)], [1, false, true]);
+    const okZ = runPowerShell(zcodeScript, ['exec', '--cwd', home, 'hello'], { cwd: home, env: envZcode });
+    assert.equal(okZ.status, 5, okZ.stderr || okZ.stdout);
+    const seenZ = JSON.parse(fs.readFileSync(outZcode, 'utf8'));
+    assert.deepEqual([seenZ.env.AGENT_BOARD_DISPATCHED, seenZ.env.AGENT_BOARD_DISPATCH_DEPTH, seenZ.argv.slice(-2)], ['antigravity', '1', ['--prompt', psWithPreamble('hello')]]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

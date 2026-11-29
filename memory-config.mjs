@@ -744,9 +744,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
         primaryAgent = action.agent;
         settingsError = null;
         results.push({ action: action.action, agent: action.agent, file: settingsFile, outcome: 'updated', message: '已保存主 Agent' });
-        // 分工路由文件里记着主 Agent：切换后同步镜像（装了技能包才会写）
-        const planRes = skillsInstaller.writeDispatchPlan(memoryDir);
-        if (planRes) results.push({ action: action.action, ...planRes });
+        // 分工路由文件里记着主 Agent：切换后同步镜像到各安装位置（装了技能包才会写）
+        for (const planRes of skillsInstaller.writeDispatchPlans(memoryDir)) results.push({ action: action.action, ...planRes });
       }
       return results;
     }
@@ -758,10 +757,9 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
         settingsError = null;
         results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已保存派发偏好' });
       }
-      // 已安装的派发技能包里各镜像一份（派发脚本运行时读它）；包没装时安装器返回 null，不写
+      // 已安装的派发技能包里各镜像一份（派发脚本运行时读它）；每个安装位置、每端一条结果，包没装时不写
       for (const agent of ['codex', 'zcode']) {
-        const res = skillsInstaller.writeDispatchPreference(agent, memoryDir);
-        if (res) results.push({ action: action.action, agent, ...res });
+        for (const res of skillsInstaller.writeDispatchPreferences(agent, memoryDir)) results.push({ action: action.action, agent, ...res });
       }
       return results;
     }
@@ -773,9 +771,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
         settingsError = null;
         results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已保存分工配置' });
       }
-      // 插件根目录再镜像一份路由文件（装了任一技能包才会写）；没装时安装器返回 null，不写
-      const res = skillsInstaller.writeDispatchPlan(memoryDir);
-      if (res) results.push({ action: action.action, ...res });
+      // 各安装位置再镜像一份路由文件（装了技能包才会写）；没装时不写
+      for (const res of skillsInstaller.writeDispatchPlans(memoryDir)) results.push({ action: action.action, ...res });
       return results;
     }
     if (action.action === 'set-hidden-agents') {
