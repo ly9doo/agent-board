@@ -2,10 +2,11 @@
  * 每个 Agent「可用的模型」目录（服务端，只读）：三个来源都只有模型名一类的元数据，不读任何凭据或账号配置。
  *  - Codex：客户端从服务端拉取后缓存的模型清单 ~/.codex/models_cache.json。只取 slug、显示名、推理档位、上下文长度与优先级，
  *    其余字段（含账号标识）解析后即丢弃、不输出；标记为 hide 的不列出。
- *  - ZCode：应用包内置的提供方模板清单 ZCode.app/Contents/Resources/config/provider/zcode-builtin.json 里处于启用状态的模型。
+ *  - ZCode：应用包内置的提供方模板清单里处于启用状态的模型。macOS 在 ZCode.app/Contents/Resources/config/provider/zcode-builtin.json，
+ *    Windows 在安装目录的 resources\config\provider\zcode-builtin.json（路径由 locate.mjs 的 providerDir 给出）。
  *    这是安装包自带的全量清单，不是你在 ZCode 里实际配置的提供方（那份配置含凭据，看板不读）。
  *  - Antigravity：没有清单文件。从应用包的程序文件里取「模型显示名（档位）」，按命名规则推出模型 id，
- *    程序文件里确实存在这个 id 才列出。
+ *    程序文件里确实存在这个 id 才列出。程序文件 macOS 在应用包里，Windows 在安装目录的 resources\bin 下（路径由 locate.mjs 给出）。
  * 三个来源都按「文件大小 + 修改时间」缓存；文件过大、读不出来或不适用时返回空清单并说明原因。
  * 目录里有某个模型，不等于当前账号一定能用：以各 Agent 自己的界面为准。
  */
@@ -176,9 +177,9 @@ export function createModelCatalog({ home, locator, readGuard = () => {} }) {
       return dir ? readZcode(path.join(dir, 'zcode-builtin.json')) : { source: null, error: null, models: [] };
     },
     antigravity: () => {
-      if (!locator.hasDesktopApps) return { source: null, error: '此系统不检测', models: [] };
-      const app = locator.macApp('Antigravity.app');
-      return app ? readAntigravity(path.join(app, 'Contents', 'Resources', 'bin', 'language_server')) : { source: null, error: null, models: [] };
+      if (!locator.hasBundledServer) return { source: null, error: '此系统不检测', models: [] };
+      const server = locator.antigravityServer();
+      return server ? readAntigravity(server) : { source: null, error: null, models: [] };
     },
   };
 }

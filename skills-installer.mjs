@@ -175,8 +175,8 @@ description: 从 Antigravity 直接通过本机 Codex CLI 将开发、排查、�
 # 直接派发任务给本机 Codex CLI
 
 本机已安装 Codex CLI，复用 \`~/.codex\` 现有登录态、模型配置、技能与历史会话：
-- **Codex 二进制**：ChatGPT.app 内置的 Codex CLI 优先，找不到时用 PATH 上的 \`codex\`；可用环境变量 \`CODEX_BIN\` 指定
-- **封装脚本**：\`~/.gemini/config/plugins/shared-memory/skills/delegate-to-codex/scripts/codex-dispatch.sh\`
+- **Codex 二进制**：macOS 上 ChatGPT.app 内置的 Codex CLI 优先，找不到时用 PATH 上的 \`codex\`；Windows 上先找 PATH 上的 \`codex\`（.exe / .cmd / .bat），再找 npm 全局目录与 WinGet 的 Links 目录。两个平台都可用环境变量 \`CODEX_BIN\` 指定
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`~/.gemini/config/plugins/shared-memory/skills/delegate-to-codex/scripts/codex-dispatch.sh\`；Windows 用同目录的 \`codex-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）
 
 ## 安全与边界红线（强制）
 
@@ -193,12 +193,26 @@ description: 从 Antigravity 直接通过本机 Codex CLI 将开发、排查、�
 
 ## 常用派活模式
 
+macOS / Linux：
+
 \`\`\`bash
 cat <<'EOF' | "$HOME/.gemini/config/plugins/shared-memory/skills/delegate-to-codex/scripts/codex-dispatch.sh" exec \\
   --cwd /path/to/repo \\
   --out /tmp/codex-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
 EOF
+\`\`\`
+
+Windows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。
+
+\`\`\`powershell
+$prompt = @'
+请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
+'@
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\.gemini\\config\\plugins\\shared-memory\\skills\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`
+  --cwd C:\\path\\to\\repo \`
+  --out "$env:TEMP\\codex-last-msg.md" \`
+  $prompt
 \`\`\`
 `;
 }
@@ -493,6 +507,291 @@ esac
 `;
 }
 
+/**
+ * Windows PowerShell 5.1 版的 Codex 派发脚本：与 codexDispatchSh 同一套子命令、参数与取值优先级
+ * （命令行 > 环境变量 > dispatch-plan.json 的任务路由 > 旧版 dispatch-models.json > Codex 默认），不依赖 python3。
+ * 以 UTF-8 BOM 开头：Windows PowerShell 5.1 靠它才按 UTF-8 读脚本。经 powershell -File 调用时宿主不接受单独的 - 参数，
+ * 所以 PROMPT 省略即从标准输入读取（与 bash 版 PROMPT|- 的语义一致）。
+ */
+function codexDispatchPs1(memoryDir) {
+  return `\uFEFF# Agent Board 生成的 Codex 派发脚本（Windows PowerShell 5.1 及以上）：与同目录的 codex-dispatch.sh 同一套子命令与参数，
+# 取值优先级也相同——命令行 > 环境变量 > 插件根 dispatch-plan.json 的任务路由 > 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+# 不依赖 python3：JSON 一律用 ConvertFrom-Json 解析。调用方式：powershell -NoProfile -ExecutionPolicy Bypass -File codex-dispatch.ps1 <子命令> [参数]
+$ErrorActionPreference = 'Stop'
+# 原生命令的输出按 UTF-8 解码后再输出（Windows PowerShell 5.1 默认按控制台代码页解码）
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+# Codex CLI 的位置随机器不同：CODEX_BIN 指定的优先，其次 PATH 上的 codex，最后 npm 全局目录与 WinGet 的 Links 目录（与看板的查找顺序一致）
+$codexBin = $env:CODEX_BIN
+if ($codexBin -and -not (Test-Path -LiteralPath $codexBin -PathType Leaf)) { $codexBin = $null }
+if (-not $codexBin) {
+  $onPath = Get-Command codex -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($onPath -and $onPath.Source) { $codexBin = $onPath.Source }
+}
+if (-not $codexBin) {
+  $dirs = @()
+  if ($env:APPDATA) { $dirs += (Join-Path $env:APPDATA 'npm') }
+  if ($env:LOCALAPPDATA) { $dirs += (Join-Path $env:LOCALAPPDATA 'Microsoft\\WinGet\\Links') }
+  foreach ($dir in $dirs) {
+    foreach ($ext in @('.exe', '.cmd', '.bat')) {
+      $candidate = Join-Path $dir ('codex' + $ext)
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) { $codexBin = $candidate }
+    }
+    if ($codexBin) { break }
+  }
+}
+if (-not $codexBin) {
+  [Console]::Error.WriteLine('Error: Codex CLI not found (looked in CODEX_BIN, on PATH, in the npm global dir and in the WinGet Links dir); set CODEX_BIN to override')
+  exit 1
+}
+$aiMemoryDir = '${memoryDir.replace(/'/g, "''")}'
+
+# 脚本在 skills/delegate-to-codex/scripts/ 下，往上三级（scripts → delegate-to-codex → skills）才是插件根：看板维护的分工路由 dispatch-plan.json 在那里
+$scriptDir = $PSScriptRoot
+$pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path
+$planFile = Join-Path $pluginRoot 'dispatch-plan.json'
+# 旧版偏好文件（与脚本同目录）：dispatch-plan.json 里没有对应任务时才轮到它
+$prefFile = Join-Path $scriptDir 'dispatch-models.json'
+
+function Read-JsonSafe([string]$file) {
+  if (-not $file -or -not (Test-Path -LiteralPath $file -PathType Leaf)) { return $null }
+  try { return (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
+}
+
+# 旧版偏好文件里的默认模型：models 的第一个；文件缺失、坏了或清单为空时为空串
+$defaultModel = ''
+$pref = Read-JsonSafe $prefFile
+if ($pref) {
+  $models = $pref.models
+  if ($models -is [array] -and $models.Count -gt 0) {
+    $first = $models[0]
+    if ($first -is [string] -and $first.Trim()) { $defaultModel = $first }
+  }
+}
+
+# 从插件根的 dispatch-plan.json 里取某个任务的 model / effort：任务确实派给了 codex 时返回一条记录（model、effort、hit），
+# 此时空的 model / effort 是明确配置的「不指定」，不再回落旧版偏好。没给 --task、文件缺失、解析失败或任务没派给 codex 时返回 $null。
+function Get-PlanPick([string]$task) {
+  if (-not $task) { return $null }
+  $plan = Read-JsonSafe $planFile
+  if (-not $plan) { return $null }
+  $entry = $plan.tasks.$task
+  if ($entry -and $entry.agent -eq 'codex') {
+    return [pscustomobject]@{ model = [string]$entry.model; effort = [string]$entry.effort; hit = $true }
+  }
+  return $null
+}
+
+# 命令行 --model / --effort 在调用前已经覆盖了环境变量的初值；缺的项按 dispatch-plan.json 里对应 --task 的路由补上（agent 为 codex 时），
+# 没命中路由才回落旧版偏好
+function Resolve-ModelAndEffort([string]$task, [string]$model, [string]$effort) {
+  if (-not $model -or -not $effort) {
+    $pick = Get-PlanPick $task
+    if ($pick) {
+      if (-not $model) { $model = $pick.model }
+      if (-not $effort) { $effort = $pick.effort }
+    } elseif (-not $model) {
+      $model = $defaultModel
+    }
+  }
+  return [pscustomobject]@{ model = $model; effort = $effort }
+}
+
+# 当前目录在不在 git 工作区里：不在时 codex exec 需要 --skip-git-repo-check。git 没装或报错都按「不在」处理
+function Test-InsideGitWorkTree([string]$dir) {
+  $previous = $ErrorActionPreference
+  $ErrorActionPreference = 'Continue'
+  try {
+    & git -C $dir rev-parse --is-inside-work-tree 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $previous
+  }
+}
+
+function Show-Usage {
+$usage = @'
+Usage:
+  codex-dispatch.ps1 exec [--cwd DIR] [--write] [--worktree] [--ephemeral] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.ps1 resume (--thread ID_OR_NAME | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.ps1 review --cwd DIR [--uncommitted | --base BRANCH | --commit SHA] [PROMPT|-]
+  codex-dispatch.ps1 list-threads [KEYWORD] [LIMIT]
+
+模型与推理强度的取值优先级：--model / --effort > CODEX_DISPATCH_MODEL / CODEX_DISPATCH_EFFORT >
+插件根 dispatch-plan.json 里对应 --task 的路由（agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
+'@
+  Write-Output $usage
+}
+
+if ($args.Count -lt 1) { Show-Usage; exit 1 }
+$subcmd = [string]$args[0]
+$rest = @($args | Select-Object -Skip 1)
+
+switch ($subcmd) {
+  'list-threads' {
+    $keyword = ''
+    if ($rest.Count -ge 1) { $keyword = [string]$rest[0] }
+    $limit = 20
+    if ($rest.Count -ge 2) { $limit = [int][string]$rest[1] }
+    $index = Join-Path $HOME '.codex\\session_index.jsonl'
+    if (-not (Test-Path -LiteralPath $index -PathType Leaf)) {
+      Write-Output 'No session_index.jsonl found.'
+      exit 0
+    }
+    # 每个线程取 updated_at 最新的一行（键区分大小写，与 bash 版一致）；坏行跳过
+    $latest = New-Object 'System.Collections.Generic.Dictionary[string,object]'
+    foreach ($line in [System.IO.File]::ReadLines($index)) {
+      if (-not $line.Trim()) { continue }
+      try { $record = $line | ConvertFrom-Json } catch { continue }
+      $tid = [string]$record.id
+      if (-not $tid) { $tid = [string]$record.thread_id }
+      if (-not $tid) { continue }
+      $updated = [string]$record.updated_at
+      $name = [string]$record.thread_name
+      if (-not $latest.ContainsKey($tid) -or $updated -ge $latest[$tid][0]) { $latest[$tid] = @($updated, $tid, $name) }
+    }
+    $rows = @($latest.Values | Sort-Object -Property { [string]$_[0] } -Descending)
+    if ($keyword) {
+      $kw = $keyword.ToLower()
+      $rows = @($rows | Where-Object { ([string]$_[2]).ToLower().Contains($kw) -or ([string]$_[1]).ToLower().Contains($kw) })
+    }
+    $shown = 0
+    foreach ($row in $rows) {
+      if ($shown -ge $limit) { break }
+      $updated = [string]$row[0]
+      if ($updated.Length -gt 16) { $updated = $updated.Substring(0, 16) }
+      Write-Output ('{0} | {1} | {2}' -f $updated, $row[1], $row[2])
+      $shown++
+    }
+    exit 0
+  }
+
+  'exec' {
+    $cwd = (Get-Location).Path
+    $sandbox = 'read-only'
+    $worktree = $false
+    $ephemeral = $false
+    # 初值取环境变量（临时指定）；命令行 --model / --effort 在下面的循环里覆盖
+    $model = $env:CODEX_DISPATCH_MODEL
+    $effort = $env:CODEX_DISPATCH_EFFORT
+    $task = ''
+    $outFile = ''
+    $promptArg = ''
+    while ($rest.Count -gt 0) {
+      switch ([string]$rest[0]) {
+        '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--write' { $sandbox = 'workspace-write'; $rest = @($rest | Select-Object -Skip 1) }
+        '--sandbox' { $sandbox = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--worktree' { $worktree = $true; $rest = @($rest | Select-Object -Skip 1) }
+        '--ephemeral' { $ephemeral = $true; $rest = @($rest | Select-Object -Skip 1) }
+        '--task' { $task = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--model' { $model = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--effort' { $effort = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--out' { $outFile = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '-h' { Show-Usage; exit 0 }
+        '--help' { Show-Usage; exit 0 }
+        default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
+      }
+    }
+    $resolved = Resolve-ModelAndEffort $task $model $effort
+    $codexArgs = @('exec', '-C', $cwd, '-s', $sandbox)
+    if ($sandbox -ne 'read-only' -and (Test-Path -LiteralPath $aiMemoryDir -PathType Container)) { $codexArgs += @('--add-dir', $aiMemoryDir) }
+    if ($worktree) { $codexArgs += '--worktree' }
+    if ($ephemeral) { $codexArgs += '--ephemeral' }
+    if ($resolved.model) { $codexArgs += @('-m', $resolved.model) }
+    if ($resolved.effort) { $codexArgs += @('-c', ('model_reasoning_effort=' + $resolved.effort)) }
+    if ($outFile) { $codexArgs += @('-o', $outFile) }
+    if (-not (Test-InsideGitWorkTree $cwd)) { $codexArgs += '--skip-git-repo-check' }
+    # PROMPT 省略时由 codex 自己读标准输入（原样透传，不经 PowerShell 解码）
+    if ($promptArg) { & $codexBin @codexArgs $promptArg } else { & $codexBin @codexArgs '-' }
+    exit $LASTEXITCODE
+  }
+
+  'resume' {
+    $thread = ''
+    $useLast = $false
+    $cwd = ''
+    $sandbox = ''
+    $model = $env:CODEX_DISPATCH_MODEL
+    $effort = $env:CODEX_DISPATCH_EFFORT
+    $task = ''
+    $outFile = ''
+    $promptArg = ''
+    while ($rest.Count -gt 0) {
+      switch ([string]$rest[0]) {
+        '--thread' { $thread = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--last' { $useLast = $true; $rest = @($rest | Select-Object -Skip 1) }
+        '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--write' { $sandbox = 'workspace-write'; $rest = @($rest | Select-Object -Skip 1) }
+        '--sandbox' { $sandbox = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--task' { $task = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--model' { $model = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--effort' { $effort = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--out' { $outFile = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '-h' { Show-Usage; exit 0 }
+        '--help' { Show-Usage; exit 0 }
+        default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
+      }
+    }
+    # 与 exec 同一套取值优先级：命令行 / 环境变量 > dispatch-plan.json 的任务路由 > 旧版偏好
+    $resolved = Resolve-ModelAndEffort $task $model $effort
+    if (-not $useLast -and -not $thread) {
+      [Console]::Error.WriteLine('Error: resume requires --thread <ID_OR_NAME> or --last')
+      exit 1
+    }
+    $codexArgs = @('exec')
+    if ($cwd) { $codexArgs += @('-C', $cwd) }
+    if ($sandbox) {
+      $codexArgs += @('-s', $sandbox)
+      if ($sandbox -ne 'read-only' -and (Test-Path -LiteralPath $aiMemoryDir -PathType Container)) { $codexArgs += @('--add-dir', $aiMemoryDir) }
+    }
+    $codexArgs += @('resume', '--all')
+    if ($resolved.model) { $codexArgs += @('-m', $resolved.model) }
+    if ($resolved.effort) { $codexArgs += @('-c', ('model_reasoning_effort=' + $resolved.effort)) }
+    if ($outFile) { $codexArgs += @('-o', $outFile) }
+    if ($cwd -and -not (Test-InsideGitWorkTree $cwd)) { $codexArgs += '--skip-git-repo-check' }
+    if ($useLast) { $codexArgs += '--last' } else { $codexArgs += $thread }
+    if ($promptArg) { & $codexBin @codexArgs $promptArg } else { & $codexBin @codexArgs '-' }
+    exit $LASTEXITCODE
+  }
+
+  'review' {
+    $cwd = (Get-Location).Path
+    $modeArgs = @()
+    $promptArg = ''
+    while ($rest.Count -gt 0) {
+      switch ([string]$rest[0]) {
+        '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+        '--uncommitted' { $modeArgs += '--uncommitted'; $rest = @($rest | Select-Object -Skip 1) }
+        '--base' { $modeArgs += @('--base', [string]$rest[1]); $rest = @($rest | Select-Object -Skip 2) }
+        '--commit' { $modeArgs += @('--commit', [string]$rest[1]); $rest = @($rest | Select-Object -Skip 2) }
+        '-h' { Show-Usage; exit 0 }
+        '--help' { Show-Usage; exit 0 }
+        default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
+      }
+    }
+    Set-Location -LiteralPath $cwd
+    # 没给提示词且标准输入不是终端时，让 codex 从标准输入读
+    if ($promptArg) { & $codexBin review @modeArgs $promptArg }
+    elseif ([Console]::IsInputRedirected) { & $codexBin review @modeArgs '-' }
+    else { & $codexBin review @modeArgs }
+    exit $LASTEXITCODE
+  }
+
+  '-h' { Show-Usage }
+  '--help' { Show-Usage }
+  default {
+    [Console]::Error.WriteLine("Error: unknown subcommand '$subcmd'")
+    Show-Usage
+    exit 1
+  }
+}
+`;
+}
+
 function delegateToZcodeSkillMd(memoryDir) {
   return `---
 name: delegate-to-zcode
@@ -502,8 +801,8 @@ description: 从 Antigravity 直接通过本机 ZCode CLI（zcode.cjs）将开�
 # 直接派发任务给本机 ZCode CLI
 
 本机已安装 ZCode 桌面版内置 CLI，复用 \`~/.zcode\` 现有自建中转模型配置与历史会话：
-- **ZCode CLI**：\`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`），用 \`~/.local/bin/node\` 或 PATH 上的 \`node\` 运行；可用环境变量 \`AGENT_BOARD_ZCODE_APP\` / \`AGENT_BOARD_NODE\` 指定
-- **封装脚本**：\`~/.gemini/config/plugins/shared-memory/skills/delegate-to-zcode/scripts/zcode-dispatch.sh\`
+- **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`~/.gemini/config/plugins/shared-memory/skills/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）。Windows 上不建软链接：脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，zcode.cjs 才找得到它
 
 ## 安全与边界红线（强制）
 
@@ -519,12 +818,26 @@ description: 从 Antigravity 直接通过本机 ZCode CLI（zcode.cjs）将开�
 
 ## 常用派活模式
 
+macOS / Linux：
+
 \`\`\`bash
 cat <<'EOF' | "$HOME/.gemini/config/plugins/shared-memory/skills/delegate-to-zcode/scripts/zcode-dispatch.sh" exec \\
   --cwd /path/to/repo \\
   --out /tmp/zcode-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
 EOF
+\`\`\`
+
+Windows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。
+
+\`\`\`powershell
+$prompt = @'
+请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
+'@
+powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\.gemini\\config\\plugins\\shared-memory\\skills\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`
+  --cwd C:\\path\\to\\repo \`
+  --out "$env:TEMP\\zcode-last-msg.md" \`
+  $prompt
 \`\`\`
 `;
 }
@@ -693,6 +1006,204 @@ esac
 `;
 }
 
+/**
+ * Windows PowerShell 5.1 版的 ZCode 派发脚本：与 zcodeDispatchSh 同一套子命令与参数，不依赖 python3（list-sessions 用运行 zcode.cjs 的 Node 查询）。
+ * 以 UTF-8 BOM 开头。macOS 版靠软链接让 zcode.cjs 找到内置提供方模板；Windows 上建软链接要管理员权限，改为启动前设置
+ * ZCODE_BUILTIN_PROVIDER_CONFIG_FILE——只传应用包内置模板的路径，不读也不传用户自己的提供方配置。
+ */
+function zcodeDispatchPs1() {
+  return `\uFEFF# Agent Board 生成的 ZCode 派发脚本（Windows PowerShell 5.1 及以上）：与同目录的 zcode-dispatch.sh 同一套子命令与参数。
+# 调用方式：powershell -NoProfile -ExecutionPolicy Bypass -File zcode-dispatch.ps1 <子命令> [参数]
+$ErrorActionPreference = 'Stop'
+# 原生命令的输出按 UTF-8 解码后再输出（Windows PowerShell 5.1 默认按控制台代码页解码）
+try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
+
+# Node 与 ZCode 的位置随机器不同：AGENT_BOARD_NODE → PATH 上的 node；
+# ZCode 桌面版：AGENT_BOARD_ZCODE_APP（安装根目录，含 resources\\ 的那一层）→ %LOCALAPPDATA%\\Programs\\ZCode → %ProgramFiles%\\ZCode
+$nodeBin = $env:AGENT_BOARD_NODE
+if (-not $nodeBin -or -not (Test-Path -LiteralPath $nodeBin -PathType Leaf)) {
+  $nodeBin = $null
+  $onPath = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($onPath -and $onPath.Source) { $nodeBin = $onPath.Source }
+}
+
+function Find-ZcodeApp([string]$app) {
+  if ($app -and (Test-Path -LiteralPath (Join-Path $app 'resources\\glm\\zcode.cjs') -PathType Leaf)) { return $app }
+  return $null
+}
+$zcodeApp = Find-ZcodeApp $env:AGENT_BOARD_ZCODE_APP
+if (-not $zcodeApp) {
+  $candidates = @()
+  if ($env:LOCALAPPDATA) { $candidates += (Join-Path $env:LOCALAPPDATA 'Programs\\ZCode') }
+  if ($env:ProgramFiles) { $candidates += (Join-Path $env:ProgramFiles 'ZCode') }
+  foreach ($candidate in $candidates) {
+    $zcodeApp = Find-ZcodeApp $candidate
+    if ($zcodeApp) { break }
+  }
+}
+if (-not $nodeBin) {
+  [Console]::Error.WriteLine('Error: Node binary not found (looked in AGENT_BOARD_NODE and on PATH); set AGENT_BOARD_NODE to override')
+  exit 1
+}
+if (-not $zcodeApp) {
+  [Console]::Error.WriteLine('Error: ZCode desktop app not found (looked in AGENT_BOARD_ZCODE_APP, %LOCALAPPDATA%\\Programs\\ZCode and %ProgramFiles%\\ZCode); set AGENT_BOARD_ZCODE_APP to override')
+  exit 1
+}
+$zcodeCjs = Join-Path $zcodeApp 'resources\\glm\\zcode.cjs'
+$providerFile = Join-Path $zcodeApp 'resources\\config\\provider\\zcode-builtin.json'
+# macOS 版在这里给入口文件和提供方模板目录建软链接；Windows 上不建（需要管理员权限）。zcode.cjs 是按入口文件的真实路径去找
+# 内置提供方模板的，在安装目录里找不到，所以启动前用环境变量直接指定应用包内置模板的路径。用户自己的提供方配置由 ZCode
+# 自己读取，本脚本不读也不传。
+if (-not $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE -and (Test-Path -LiteralPath $providerFile -PathType Leaf)) {
+  $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = $providerFile
+}
+
+function Show-Usage {
+$usage = @'
+Usage:
+  zcode-dispatch.ps1 exec [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 resume (--session ID | --last) [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 list-sessions [KEYWORD] [LIMIT]
+
+PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
+'@
+  Write-Output $usage
+}
+
+# 提示词为 - 时从标准输入读全部内容（按 UTF-8 解码，不随控制台代码页变化）；标准输入是终端说明没给提示词
+function Read-Prompt([string]$promptArg) {
+  if (-not $promptArg -or $promptArg -eq '-') {
+    if (-not [Console]::IsInputRedirected) {
+      [Console]::Error.WriteLine('Error: Prompt required via argument or stdin.')
+      exit 1
+    }
+    $reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
+  }
+  return $promptArg
+}
+
+function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
+  $cwd = (Get-Location).Path
+  # 无头 --prompt 模式没有交互式权限客户端：--write 要真正能改文件得用 yolo（build 档会被写确认拦住）；只读分析保持 plan
+  $mode = 'plan'
+  $maxTurns = ''
+  $outFile = ''
+  $sessionId = ''
+  $useLast = $false
+  $promptArg = ''
+  while ($rest.Count -gt 0) {
+    switch ([string]$rest[0]) {
+      '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--write' { $mode = 'yolo'; $rest = @($rest | Select-Object -Skip 1) }
+      '--mode' { $mode = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--max-turns' { $maxTurns = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--out' { $outFile = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--session' { $sessionId = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--last' { $useLast = $true; $rest = @($rest | Select-Object -Skip 1) }
+      '-h' { Show-Usage; exit 0 }
+      '--help' { Show-Usage; exit 0 }
+      default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
+    }
+  }
+  $resumeArgs = @()
+  if ($subcmd -eq 'resume') {
+    if ($useLast) { $resumeArgs = @('--continue') }
+    elseif ($sessionId) { $resumeArgs = @('--resume', $sessionId) }
+    else {
+      [Console]::Error.WriteLine('Error: resume requires --session ID or --last')
+      exit 1
+    }
+  }
+  $promptText = Read-Prompt $promptArg
+  # Windows 的命令行有长度上限（约 32K 字符），提示词是经参数传给 zcode.cjs 的：过长时给出明确的报错，而不是启动失败
+  if ($promptText.Length -gt 30000) {
+    [Console]::Error.WriteLine('Error: prompt is too long for a Windows command line (over 30000 characters); put the details in a file and reference it instead')
+    exit 1
+  }
+  $zcodeArgs = @($zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--locale', 'zh-CN', '--no-color')
+  if ($maxTurns) { $zcodeArgs += @('--max-turns', $maxTurns) }
+  $zcodeArgs += $resumeArgs
+  $zcodeArgs += @('--prompt', $promptText)
+  if ($outFile) {
+    $outDir = Split-Path -Parent $outFile
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    # 与 bash 版的 tee 一样：标准输出既打印又写进 --out 指定的文件（UTF-8、无 BOM、LF 换行），标准错误不进文件
+    $captured = $null
+    & $nodeBin @zcodeArgs | Tee-Object -Variable captured
+    $code = $LASTEXITCODE
+    $lines = @()
+    if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
+    $text = ''
+    if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
+    [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
+    exit $code
+  }
+  & $nodeBin @zcodeArgs
+  exit $LASTEXITCODE
+}
+
+if ($args.Count -lt 1) { Show-Usage; exit 1 }
+$subcmd = [string]$args[0]
+$rest = @($args | Select-Object -Skip 1)
+
+switch ($subcmd) {
+  'exec' { Invoke-Zcode 'exec' $rest }
+  'resume' { Invoke-Zcode 'resume' $rest }
+
+  'list-sessions' {
+    $keyword = ''
+    if ($rest.Count -ge 1) { $keyword = [string]$rest[0] }
+    $limit = 20
+    if ($rest.Count -ge 2) { $limit = [int][string]$rest[1] }
+    $env:ZCODE_LIST_KW = $keyword.ToLower()
+    $env:ZCODE_LIST_LIMIT = [string]$limit
+    # 查询与 bash 版相同，只是换成 Node 来做（zcode.cjs 本来就要用它运行），不依赖 python3。脚本经标准输入传给 node，避开命令行转义。
+    # 只读：WAL 有内容时走 WAL 感知的只读连接，WAL 为空时用 immutable=1，保证不在 ~/.zcode/v2 下生成任何旁路文件。
+    $query = @'
+const os = require('node:os');
+const path = require('node:path');
+const fs = require('node:fs');
+let DatabaseSync;
+try { DatabaseSync = require('node:sqlite').DatabaseSync; } catch { console.error('list-sessions needs Node 22.13 or newer (node:sqlite)'); process.exit(1); }
+const kw = (process.env.ZCODE_LIST_KW || '').toLowerCase();
+const limit = Number(process.env.ZCODE_LIST_LIMIT) || 20;
+const db = path.join(os.homedir(), '.zcode', 'v2', 'tasks-index.sqlite');
+if (!fs.existsSync(db)) { console.log('No tasks-index.sqlite found.'); process.exit(0); }
+const wal = db + '-wal';
+const hasWal = fs.existsSync(wal) && fs.statSync(wal).size > 0;
+const target = hasWal ? db : 'file:' + encodeURI(db).replace(/[?#]/g, (c) => '%' + c.charCodeAt(0).toString(16).toUpperCase()) + '?immutable=1';
+const conn = new DatabaseSync(target, { readOnly: true });
+let rows = [];
+try {
+  rows = conn.prepare('SELECT task_id, task_status, title, workspace_path, updated_at FROM tasks ORDER BY updated_at DESC LIMIT ?').all(limit * 3);
+} finally { conn.close(); }
+let shown = 0;
+for (const row of rows) {
+  const id = row.task_id, status = row.task_status, title = row.title || '', ws = row.workspace_path || '';
+  const text = (String(id) + ' ' + title + ' ' + ws).toLowerCase();
+  if (kw && !text.includes(kw)) continue;
+  console.log([String(row.updated_at).slice(0, 19), status || '-', id, title || '(untitled)', ws || '-'].join(' | '));
+  if (++shown >= limit) break;
+}
+'@
+    ($query + [Environment]::NewLine) | & $nodeBin --no-warnings -
+    $code = $LASTEXITCODE
+    Remove-Item Env:ZCODE_LIST_KW, Env:ZCODE_LIST_LIMIT -ErrorAction SilentlyContinue
+    exit $code
+  }
+
+  '-h' { Show-Usage }
+  '--help' { Show-Usage }
+  default {
+    [Console]::Error.WriteLine("Error: unknown subcommand '$subcmd'")
+    Show-Usage
+    exit 1
+  }
+}
+`;
+}
+
 function buildPackages(memoryDir) {
   return [
     {
@@ -717,6 +1228,8 @@ function buildPackages(memoryDir) {
       files: [
         { rel: 'skills/delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir) },
         { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexDispatchSh(memoryDir) },
+        // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
+        { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexDispatchPs1(memoryDir), platform: 'win32' },
       ],
     },
     {
@@ -727,6 +1240,7 @@ function buildPackages(memoryDir) {
       files: [
         { rel: 'skills/delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir) },
         { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeDispatchSh() },
+        { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeDispatchPs1(), platform: 'win32' },
       ],
     },
   ];
@@ -735,9 +1249,13 @@ function buildPackages(memoryDir) {
 /**
  * dispatchModels：用户保存的派发偏好（{ codex: [模型…], zcode: […] }），安装或保存后镜像进对应的派发技能包。
  * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到插件根 dispatch-plan.json。
+ * platform：运行看板的平台（process.platform）。带 platform 标记的模板文件（Windows 的 .ps1 派发脚本）只在对应的平台上安装、
+ * 也只计入对应平台的技能包状态，其它平台上的安装结果与没有这些文件时完全一样。
  */
-export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}) }) {
+export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), platform = process.platform }) {
   const pluginDir = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory');
+  const appliesHere = (fileSpec) => fileSpec.platform == null || fileSpec.platform === platform;
+  const filesOf = (pkg) => pkg.files.filter(appliesHere);
 
   function resolvePluginTarget(rel) {
     const cleaned = path.posix.normalize(rel);
@@ -751,7 +1269,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     return target;
   }
 
-  /** 与生成的派发脚本同一套查找规则（locate.mjs）：环境变量指定的优先，其次应用包内置，最后 PATH 上的同名命令。 */
+  /** 与生成的派发脚本同一套查找规则（locate.mjs）：环境变量指定的优先，其次应用包内置，然后 PATH 上的同名命令；Windows 上 Codex 在 PATH 之后补查常见安装位置。 */
   function inspectDependencies() {
     const codex = locateCodexCli({ home });
     const zcode = locateZcodeCli({ home });
@@ -763,12 +1281,12 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     };
   }
 
-  /** 一个技能包的状态：broken 有文件读不了 / up-to-date 与模板一致 / custom 文件齐全但被改过 / partial 装了一部分 / missing。 */
+  /** 一个技能包的状态：broken 有文件读不了 / up-to-date 与模板一致 / custom 文件齐全但被改过 / partial 装了一部分 / missing。只看当前平台的文件。 */
   function packageStatus(pkg) {
     let existing = 0;
     let matching = 0;
     let broken = false;
-    const files = pkg.files.map((fileSpec) => {
+    const files = filesOf(pkg).map((fileSpec) => {
       const target = resolvePluginTarget(fileSpec.rel);
       const res = readSafeText(target);
       if (res.state === 'ok') {
@@ -781,10 +1299,10 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     });
     let status = 'missing';
     if (broken) status = 'broken';
-    else if (matching === pkg.files.length) status = 'up-to-date';
-    else if (existing === pkg.files.length) status = 'custom';
+    else if (matching === files.length) status = 'up-to-date';
+    else if (existing === files.length) status = 'custom';
     else if (existing > 0) status = 'partial';
-    return { status, installedFiles: existing, totalFiles: pkg.files.length, files };
+    return { status, installedFiles: existing, totalFiles: files.length, files };
   }
 
   /**
@@ -792,7 +1310,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
    * 只看「任一文件提到过」不够——技能说明是新版、派发脚本还是旧版时，脚本照样不读偏好。
    */
   function usesPreference(pkg) {
-    const aware = pkg.files.filter((fileSpec) => fileSpec.content.includes('dispatch-models.json'));
+    const aware = filesOf(pkg).filter((fileSpec) => fileSpec.content.includes('dispatch-models.json'));
     return aware.length > 0 && aware.every((fileSpec) => {
       const res = readSafeText(resolvePluginTarget(fileSpec.rel));
       return res.state === 'ok' && res.text === fileSpec.content;
@@ -902,9 +1420,9 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     return { ...base, outcome: 'created', message: `已把派发偏好写进派发技能包${effect}` };
   }
 
-  /** 已安装的技能文件会不会参考插件根的分工路由：模板里提到 dispatch-plan.json 的文件（共享规则、两个派发技能的说明、Codex 派发脚本）都已装成当前版本。 */
+  /** 已安装的技能文件会不会参考插件根的分工路由：模板里提到 dispatch-plan.json 的文件（共享规则、两个派发技能的说明、派发脚本）都已装成当前版本。 */
   function usesDispatchPlan(packages) {
-    const aware = packages.flatMap((pkg) => pkg.files.filter((fileSpec) => fileSpec.content.includes(PLAN_REL)));
+    const aware = packages.flatMap((pkg) => filesOf(pkg).filter((fileSpec) => fileSpec.content.includes(PLAN_REL)));
     return aware.length > 0 && aware.every((fileSpec) => {
       const res = readSafeText(resolvePluginTarget(fileSpec.rel));
       return res.state === 'ok' && res.text === fileSpec.content;
@@ -971,6 +1489,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     for (const pkg of buildPackages(memoryDir)) {
       if (!selectedIds.has(pkg.id)) continue;
       for (const fileSpec of pkg.files) {
+        if (!appliesHere(fileSpec)) continue;
         const res = writeManagedFile(fileSpec.rel, fileSpec.content, fileSpec.mode, Boolean(overwrite));
         results.push({ action: 'install-skills', item: pkg.id, ...res });
       }

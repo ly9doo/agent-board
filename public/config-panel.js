@@ -40,7 +40,7 @@
     unreadable: { label: '无法读取', tone: 'error' },
     refused: { label: '不改动', tone: 'idle' },
   };
-  const CLI_SOURCE = { env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', home: '用户目录' };
+  const CLI_SOURCE = { env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', installed: '常见安装位置', home: '用户目录' };
   const OUTCOME = { created: '已新建', updated: '已更新', unchanged: '无需改动', skipped: '已跳过', failed: '未写入' };
   const OUTCOME_TONE = { created: 'ok', updated: 'ok', unchanged: '', skipped: 'warn', failed: 'error' };
   const SOURCE = { recentProjects: '最近项目', session: '最近会话', tasks: '任务索引', manual: '手动添加' };
@@ -335,6 +335,9 @@
     else rows.push(['命令行', '不提供', 'off']);
     rows.push(['历史记录', agent.usedBefore ? '有会话记录' : '没有', agent.usedBefore ? 'ok' : 'off']);
     card.append(factList(rows), note(scanRole(agent)));
+    // 装了但找不到命令行：怎么让它能被找到（按这台机器的平台，写明装在哪、用哪个环境变量指定）
+    const cliHint = wizardOf()?.cliHints?.[agent.key];
+    if (cliHint) card.append(note(cliHint, 'idle'));
     return card;
   }
 
@@ -582,7 +585,9 @@
     });
     wrap.append(label, select);
     if (!row.canChangeAgent) {
-      wrap.append(text('p', 'cfg__select-help', wizardOf()?.planFor ? '当前主 Agent 无派发技能，由它自己执行；仍可调配它用的模型' : '还没选主 Agent：先到「2. 选择主 Agent」里选好，再回来调配'));
+      // 说明按真实原因写：主 Agent 本身没有派发技能、没有可派发的对象，还是还没选主 Agent
+      const wizard = wizardOf();
+      wrap.append(text('p', 'cfg__select-help', wizard?.dispatchBlocked?.text ?? (wizard?.planFor ? '当前主 Agent 不能派发任务，由它自己执行；仍可调配它用的模型' : '还没选主 Agent：先到「2. 选择主 Agent」里选好，再回来调配')));
     }
     return wrap;
   }
@@ -1310,7 +1315,13 @@
     const depRow = (label, dep) => [label, dep?.ready ? (CLI_SOURCE[dep.source] ?? '已找到') : '未找到', dep?.ready ? 'ok' : 'off'];
     section.append(factList([depRow('Codex 命令行', deps.codexCli), depRow('ZCode 命令行', deps.zcodeCli), depRow('Node', deps.nodeBin)]));
     if (![deps.codexCli?.ready, deps.zcodeCli?.ready, deps.nodeBin?.ready].every(Boolean)) {
-      section.append(note('没找到的依赖不影响安装，但用到它的派发技能运行时会报「找不到」。装好对应的 Agent，或用环境变量 CODEX_BIN / AGENT_BOARD_ZCODE_APP / AGENT_BOARD_NODE 指定位置后点「重新检测」。'));
+      // 每一项没找到的依赖都写明怎么让它能被找到：Codex / ZCode 用向导按平台给出的提示，Node 用固定的说明
+      const hints = wizardOf()?.cliHints ?? {};
+      const missing = [];
+      if (!deps.codexCli?.ready) missing.push(hints.codex ?? 'Codex 命令行：安装 Codex CLI，或用环境变量 CODEX_BIN 指定位置');
+      if (!deps.zcodeCli?.ready) missing.push(hints.zcode ?? 'ZCode 命令行：安装 ZCode 桌面版，或用环境变量 AGENT_BOARD_ZCODE_APP 指定位置');
+      if (!deps.nodeBin?.ready) missing.push('Node：把 node（v22.13 及以上）装到 PATH 上的目录，或用环境变量 AGENT_BOARD_NODE 指定；设置后重启看板');
+      section.append(note(`没找到的依赖不影响安装，但用到它的派发技能运行时会报「找不到」。${missing.join('；')}。都改好后点「重新检测」。`));
     }
 
     const list = el('div', 'cfg__projects');
