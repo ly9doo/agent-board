@@ -121,7 +121,9 @@ test('路径白名单：拒绝相对路径、..、主目录外、敏感目录', 
   assert.equal(policy.resolveProjectDir(path.join(home, 'plain')).ok, false, '没有项目标志的目录必须来自可信列表');
   assert.equal(policy.resolveProjectDir(path.join(home, 'plain'), true).ok, true);
   assert.equal(policy.resolveProjectDir(path.join(home, 'proj', '.git')).ok, false);
-  fs.symlinkSync('/etc', path.join(home, 'link'));
+  // 符号链接指到主目录外。Windows 上建符号链接需要管理员权限或开发者模式，改用不需要权限的目录联接（junction）：lstat 同样把它认成符号链接
+  if (process.platform === 'win32') fs.symlinkSync(tempDir('agent-board-outside-'), path.join(home, 'link'), 'junction');
+  else fs.symlinkSync('/etc', path.join(home, 'link'));
   assert.equal(policy.resolveProjectDir(path.join(home, 'link', 'private')).ok, false, '符号链接指到主目录外');
   assert.equal(policy.resolveMemoryDir(path.join(home, 'link', 'newdir')).ok, false);
 });
