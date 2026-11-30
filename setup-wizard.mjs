@@ -769,5 +769,17 @@ export function createSetupWizard({
     };
   }
 
-  return { inspect, scanAgents, recommendPrimary, collectModels };
+  /**
+   * 当前主 Agent 下四步的实际分工（与「3. 模型与分工」面板显示的一致，含默认推荐），镜像进分工路由文件的 effective，
+   * 主 Agent 开始任务前据此决定自己做还是派发。没选主 Agent 时为 null。只算路由，不带面板上的说明文字。
+   */
+  function effectivePlan() {
+    const primary = memoryConfig.primaryAgent();
+    if (!primary) return null;
+    const models = collectModels();
+    const plan = recommend(models, primary, scanAgents(), buildCatalog(models), dispatchModels(), dispatchPlan());
+    return Object.fromEntries(plan.dispatch.map((row) => [row.id, { agent: row.agentKey, model: row.model ?? null, effort: row.effort ?? null, customized: Boolean(row.customized) }]));
+  }
+
+  return { inspect, scanAgents, recommendPrimary, collectModels, effectivePlan };
 }

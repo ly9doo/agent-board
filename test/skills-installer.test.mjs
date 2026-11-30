@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { createSkillsInstaller, dispatchPreferenceJson } from '../skills-installer.mjs';
+import { createSkillsInstaller, dispatchPreferenceJson, dispatchPlanJson } from '../skills-installer.mjs';
 import { createMemoryConfig } from '../memory-config.mjs';
 
 const PREF_REL = Object.freeze({
@@ -708,6 +708,75 @@ test('skills-installer: 分工路由在 Codex / ZCode 技能目录里跟着每�
 // 假 codex / 假 node：回显收到的参数与环境标记，再回显标准输入；不启动任何真的 Agent
 const echoStub = '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\nprintf \'ENV:%s:%s\\n\' "${AGENT_BOARD_DISPATCHED:-}" "${AGENT_BOARD_DISPATCH_DEPTH:-}"\nprintf \'STDIN<<\'; cat; printf \'>>\\n\'\n';
 const PREAMBLE_HEAD = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者';
+
+test('skills-installer: dispatchPlanJson 不传 effective 时与旧版一致；传了才多出 effective（四步实际分工）与 effectiveNote', () => {
+  const legacy = JSON.parse(dispatchPlanJson('codex', {}));
+  assert.deepEqual(Object.keys(legacy), ['maintainedBy', 'primaryAgent', 'orchestrate', 'tasks', 'note']);
+  const withPlan = JSON.parse(dispatchPlanJson('codex', {}, { implement: { agent: 'zcode', model: 'glm-5.4', effort: '', customized: false } }));
+  assert.deepEqual(Object.keys(withPlan), ['maintainedBy', 'primaryAgent', 'orchestrate', 'tasks', 'effective', 'effectiveNote', 'note']);
+  assert.deepEqual(withPlan.effective, { orchestrate: null, implement: { agent: 'zcode', model: 'glm-5.4', effort: '', customized: false }, debug: null, review: null });
+  assert.match(withPlan.effectiveNote, /primaryAgent 是你、且环境里没有 AGENT_BOARD_DISPATCHED 时，你就是主 Agent/);
+});
+
+test('skills-installer: 分工路由文件带上四步实际分工（effective，含默认推荐）——三处镜像一致、变了才更新；来源算不出来时照写、只是不带 effective', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    let effective = {
+      orchestrate: { agent: 'codex', model: 'gpt-6.2-sol', effort: null, customized: false },
+      implement: { agent: 'zcode', model: 'glm-5.3', effort: null, customized: false },
+      debug: { agent: 'zcode', model: 'glm-5.4', effort: null, customized: false },
+      review: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high', customized: true },
+    };
+    const saved = { review: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } };
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'codex', dispatchPlan: () => saved, effectivePlan: () => effective });
+    installer.install({ items: ['delegate-to-codex', 'delegate-to-zcode'], memoryDir });
+    const planFiles = () => [
+      path.join(installer.pluginDir(), 'dispatch-plan.json'),
+      ...['codex', 'zcode'].map((agent) => path.join(installer.agentsDir(), `delegate-to-${agent}`, 'scripts', 'dispatch-plan.json')),
+    ];
+    const read = (file) => JSON.parse(fs.readFileSync(file, 'utf8'));
+    assert.deepEqual(planFiles().map((file) => read(file).effective), [effective, effective, effective], '插件根与两个技能包里各一份，内容一致');
+    // tasks 仍是只含手动调配过的条目：派发脚本照旧按它取模型与推理强度，默认推荐不强行传给命令行
+    assert.deepEqual(read(planFiles()[0]).tasks, { implement: null, debug: null, review: saved.review });
+    // 实际分工变了（默认推荐随日志变化等）：三处一起更新；没变不写
+    effective = { ...effective, debug: { ...effective.debug, model: 'glm-5.3' } };
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir).map((res) => res.outcome), ['updated', 'updated', 'updated']);
+    assert.deepEqual(installer.writeDispatchPlans(memoryDir).map((res) => res.outcome), ['unchanged', 'unchanged', 'unchanged']);
+    assert.equal(read(planFiles()[2]).effective.debug.model, 'glm-5.3');
+    // 向导抛错：路由文件照写（主 Agent 与手动调配仍在），只是不带 effective
+    const noPlan = createSkillsInstaller({ home, primaryAgent: () => 'codex', dispatchPlan: () => saved, effectivePlan: () => { throw new Error('读日志失败'); } });
+    assert.deepEqual(noPlan.writeDispatchPlans(memoryDir).map((res) => res.outcome), ['updated', 'updated', 'updated']);
+    assert.deepEqual(planFiles().map((file) => 'effective' in read(file)), [false, false, false]);
+    assert.equal(read(planFiles()[0]).primaryAgent, 'codex');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('skills-installer: 两个派发技能的说明都写着「什么时候该用本技能」（按 effective 主动派，不用用户开口），description 也写明触发条件；Antigravity 的共享记忆规则同样指向 effective', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    createSkillsInstaller({ home }).install({ items: ['shared-memory-rule', 'delegate-to-codex', 'delegate-to-zcode'], memoryDir });
+    for (const base of [path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills'), path.join(home, '.agents', 'skills')]) {
+      for (const [agent, label] of [['codex', 'Codex'], ['zcode', 'ZCode']]) {
+        const md = fs.readFileSync(path.join(base, `delegate-to-${agent}`, 'SKILL.md'), 'utf8');
+        const description = md.split('\n')[2];
+        assert.match(description, new RegExp(`dispatch-plan\\.json 的 effective）把.*任务派给 ${label}、而你是主 Agent 时也使用`), `${base} delegate-to-${agent} 的 description`);
+        assert.match(md, /## 什么时候该用本技能（不用用户开口）/);
+        assert.match(md, new RegExp('`effective` 里路由给 ' + label + ' 的任务类型（`implement` 开发实现、`debug` 排查问题与解 bug、`review` 代码评审），用户没有另说时直接用本技能派给 ' + label));
+        assert.match(md, /用户当面指定了谁来做的（“你自己做”“让 .* 干”），听用户的/);
+        assert.match(md, /主 Agent 是 Agent Board「记忆配置 → 2\. 选择主 Agent」里选定的那一端（分工路由 `dispatch-plan\.json` 的 `primaryAgent`）/);
+      }
+    }
+    const rule = fs.readFileSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'), 'utf8');
+    assert.match(rule, /`effective` 是四步的实际执行者（含默认推荐），路由给其它 Agent 的任务用派发技能派出去，路由给自己的自己做，用户当面指定了谁来做的听用户的/);
+    assert.equal(rule.includes('没写的任务按主 Agent 当场的判断'), false, '不再把没调配的任务一律留给主 Agent 当场判断');
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('skills-installer: 防循环派发——被派发出来的会话里再调用 Codex 派发脚本会被拒绝；正常派发时带上环境标记与任务前言，脚本同目录的分工路由生效', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
   const home = makeTempHome();

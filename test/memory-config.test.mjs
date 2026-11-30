@@ -51,6 +51,56 @@ test('renderConventionBlock 以标记包裹，并引用记忆目录', () => {
   assert.match(renderMemoryIndex(DIR, ['portal']), /\[projects\/portal\.md\]\(projects\/portal\.md\)/);
 });
 
+test('托管块里写着「按分工路由派活」——Codex / ZCode / Claude 当主 Agent 时靠这一条常驻指令去读 dispatch-plan.json 的 effective 再决定派不派', () => {
+  const block = renderConventionBlock(DIR);
+  assert.match(block, /\*\*按分工路由派活\*\*/);
+  assert.match(block, /\.agents\/skills\/delegate-to-zcode\/scripts\/dispatch-plan\.json/);
+  assert.match(block, /\.agents\/skills\/delegate-to-codex\/scripts\/dispatch-plan\.json/);
+  assert.match(block, /插件根目录的 `dispatch-plan\.json`/);
+  assert.match(block, /`primaryAgent` 是你、且环境变量里没有 `AGENT_BOARD_DISPATCHED` 时，你就是主 Agent/);
+  assert.match(block, /用对应派发技能派出去，只派一层；路由给自己的自己做；用户当面指定了谁来做的听用户的/);
+  // 各端写入的是同一段约定：Codex 与 ZCode 拿到的指令一样
+  const home = sandbox();
+  const { config } = setup(home);
+  config.apply({ action: 'write-global', target: 'codex' });
+  config.apply({ action: 'write-global', target: 'zcode' });
+  const blockOf = (file) => fs.readFileSync(file, 'utf8').split('\n').find((line) => line.includes('**按分工路由派活**'));
+  assert.equal(typeof blockOf(path.join(home, '.zcode', 'AGENTS.md')), 'string');
+  assert.equal(blockOf(path.join(home, '.zcode', 'AGENTS.md')), blockOf(path.join(home, '.codex', 'AGENTS.md')));
+});
+
+test('setEffectivePlanProvider：镜像分工路由时带上四步实际分工（effective）；向导算不出来时沿用上一次的，换主 Agent 后作废', () => {
+  const home = sandbox();
+  const { config } = setup(home);
+  config.apply({ action: 'install-skills', items: ['delegate-to-codex', 'delegate-to-zcode'] });
+  let plan = { implement: { agent: 'zcode', model: 'glm-5.3', effort: null, customized: false }, debug: { agent: 'zcode', model: 'glm-5.4', effort: '', customized: true } };
+  let broken = false;
+  config.setEffectivePlanProvider(() => { if (broken) throw new Error('读日志失败'); return plan; });
+  const planFiles = () => [
+    path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'dispatch-plan.json'),
+    ...['codex', 'zcode'].map((agent) => path.join(home, '.agents', 'skills', `delegate-to-${agent}`, 'scripts', 'dispatch-plan.json')),
+  ];
+  assert.deepEqual(planFiles().map(exists), [false, false, false], '没选主 Agent 时不凭空建路由文件');
+  const results = config.apply({ action: 'set-primary-agent', agent: 'codex' });
+  assert.ok(results.some((row) => row.rel === 'dispatch-plan.json' && row.outcome === 'created'));
+  const effective = { orchestrate: null, implement: { agent: 'zcode', model: 'glm-5.3', effort: null, customized: false }, debug: { agent: 'zcode', model: 'glm-5.4', effort: null, customized: true }, review: null };
+  assert.deepEqual(planFiles().map((file) => JSON.parse(fs.readFileSync(file, 'utf8')).effective), [effective, effective, effective], '三处镜像都带四步实际分工');
+  assert.deepEqual(JSON.parse(fs.readFileSync(planFiles()[0], 'utf8')).tasks, { implement: null, debug: null, review: null }, 'tasks 仍只含手动调配过的，派发脚本照旧');
+  // 向导这次算不出来：沿用上一次的结果，文件不动
+  broken = true;
+  assert.deepEqual(config.writeDispatchPlans().map((row) => row.outcome), ['unchanged', 'unchanged', 'unchanged']);
+  // 实际分工变了（例如默认推荐随日志变化）：定时刷新时三处一起更新
+  broken = false;
+  plan = { ...plan, debug: { ...plan.debug, customized: false } };
+  assert.deepEqual(config.writeDispatchPlans().map((row) => row.outcome), ['updated', 'updated', 'updated']);
+  assert.equal(JSON.parse(fs.readFileSync(planFiles()[1], 'utf8')).effective.debug.customized, false);
+  // 换了主 Agent：上一次的实际分工作废，向导又算不出来时先不带 effective
+  broken = true;
+  config.apply({ action: 'set-primary-agent', agent: 'zcode' });
+  assert.equal(JSON.parse(fs.readFileSync(planFiles()[0], 'utf8')).primaryAgent, 'zcode');
+  assert.equal('effective' in JSON.parse(fs.readFileSync(planFiles()[0], 'utf8')), false);
+});
+
 test('inspectInstruction：缺失 / 手工 / 托管且最新 / 托管但过期 / 损坏', () => {
   assert.equal(inspectInstruction('', DIR).state, 'absent');
   assert.equal(inspectInstruction('# 规则\n', DIR).state, 'absent');
