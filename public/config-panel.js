@@ -61,7 +61,7 @@
   const AGENT_EFFECT = {
     antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切。',
     codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置。',
-    zcode: '写入分工配置供主 Agent 参考；因 ZCode 命令行无 --model 参数，实际模型由 ZCode 桌面端默认设置决定。',
+    zcode: '派发脚本会按这里的模型与推理强度给被派发的 ZCode 会话指定（走 ZCode 自带的应用协议）；协议不可用或这个模型在 ZCode 里不可选时，沿用 ZCode 自己的默认模型。',
   };
   const AGENT_KEYS = Object.keys(AGENT_META);
 

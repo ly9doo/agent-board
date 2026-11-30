@@ -42,7 +42,7 @@ import { createSetupWizard } from './setup-wizard.mjs';
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.6.3';
+const VERSION = '1.6.4';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -92,7 +92,7 @@ const LOG_DIR = process.platform === 'darwin' ? path.join(HOME, 'Library', 'Logs
 
 // ---- 代码指纹：启动后文件有改动时，前端提示重启服务 / 刷新页面 ----------------------
 const CODE_FILES = [
-  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs']],
+  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs']],
   ['assets', ['public/index.html', 'public/app.js', 'public/style.css', 'public/config-panel.js']],
 ];
 function fingerprintOf(files) {
@@ -742,6 +742,15 @@ function phaseField(phase, nowMs, aliveMs = phase?.sinceMs) {
   return { ...phase, aliveMs, level };
 }
 
+/** 日志记录里的模型：有的记成字符串，有的记成 { modelId, providerId }（2026-11-30 实测 ZCode 0.18 是后者）；只取模型名。 */
+function zcodeModelName(...values) {
+  for (const value of values) {
+    if (typeof value === 'string' && value.trim()) return clip(collapseWs(value), 80);
+    if (value && typeof value === 'object' && typeof value.modelId === 'string' && value.modelId.trim()) return clip(collapseWs(value.modelId), 80);
+  }
+  return '';
+}
+
 /**
  * 日志里含请求头、提示词、思考过程、回复正文和工具参数，解析后只保留下面的元数据，其余随原始对象一起丢弃。
  */
@@ -761,6 +770,8 @@ function zcodeRecordMeta(record) {
     source: typeof record.querySource === 'string' ? record.querySource : '',
     finish: typeof response?.finishReason === 'string' ? response.finishReason : '',
     turnId: typeof record.turnId === 'string' ? record.turnId : '',
+    // 这一次调用实际用的模型：派发出去的 CLI 会话不在任务索引里，卡片上的模型只能从这里来
+    model: zcodeModelName(record?.model, response?.modelId),
     // 日志超过 64MB 会被 ZCode 清空重写，新文件首条记录带此标记，同一轮接着往下写
     reset: Boolean(record.modelIOReset),
     tools,
@@ -776,7 +787,7 @@ const newZcodeTracker = (size) => ({ sig: null, startOffset: Math.max(0, size - 
 function startZcodeRun(tracker, meta) {
   let run = tracker.current;
   if (!run || run.closed) {
-    run = tracker.current = { turnId: '', sinceMs: 0, lastAt: 0, lastSource: '', lastFinish: '', lastTools: [], lastDurationMs: null, calls: 0, toolCalls: 0, compactions: 0, outputTokens: 0, contextTokens: 0, closed: false, partial: !(tracker.sawClose || tracker.startOffset === 0) };
+    run = tracker.current = { turnId: '', sinceMs: 0, lastAt: 0, lastSource: '', lastFinish: '', lastTools: [], lastDurationMs: null, model: '', calls: 0, toolCalls: 0, compactions: 0, outputTokens: 0, contextTokens: 0, closed: false, partial: !(tracker.sawClose || tracker.startOffset === 0) };
     tracker.sawClose = false;
   }
   if (!run.sinceMs) {
@@ -812,6 +823,8 @@ function applyZcodeRecord(tracker, meta) {
   run.lastFinish = meta.finish;
   run.lastTools = meta.tools;
   run.lastDurationMs = meta.durationMs;
+  // 一轮里换过模型时，卡片上显示最近一次调用用的
+  if (meta.model) run.model = meta.model;
   // 模型只要还在请求工具，这一轮就没完；其余完成原因都算结束
   run.closed = meta.finish !== 'tool-calls';
   if (run.closed) tracker.sawClose = true;

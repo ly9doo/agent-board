@@ -504,7 +504,8 @@ test('向导：四步结构——orchestrate 不能换执行 Agent 但可选模�
   // 默认推荐给recommended（谁执行、用什么模型、依据）；效果说明按端如实写
   assert.deepEqual([rows.implement.recommended.agentKey, rows.implement.recommended.model, rows.implement.agentKey, rows.implement.model], ['zcode', 'glm-x-fast', 'zcode', 'glm-x-fast']);
   assert.deepEqual(Object.keys(rows.implement.recommended), ['agentKey', 'agent', 'model', 'effort', 'why']);
-  assert.match(rows.implement.effect, /ZCode 桌面端默认设置决定/);
+  // ZCode 作为执行端时脚本会按路由给会话指定模型（走 ZCode 自带的应用协议），不再是只能参考
+  assert.match(rows.implement.effect, /按这里的模型与推理强度给被派发的 ZCode 会话指定/);
   assert.match(rows.review.effect, /-m <模型>/);
   assert.match(rows.implement.recommended.why, /命令行可用/);
   // 各端都可被选作执行 Agent（主 Agent 自己 + 两个命令行目标）
