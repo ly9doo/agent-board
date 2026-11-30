@@ -5,7 +5,16 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.3';
+const PLUGIN_VERSION = '1.6.4';
+
+/**
+ * ZCode 派发助手的源码：随看板一起打包的 zcode-protocol-dispatch.mjs，安装时原样复制进 delegate-to-zcode 技能包的 scripts/ 下。
+ * ZCode 命令行没有指定模型的参数，派发脚本要按分工路由给会话指定模型时靠它走 ZCode 的 app-server 协议。
+ * 读不到（极旧的打包漏了这个文件）时技能包里就不带助手，脚本会提示并按 ZCode 默认模型派发。
+ */
+const HELPER_NAME = 'zcode-dispatch.mjs';
+let HELPER_SOURCE = '';
+try { HELPER_SOURCE = fs.readFileSync(new URL('./zcode-protocol-dispatch.mjs', import.meta.url), 'utf8'); } catch { /* 见上 */ }
 
 export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
@@ -175,7 +184,7 @@ trigger: always_on
    - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护）：\`effective\` 是四步的实际执行者（含默认推荐），路由给其它 Agent 的任务用派发技能派出去，路由给自己的自己做，用户当面指定了谁来做的听用户的；
    - 主 Agent 自己做理解需求、拆分任务与验收时，建议用同一路由里 \`orchestrate\` 记的模型与推理强度（在 Agent Board「记忆配置 → 3. 模型与分工」第 1 步配置；只是建议，模型在你自己的界面里切换）；
    - 派发给 Codex 执行、续跑或评审时，使用 \`delegate-to-codex\` 技能，并带 \`--task <implement|debug|review>\`；
-   - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能；
+   - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能，并带 \`--task <implement|debug|review>\`（脚本据此按路由给会话指定模型）；
    - **只有主 Agent 发起派发，且只派一层**：被派发出去的会话只是执行者，它们的环境里带着 \`AGENT_BOARD_DISPATCHED\`，不得再派发（派发脚本会直接拒绝）。你自己就是被派发来的执行者时，请自己完成任务。
 `;
 }
@@ -217,7 +226,7 @@ function dispatchRuleMd(selfAgent) {
   return `## 什么时候该用本技能（不用用户开口）
 
 - 先看分工路由 \`dispatch-plan.json\`（脚本同目录，没有再看 Antigravity 插件根）里的 \`primaryAgent\` 与 \`effective\`：\`primaryAgent\` 是你、且环境里没有 \`AGENT_BOARD_DISPATCHED\` 时，你就是主 Agent。
-- \`effective\` 里路由给 ${selfAgent} 的任务类型（\`implement\` 开发实现、\`debug\` 排查问题与解 bug、\`review\` 代码评审），用户没有另说时直接用本技能派给 ${selfAgent}，不要自己做完再汇报；路由给自己的任务自己做，要派给另一端的用另一个派发技能。
+- \`effective\` 里路由给 ${selfAgent} 的任务类型（\`implement\` 开发实现、\`debug\` 排查问题与解 bug、\`review\` 代码评审），用户没有另说时直接用本技能派给 ${selfAgent}，不要自己做完再汇报；派发时带上 \`--task <implement|debug|review>\`，脚本会按路由给会话指定模型。路由给自己的任务自己做，要派给另一端的用另一个派发技能。
 - 用户当面指定了谁来做的（“你自己做”“让 ${selfAgent} 干”），听用户的；只是追问已派发任务的结论、或改一句话这类小事，自己回也行。
 
 ## 谁可以派发（强制）
@@ -252,7 +261,7 @@ ${dispatchRuleMd('Codex')}## 安全与边界红线（强制）
 
 ## 用哪个模型与推理强度
 
-- 派发时带 \`--task <implement|debug|review>\`：脚本按分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）里对应任务的路由（\`tasks\` 里 \`agent\` 为 \`codex\` 的条目）选模型与推理强度——模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
+- 派发时带 \`--task <implement|debug|review>\`：脚本按分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）里对应任务的路由选模型与推理强度（\`tasks\` 里手动调配过的条目优先，没有就看 \`effective\` 里的默认推荐；两者都要求这一任务派给了 Codex）——模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
 - 临时换模型 / 档位：加 \`--model <模型名>\` 或 \`--effort <档位>\`（也可设环境变量 \`CODEX_DISPATCH_MODEL\` / \`CODEX_DISPATCH_EFFORT\`）。取值优先级：命令行 > 环境变量 > \`dispatch-plan.json\` 的任务路由 > 同目录旧版 \`dispatch-models.json\`（\`models\` 的第一个）> Codex 自身默认。
 - 路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配并保存后写入，不要手工改这些文件。
 
@@ -309,8 +318,8 @@ PY
 fi
 
 # 从插件根的 dispatch-plan.json 里取某个任务的 model / effort（第三行 hit 表示该任务确实派给了 codex：
-# 此时空的 model / effort 是明确配置的「不指定」，不再回落旧版偏好）。没给 --task、文件缺失、解析失败
-# 或任务没派给 codex 时输出为空（回落到后面的旧版偏好与 Codex 默认）。
+# 此时空的 model / effort 是明确配置的「不指定」，不再回落旧版偏好）。tasks 只记手动调配过的条目，没有时看 effective
+# （四步实际分工，含默认推荐）。没给 --task、文件缺失、解析失败或任务没派给 codex 时输出为空（回落到后面的旧版偏好与 Codex 默认）。
 plan_pick() {
   local task="\${1:-}"
   [[ -n "$task" && -f "$PLAN_FILE" ]] || return 0
@@ -318,7 +327,8 @@ plan_pick() {
 import json, sys
 try:
     data = json.load(open(sys.argv[1])) or {}
-    task = (data.get("tasks") or {}).get(sys.argv[2]) or {}
+    name = sys.argv[2]
+    task = ((data.get("tasks") or {}).get(name)) or ((data.get("effective") or {}).get(name)) or {}
     if task.get("agent") == "codex":
         print(task.get("model") or "")
         print(task.get("effort") or "")
@@ -688,12 +698,14 @@ if ($pref) {
 }
 
 # 从插件根的 dispatch-plan.json 里取某个任务的 model / effort：任务确实派给了 codex 时返回一条记录（model、effort、hit），
-# 此时空的 model / effort 是明确配置的「不指定」，不再回落旧版偏好。没给 --task、文件缺失、解析失败或任务没派给 codex 时返回 $null。
+# 此时空的 model / effort 是明确配置的「不指定」，不再回落旧版偏好。tasks 只记手动调配过的条目，没有时看 effective（四步实际分工，
+# 含默认推荐）。没给 --task、文件缺失、解析失败或任务没派给 codex 时返回 $null。
 function Get-PlanPick([string]$task) {
   if (-not $task) { return $null }
   $plan = Read-JsonSafe $planFile
   if (-not $plan) { return $null }
   $entry = $plan.tasks.$task
+  if (-not $entry) { $entry = $plan.effective.$task }
   if ($entry -and $entry.agent -eq 'codex') {
     return [pscustomobject]@{ model = [string]$entry.model; effort = [string]$entry.effort; hit = $true }
   }
@@ -958,7 +970,7 @@ description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs�
 
 本机已安装 ZCode 桌面版内置 CLI，复用 \`~/.zcode\` 现有自建中转模型配置与历史会话：
 - **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node
-- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。装在${home.where}
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。同目录还有派发助手 \`zcode-dispatch.mjs\`（按路由指定模型时由脚本自动调用，用 Node 运行，两个平台同一份）。装在${home.where}
 
 ${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
 
@@ -968,20 +980,22 @@ ${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
 
 ## 用哪个模型
 
-- ZCode 的命令行没有指定模型的参数，派发时用的是 ZCode 自己的默认模型设置；本脚本不传模型参数。
-- 各任务派给哪端由分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）的 \`effective\` 决定（含默认推荐；\`tasks\` 里只记用户手动调配过的条目），路由里记录的模型只是给主 Agent 的参考：任务需要换模型时，提示用户在 ZCode 里切换默认模型，不要去改它的配置文件。路由由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配后写入，不要手工改。
-- 旧版按 Agent 勾选的派发偏好仍镜像在同目录 \`dispatch-models.json\`（\`models\` 的第一个是首选），与路由一起维护，同样只作参考。
+- **按 \`--task\` 走分工路由**：派发时带 \`--task <implement|debug|review>\`，脚本按分工路由 \`dispatch-plan.json\` 的 \`effective\` 里这个任务的路由，给被派发的会话指定模型与推理强度（就是主 Agent 在 Agent Board「3. 模型与分工」里看到的那个）。ZCode 命令行本身没有指定模型的参数，这一步由脚本同目录的派发助手 \`zcode-dispatch.mjs\` 走 ZCode 自带的应用协议完成；协议不可用、或路由里的模型在 ZCode 里不可选时，脚本会说明原因并改用 ZCode 自己的默认模型照常派发（任务只会在发出之前退回，不会跑两遍）。
+- 临时换模型 / 档位：加 \`--model <模型名>\` 或 \`--effort <档位>\`（也可设环境变量 \`ZCODE_DISPATCH_MODEL\` / \`ZCODE_DISPATCH_EFFORT\`）。路由里没写推理强度、或写的档位这个模型没有时，用这个模型的默认档位。
+- 模型名要和 ZCode 里可选的模型名一致（例如 \`glm-5.4\`，或带提供方的全名 \`new-provider/glm-5.4\`）；同一个名字在两个提供方下都有时，取当前默认模型所在的提供方，不会跨提供方猜。
+- \`resume --last\`（续跑最近一次会话）不能指定模型；要指定请用 \`resume --session <ID>\`。路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」维护，不要手工改这些文件；同目录的 \`dispatch-models.json\` 是旧版按 Agent 勾选的偏好镜像，本脚本不读它，只作参考。
 
 ## 常用派活模式
 
 \`\`\`bash
 cat <<'EOF' | "$HOME/${root === 'plugin' ? '.gemini/config/plugins/shared-memory/skills' : '.agents/skills'}/delegate-to-zcode/scripts/zcode-dispatch.sh" exec \\
+  --task debug \\
   --cwd /path/to/repo \\
   --out /tmp/zcode-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
 EOF
 \`\`\`
-\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
+\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --task debug \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
 function zcodeDispatchSh() {
@@ -1067,9 +1081,11 @@ fi
 usage() {
   cat <<'EOF'
 Usage:
-  zcode-dispatch.sh exec [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
-  zcode-dispatch.sh resume (--session ID | --last) [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
+  zcode-dispatch.sh exec [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.sh resume (--session ID | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
   zcode-dispatch.sh list-sessions [KEYWORD] [LIMIT]
+
+--task：按分工路由（dispatch-plan.json 的 effective）给这个任务类型的会话指定模型；--model / --effort 临时覆盖。
 EOF
 }
 
@@ -1137,6 +1153,9 @@ PY
     SESSION_ID=""
     USE_LAST=0
     PROMPT_ARG=""
+    TASK=""
+    MODEL_ARG=""
+    EFFORT_ARG=""
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -1146,6 +1165,9 @@ PY
         --max-turns) MAX_TURNS="$2"; shift 2 ;;
         --out) OUT_FILE="$2"; shift 2 ;;
         --session) SESSION_ID="$2"; shift 2 ;;
+        --task) TASK="$2"; shift 2 ;;
+        --model) MODEL_ARG="$2"; shift 2 ;;
+        --effort) EFFORT_ARG="$2"; shift 2 ;;
         --last) USE_LAST=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) PROMPT_ARG="$1"; shift ;;
@@ -1156,6 +1178,51 @@ PY
     PROMPT_TEXT="$PREAMBLE
 
 $(read_prompt "$PROMPT_ARG")"
+
+    # 按分工路由给会话指定模型：ZCode 命令行本身没有指定模型的参数，要靠脚本同目录的派发助手走 ZCode 的应用协议
+    # （建会话时切到路由里的模型）。模型来源：--model > 环境变量 ZCODE_DISPATCH_MODEL > 分工路由里这个任务的路由。
+    # 助手只在任务还没有发出时才允许退回（退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次
+    HELPER="$SCRIPT_DIR/zcode-dispatch.mjs"
+    WANT_MODEL=0
+    if [[ -n "$MODEL_ARG" || -n "\${ZCODE_DISPATCH_MODEL:-}" || -n "$TASK" ]]; then WANT_MODEL=1; fi
+    if [[ "$SUBCMD" == "resume" && "$USE_LAST" -eq 1 ]]; then
+      if [[ "$WANT_MODEL" -eq 1 ]]; then echo "Notice: resume --last 不能指定模型，按 ZCode 默认模型续跑；要指定模型请用 --session ID" >&2; fi
+      WANT_MODEL=0
+    fi
+    if [[ -n "$MAX_TURNS" ]]; then
+      if [[ "$WANT_MODEL" -eq 1 ]]; then echo "Notice: --max-turns 与指定模型不能同时用，这次不指定模型" >&2; fi
+      WANT_MODEL=0
+    fi
+    if [[ "$WANT_MODEL" -eq 1 && ! -f "$HELPER" ]]; then
+      echo "Notice: 没找到派发助手 \${HELPER}（技能包是旧版），按 ZCode 默认模型派发；在 Agent Board「6. 安装技能包」里覆盖重装后可用" >&2
+      WANT_MODEL=0
+    fi
+    if [[ "$WANT_MODEL" -eq 1 ]]; then
+      PROMPT_FILE="$(mktemp "\${TMPDIR:-/tmp}/zcode-dispatch.XXXXXX")"
+      printf '%s' "$PROMPT_TEXT" > "$PROMPT_FILE"
+      HELPER_ARGS=("$HELPER" "$SUBCMD" --zcode "$ZCODE_CJS" --cwd "$CWD" --mode "$MODE" --plan-file "$PLAN_FILE" --prompt-file "$PROMPT_FILE")
+      if [[ -n "$TASK" ]]; then HELPER_ARGS+=(--task "$TASK"); fi
+      if [[ -n "$MODEL_ARG" ]]; then HELPER_ARGS+=(--model "$MODEL_ARG"); fi
+      if [[ -n "$EFFORT_ARG" ]]; then HELPER_ARGS+=(--effort "$EFFORT_ARG"); fi
+      if [[ -n "$SESSION_ID" ]]; then HELPER_ARGS+=(--session "$SESSION_ID"); fi
+      set +e
+      if [[ -n "$OUT_FILE" ]]; then
+        mkdir -p "$(dirname "$OUT_FILE")"
+        "$NODE_BIN" "\${HELPER_ARGS[@]}" | tee "$OUT_FILE"
+        HELPER_CODE="\${PIPESTATUS[0]}"
+      else
+        "$NODE_BIN" "\${HELPER_ARGS[@]}"
+        HELPER_CODE=$?
+      fi
+      set -e
+      rm -f "$PROMPT_FILE"
+      case "$HELPER_CODE" in
+        0) exit 0 ;;
+        3|4|5) echo "Notice: 没能按分工路由指定模型（见上面的说明），改用 ZCode 自己的默认模型派发" >&2 ;;
+        *) exit "$HELPER_CODE" ;;
+      esac
+    fi
+
     ARGS=("$ZCODE_ENTRY" --cwd "$CWD" --mode "$MODE" --locale zh-CN --no-color)
 
     if [[ -n "$MAX_TURNS" ]]; then ARGS+=(--max-turns "$MAX_TURNS"); fi
@@ -1273,10 +1340,11 @@ function Add-Preamble([string]$promptText) {
 function Show-Usage {
 $usage = @'
 Usage:
-  zcode-dispatch.ps1 exec [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
-  zcode-dispatch.ps1 resume (--session ID | --last) [--cwd DIR] [--write] [--max-turns N] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 exec [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 resume (--session ID | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
   zcode-dispatch.ps1 list-sessions [KEYWORD] [LIMIT]
 
+--task：按分工路由（dispatch-plan.json 的 effective）给这个任务类型的会话指定模型；--model / --effort 临时覆盖。
 PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
 防循环派发：只有主 Agent 发起派发，且只派一层。被派发出去的会话带着 AGENT_BOARD_DISPATCHED，从这类会话里再调用本脚本会被拒绝（list-sessions 除外）。
 '@
@@ -1305,6 +1373,9 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
   $sessionId = ''
   $useLast = $false
   $promptArg = ''
+  $task = ''
+  $modelArg = ''
+  $effortArg = ''
   while ($rest.Count -gt 0) {
     switch ([string]$rest[0]) {
       '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
@@ -1313,6 +1384,9 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
       '--max-turns' { $maxTurns = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '--out' { $outFile = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '--session' { $sessionId = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--task' { $task = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--model' { $modelArg = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
+      '--effort' { $effortArg = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '--last' { $useLast = $true; $rest = @($rest | Select-Object -Skip 1) }
       '-h' { Show-Usage; exit 0 }
       '--help' { Show-Usage; exit 0 }
@@ -1329,6 +1403,62 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
     }
   }
   $promptText = Add-Preamble (Read-Prompt $promptArg)
+
+  # 按分工路由给会话指定模型：ZCode 命令行本身没有指定模型的参数，要靠脚本同目录的派发助手走 ZCode 的应用协议（建会话时切到
+  # 路由里的模型）。模型来源：--model > 环境变量 ZCODE_DISPATCH_MODEL > 分工路由里这个任务的路由。助手只在任务还没有发出时才允许
+  # 退回（退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次。与 bash 版同一套规则。
+  $helper = Join-Path $scriptDir 'zcode-dispatch.mjs'
+  $wantModel = [bool]($modelArg -or $env:ZCODE_DISPATCH_MODEL -or $task)
+  if ($subcmd -eq 'resume' -and $useLast) {
+    if ($wantModel) { [Console]::Error.WriteLine('Notice: resume --last 不能指定模型，按 ZCode 默认模型续跑；要指定模型请用 --session ID') }
+    $wantModel = $false
+  }
+  if ($maxTurns) {
+    if ($wantModel) { [Console]::Error.WriteLine('Notice: --max-turns 与指定模型不能同时用，这次不指定模型') }
+    $wantModel = $false
+  }
+  if ($wantModel -and -not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+    [Console]::Error.WriteLine('Notice: 没找到派发助手 ' + $helper + '（技能包是旧版），按 ZCode 默认模型派发；在 Agent Board「6. 安装技能包」里覆盖重装后可用')
+    $wantModel = $false
+  }
+  if ($wantModel) {
+    # 任务说明经临时文件传给助手（UTF-8、无 BOM）：不受 Windows 命令行长度上限与 .cmd 包装截断多行参数的影响
+    $promptFile = [System.IO.Path]::GetTempFileName()
+    [System.IO.File]::WriteAllText($promptFile, $promptText, [System.Text.UTF8Encoding]::new($false))
+    $helperArgs = @($helper, $subcmd, '--zcode', $zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--plan-file', $planFile, '--prompt-file', $promptFile)
+    if ($task) { $helperArgs += @('--task', $task) }
+    if ($modelArg) { $helperArgs += @('--model', $modelArg) }
+    if ($effortArg) { $helperArgs += @('--effort', $effortArg) }
+    if ($sessionId) { $helperArgs += @('--session', $sessionId) }
+    # 助手会把用的哪个模型写到标准错误：原生命令的标准错误在 Stop 档下被重定向时会当成终止性错误，这一段先放宽
+    $savedPreference = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    $helperCode = 1
+    try {
+      if ($outFile) {
+        $outDir = Split-Path -Parent $outFile
+        if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+        $captured = $null
+        & $nodeBin @helperArgs | Tee-Object -Variable captured
+        $helperCode = $LASTEXITCODE
+        $lines = @()
+        if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
+        $text = ''
+        if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
+        [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
+      } else {
+        & $nodeBin @helperArgs
+        $helperCode = $LASTEXITCODE
+      }
+    } finally {
+      $ErrorActionPreference = $savedPreference
+      Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
+    }
+    if ($helperCode -eq 0) { exit 0 }
+    if ($helperCode -ne 3 -and $helperCode -ne 4 -and $helperCode -ne 5) { exit $helperCode }
+    [Console]::Error.WriteLine('Notice: 没能按分工路由指定模型（见上面的说明），改用 ZCode 自己的默认模型派发')
+  }
+
   # Windows 的命令行有长度上限（约 32K 字符），提示词是经参数传给 zcode.cjs 的：过长时给出明确的报错，而不是启动失败
   if ($promptText.Length -gt 30000) {
     [Console]::Error.WriteLine('Error: prompt is too long for a Windows command line (over 30000 characters); put the details in a file and reference it instead')
@@ -1481,12 +1611,15 @@ function buildPackages(memoryDir, platform = process.platform) {
       files: [
         { rel: 'skills/delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'plugin') },
         { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
+        // 派发助手：按分工路由给会话指定模型要走 ZCode 的 app-server 协议，两个平台都用 Node 运行它（不需要可执行位）
+        { rel: `skills/delegate-to-zcode/scripts/${HELPER_NAME}`, mode: 0o644, content: HELPER_SOURCE, platform: HELPER_SOURCE ? undefined : 'never' },
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
       ].filter(keep),
       agentFiles: [
         { rel: 'delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'agents') },
         { rel: 'delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
+        { rel: `delegate-to-zcode/scripts/${HELPER_NAME}`, mode: 0o644, content: HELPER_SOURCE, platform: HELPER_SOURCE ? undefined : 'never' },
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
       ].filter(keep),

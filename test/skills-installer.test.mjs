@@ -956,3 +956,86 @@ test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链�
     fs.rmSync(linked, { recursive: true, force: true });
   }
 });
+
+test('skills-installer: ZCode 派发技能包带上派发助手 zcode-dispatch.mjs（两个安装位置各一份，与看板里的源码一致）', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    createSkillsInstaller({ home }).install({ items: ['delegate-to-zcode'], memoryDir });
+    const source = fs.readFileSync(new URL('../zcode-protocol-dispatch.mjs', import.meta.url), 'utf8');
+    for (const base of [path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills'), path.join(home, '.agents', 'skills')]) {
+      const helper = path.join(base, 'delegate-to-zcode', 'scripts', 'zcode-dispatch.mjs');
+      assert.equal(fs.readFileSync(helper, 'utf8'), source, base);
+      const md = fs.readFileSync(path.join(base, 'delegate-to-zcode', 'SKILL.md'), 'utf8');
+      assert.match(md, /按 `--task` 走分工路由/);
+      assert.match(md, /派发助手 `zcode-dispatch\.mjs`/);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+// 假 node：被调用去运行派发助手时按 FAKE_HELPER_CODE 退出并回显参数；其它调用（无头 --prompt）照旧回显
+const helperAwareStub = '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
+
+test('skills-installer: ZCode 派发脚本带 --task 时调用派发助手按路由指定模型；助手说模型或协议不可用（退出码 3 / 4 / 5）时退回无头方式', { skip: !hasCommand('bash') }, () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    createSkillsInstaller({ home, primaryAgent: () => 'codex', dispatchPlan: () => ({}), effectivePlan: () => ({ debug: { agent: 'zcode', model: 'glm-5.4', effort: null, customized: false } }) })
+      .install({ items: ['delegate-to-zcode'], memoryDir });
+    const script = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-zcode', 'scripts', 'zcode-dispatch.sh');
+    // 应用包与入口软链接：假的 ZCode.app 和假的入口文件（脚本只检查存在性）
+    const apps = path.join(home, 'Applications');
+    fs.mkdirSync(path.join(apps, 'ZCode.app', 'Contents', 'Resources', 'glm'), { recursive: true });
+    fs.writeFileSync(path.join(apps, 'ZCode.app', 'Contents', 'Resources', 'glm', 'zcode.cjs'), '// stub\n');
+    const run = (args, env = {}) => spawnSync('bash', [script, ...args], { encoding: 'utf8', env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: path.join(apps, 'ZCode.app'), AGENT_BOARD_NODE: path.join(home, 'bin', 'node'), AGENT_BOARD_DISPATCHED: '', AGENT_BOARD_DISPATCH_DEPTH: '', ZCODE_DISPATCH_MODEL: '', ...env }, timeout: 20_000 });
+    fs.mkdirSync(path.join(home, 'bin'));
+    fs.writeFileSync(path.join(home, 'bin', 'node'), helperAwareStub, { mode: 0o755 });
+    fs.mkdirSync(path.join(home, '.zcode', 'cli'), { recursive: true });
+
+    // 1) 路由把查问题派给 ZCode（glm-5.4）：带 --task debug 时调用助手，助手成功 → 直接结束，不再走无头方式
+    const ok = run(['exec', '--task', 'debug', '--cwd', home, '只读分析']);
+    assert.equal(ok.status, 0, ok.stderr);
+    // 假 node 把助手的每个参数打印成一行 HELPER<<…>>，拼回去检查
+    const helperArgs = ok.stdout.split('\n').filter((line) => line.startsWith('HELPER<<')).map((line) => line.slice('HELPER<<'.length, -2)).join(' ');
+    assert.ok(helperArgs, ok.stdout);
+    assert.ok(helperArgs.includes('/delegate-to-zcode/scripts/zcode-dispatch.mjs exec --zcode '), helperArgs);
+    for (const part of ['--mode plan', '--task debug', `--cwd ${home}`, '--plan-file ', '--prompt-file ']) assert.ok(helperArgs.includes(part), `${part} 缺失：${helperArgs}`);
+    assert.equal(ok.stdout.includes('ARG<<'), false, '助手成功后没有再走无头方式');
+    assert.equal(fs.readdirSync(path.join(home, '.zcode', 'cli')).some((name) => name === 'zcode-entry.cjs'), true, '入口软链接照建');
+    // 临时任务说明文件已清理：系统临时目录里没有残留本次的文件
+    assert.equal(helperArgs.split(' ').some((part) => part.endsWith('.tmp')), false);
+
+    // 2) 助手说模型不可用（3）/ 协议不可用（4）/ 没有要指定的模型（5）：说明原因后退回无头方式（ZCode 默认模型）
+    for (const code of ['3', '4', '5']) {
+      const res = run(['exec', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: code });
+      assert.equal(res.status, 0, res.stderr);
+      assert.ok(res.stdout.includes('HELPER<<'), '先调了助手');
+      assert.ok(res.stdout.includes('ARG<<'), '再走无头方式');
+      assert.ok(res.stdout.includes('--prompt'), '无头方式带 --prompt');
+      assert.match(res.stderr, new RegExp(`没找到派发助手|没能按分工路由指定模型|helper-stderr-line`));
+      assert.match(res.stderr, /没能按分工路由指定模型/);
+    }
+    // 3) 助手在任务发出后失败（退出码 1）：如实失败，不退回（避免同一个任务跑两遍）
+    const failed = run(['exec', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: '1' });
+    assert.equal(failed.status, 1);
+    assert.equal(failed.stdout.includes('ARG<<'), false);
+    // 4) 不带 --task、没有 --model、没有环境变量：不调助手，照旧无头
+    const plain = run(['exec', '--cwd', home, '只读分析']);
+    assert.equal(plain.status, 0, plain.stderr);
+    assert.equal(plain.stdout.includes('HELPER<<'), false);
+    assert.ok(plain.stdout.includes('ARG<<'));
+    // 5) 临时换模型：--model 也会调助手
+    const override = run(['exec', '--model', 'glm-5.3', '--cwd', home, '只读分析']);
+    assert.ok(override.stdout.includes('HELPER<<--model>>') && override.stdout.includes('HELPER<<glm-5.3>>'), override.stdout);
+    // 6) 技能包里没有助手（旧版）：提示后照旧无头
+    fs.rmSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-zcode', 'scripts', 'zcode-dispatch.mjs'));
+    const legacy = run(['exec', '--task', 'debug', '--cwd', home, '只读分析']);
+    assert.equal(legacy.status, 0, legacy.stderr);
+    assert.match(legacy.stderr, /没找到派发助手/);
+    assert.ok(legacy.stdout.includes('ARG<<'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
