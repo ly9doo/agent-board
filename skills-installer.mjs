@@ -5,7 +5,7 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.1';
+const PLUGIN_VERSION = '1.6.2';
 
 export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
@@ -193,6 +193,7 @@ function dispatchRuleMd(selfAgent) {
 - **你自己就是被派发来的执行者时**（环境里有 \`AGENT_BOARD_DISPATCHED\`），不要使用任何派发技能：派发脚本会直接拒绝从这类会话里再发起派发（只读的 list-* 除外）。
 - 主 Agent 是 ${selfAgent} 时不要用本技能（那是派给你自己）：要把任务派给另一端，用另一个派发技能。
 - 派发脚本会自动在任务说明前加一段「你是被派发的执行者，不要再派发」的前言，并把 \`AGENT_BOARD_DISPATCHED\` 传给被派发的会话，不需要你自己写。
+- **在受限沙箱里派发会被拦**（例如 Codex 默认的只读沙箱）：被派发的命令行要联网，还要写它自己的会话目录（ZCode 写 \`~/.zcode\`，Codex 写 \`~/.codex\`），沙箱会报 \`Operation not permitted\` 或 \`can't create temp file for here document\`。遇到这类报错时，用你的审批机制向用户申请**在沙箱外运行这一条命令**（或请用户以允许联网与写入的权限启动你），不要换别的方式绕过。把任务说明作为参数传入（\`exec … "$prompt"\`，\`prompt\` 是一个多行的 shell 变量）可以避开 heredoc 的临时文件问题。
 `;
 }
 
@@ -1018,7 +1019,14 @@ export AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))"
 PREAMBLE="【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。"
 
 mkdir -p "$HOME/.zcode/cli"
-ln -sf "$ZCODE_CJS" "$ZCODE_ENTRY"
+# 入口软链接已经指向应用包里的 zcode.cjs 就不动它：每次派发都重建的话，在只读沙箱里会直接失败
+# （真实测试里 Codex 默认的只读沙箱就是在这里报 Operation not permitted）
+if [[ "$(readlink "$ZCODE_ENTRY" 2>/dev/null || true)" != "$ZCODE_CJS" ]]; then
+  if ! ln -sf "$ZCODE_CJS" "$ZCODE_ENTRY" 2>/dev/null; then
+    echo "Error: 无法创建入口软链接 \${ZCODE_ENTRY}（多半是在只读沙箱里运行）。被派发的 ZCode 命令行还要联网并写 ~/.zcode：请让主 Agent 申请在沙箱外运行这一条命令，或允许写入 ~/.zcode/cli" >&2
+    exit 1
+  fi
+fi
 if [[ -d "$ZCODE_PROVIDER_DIR" && ! -e "$HOME/.zcode/cli/provider" ]]; then
   ln -s "$ZCODE_PROVIDER_DIR" "$HOME/.zcode/cli/provider"
 fi
