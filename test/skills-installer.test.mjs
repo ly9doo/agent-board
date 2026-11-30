@@ -834,3 +834,56 @@ test('skills-installer: 两个 .ps1 派发脚本同样拒绝从被派发的会�
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链接；在只读环境里建不了时给出明确提示（假 node 只回显参数）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+  const makeApp = (home) => {
+    const app = path.join(home, 'FakeZCode.app');
+    const entry = path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, '// fake\n');
+    return app;
+  };
+  const stubFor = (home) => {
+    const stub = path.join(home, 'fake-node.sh');
+    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\n');
+    fs.chmodSync(stub, 0o755);
+    return stub;
+  };
+  const run = (script, home, app) => spawnSync('bash', [script, 'exec', 'hello'], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stubFor(home) } });
+
+  // 已经指向应用包里的 zcode.cjs：原样不动（inode 不变）
+  const linked = makeTempHome();
+  try {
+    const app = makeApp(linked);
+    const installer = createSkillsInstaller({ home: linked });
+    installer.install({ items: ['delegate-to-zcode'], memoryDir: path.join(linked, '.ai-memory') });
+    const script = path.join(installer.agentsDir(), 'delegate-to-zcode', 'scripts', 'zcode-dispatch.sh');
+    const entry = path.join(linked, '.zcode', 'cli', 'zcode-entry.cjs');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.symlinkSync(path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs'), entry);
+    const before = fs.lstatSync(entry);
+    const res = run(script, linked, app);
+    assert.equal(res.status, 0, res.stderr);
+    assert.equal(fs.lstatSync(entry).ino, before.ino, '已经正确的软链接没有被重建');
+    assert.equal(fs.readlinkSync(entry), path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs'));
+
+    // 指向别处：重建为应用包里的入口
+    fs.rmSync(entry);
+    fs.symlinkSync('/nonexistent/zcode.cjs', entry);
+    const fixed = run(script, linked, app);
+    assert.equal(fixed.status, 0, fixed.stderr);
+    assert.equal(fs.readlinkSync(entry), path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs'), '指向错误时重建');
+
+    // 建不了（目录只读）：明确报错并以 1 退出，不会带着错误的入口继续跑
+    fs.rmSync(entry);
+    fs.chmodSync(path.join(linked, '.zcode', 'cli'), 0o555);
+    try {
+      const blocked = run(script, linked, app);
+      assert.deepEqual([blocked.status, /无法创建入口软链接/.test(blocked.stderr), /在沙箱外运行/.test(blocked.stderr)], [1, true, true]);
+    } finally {
+      fs.chmodSync(path.join(linked, '.zcode', 'cli'), 0o755);
+    }
+  } finally {
+    fs.rmSync(linked, { recursive: true, force: true });
+  }
+});

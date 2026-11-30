@@ -41,7 +41,7 @@ import { createSetupWizard } from './setup-wizard.mjs';
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.6.1';
+const VERSION = '1.6.2';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -469,7 +469,7 @@ const ZCODE_GROUPS_SQL = `
   SELECT m.task_id, g.title AS group_title, g.color AS group_color
   FROM task_group_members m JOIN task_groups g ON g.group_id = m.group_id`;
 
-const zcodeState = { dbSig: null, queriedAt: 0, rows: null, groups: new Map(), growth: new Map(), runs: new Map(), titles: new Map() };
+const zcodeState = { dbSig: null, queriedAt: 0, rows: null, groups: new Map(), growth: new Map(), runs: new Map(), titles: new Map(), procOf: new Map() };
 const inspectCliProcesses = createProcessInspector();
 /** 派发的 ZCode CLI 启动后这么久还没有任何模型调用记录，就不再算运行中（多半停在初始化或等待输入）。 */
 const ZCODE_CLI_PENDING_MAX_MS = intEnv('AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS', 5 * 60_000, 10_000, 30 * 60_000);
@@ -1006,6 +1006,13 @@ function collectZCode() {
   });
 
   const indexedIds = new Set(items.map((item) => item.id));
+  const cliProcs = inspectCliProcesses();
+  // 这个 CLI 派发会话认领过的那个派发进程还在不在。没认领过（或认领的进程早已不在）为 null：
+  // 桌面端自己托管的 ZCode CLI 进程也算「本机有 ZCode CLI」，只看本机有没有这类进程判断不了某一个会话，只能靠活跃窗口
+  const ownProcessAlive = (taskId) => {
+    const own = zcodeState.procOf.get(taskId);
+    return own ? cliProcs.dispatched.some((proc) => proc.pid === own.pid) : null;
+  };
   // 补录仅通过 zcode.cjs CLI 派发（写入 rollout 但未进桌面端 tasks-index.sqlite）的会话
   for (const [taskId, rolloutInfo] of rollout.entries()) {
     if (indexedIds.has(taskId)) continue;
@@ -1016,13 +1023,19 @@ function collectZCode() {
     let active = Boolean(run && !run.closed && stamp - run.lastAt <= ZCODE_RUN_STALE_MS) || (stamp - rolloutInfo.mtimeMs <= ACTIVE_WINDOW_MS);
     let status = active ? 'running' : 'completed';
     let basis = active ? 'CLI 派发会话正在运行（未入桌面索引，依据 rollout 实时记录）' : 'CLI 派发会话已结束（依据 rollout 记录）';
-    if (active && stamp - lastAt > 15_000) {
-      const procs = inspectCliProcesses();
-      if (procs.zcodeAlive === false) {
+    const ownAlive = ownProcessAlive(taskId);
+    if (active && ownAlive === false) {
+      // 认领过本会话的那个派发进程已经退出：不用再等活跃窗口（实测此前结束后还要显示 2 分钟「运行中」，
+      // 因为桌面端自己托管着 ZCode CLI 进程，「本机还有没有 ZCode CLI 进程」这项检查在这类机器上恒为真）
+      active = false;
+      status = run && !run.closed ? 'idle' : 'completed';
+      basis = run && !run.closed ? '已通过本机进程检查自动纠错：后台 CLI 进程已退出（未写入结束标记）' : 'CLI 派发会话已结束（派发进程已退出）';
+    } else if (active && stamp - lastAt > 15_000) {
+      if (cliProcs.zcodeAlive === false) {
         active = false;
         status = 'idle';
         basis = '已通过本机进程检查自动纠错：后台 CLI 进程已退出（未写入结束标记）';
-      } else if (procs.zcodeAlive === true) {
+      } else if (cliProcs.zcodeAlive === true) {
         basis = 'CLI 派发会话正在运行（已确认本机 ZCode CLI 进程存活）';
       }
     }
@@ -1065,9 +1078,9 @@ function collectZCode() {
   }
 
   const liveIds = new Set(items.map((item) => item.id));
-  for (const cache of [zcodeState.growth, zcodeState.runs]) for (const key of cache.keys()) if (!liveIds.has(key)) cache.delete(key);
+  for (const cache of [zcodeState.growth, zcodeState.runs, zcodeState.procOf]) for (const key of cache.keys()) if (!liveIds.has(key)) cache.delete(key);
 
-  items.push(...provisionalZcodeItems(zcodeRuns, stamp));
+  items.push(...provisionalZcodeItems(zcodeRuns, stamp, cliProcs));
 
   return finishAgent('zcode', sortItems(items).slice(0, LIMITS.zcode), { total: items.length });
 }
@@ -1075,9 +1088,10 @@ function collectZCode() {
 /**
  * 日志里还没有记录的 ZCode CLI 进程，各占一张「刚启动」的卡片（见 processes.mjs 文件头）。
  * 一个进程只对应一个会话：本轮起点不早于进程启动时间的会话认领它，其余进程才需要占位。
+ * 认领时把「会话 → 进程」记下来（zcodeState.procOf）：之后按 pid 跟踪这个进程，它一退出就能把会话判成已结束。
  */
-function provisionalZcodeItems(zcodeRuns, stamp) {
-  const procs = inspectCliProcesses().dispatched;
+function provisionalZcodeItems(zcodeRuns, stamp, cliProcs = inspectCliProcesses()) {
+  const procs = cliProcs.dispatched;
   if (!procs.length) return [];
   const takers = [...zcodeRuns]
     .filter(([, { run, indexRunning }]) => !indexRunning && run.sinceMs > 0)
@@ -1089,6 +1103,7 @@ function provisionalZcodeItems(zcodeRuns, stamp) {
     const taker = takers.find((taker) => !claimed.has(taker.taskId) && taker.sinceMs >= proc.startMs - 2000);
     if (taker) {
       claimed.add(taker.taskId);
+      zcodeState.procOf.set(taker.taskId, { pid: proc.pid, startMs: proc.startMs });
       continue;
     }
     const elapsed = stamp - proc.startMs;
