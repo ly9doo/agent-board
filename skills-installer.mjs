@@ -5,7 +5,7 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.2';
+const PLUGIN_VERSION = '1.6.3';
 
 export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
@@ -40,9 +40,13 @@ export function dispatchPreferenceJson(agent, models) {
 /** 插件根目录的分工路由文件相对路径：dispatch-plan.json。 */
 const PLAN_REL = 'dispatch-plan.json';
 
-/** 镜像到插件根目录的分工路由文件：只有主 Agent 与各任务派给哪端、用什么模型的元信息，绝无凭据。 */
-export function dispatchPlanJson(primaryAgent, plan) {
-  return `${JSON.stringify({
+/**
+ * 镜像到插件根目录的分工路由文件：只有主 Agent 与各任务派给哪端、用什么模型的元信息，绝无凭据。
+ * effective：当前主 Agent 下四步的实际执行者（含默认推荐，向导算出）。传了才写这一项——主 Agent 开始任务前按它决定自己做还是派发；
+ * 不传时输出与旧版一致。
+ */
+export function dispatchPlanJson(primaryAgent, plan, effective = null) {
+  const body = {
     maintainedBy: PREF_OWNER,
     primaryAgent: primaryAgent ?? null,
     // 第 1 步（理解需求与统筹）：主 Agent 自己做时建议用的模型与推理强度（agent 记保存时的主 Agent）
@@ -52,8 +56,31 @@ export function dispatchPlanJson(primaryAgent, plan) {
       debug: plan.debug ?? null,
       review: plan.review ?? null,
     },
-    note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认',
-  }, null, 2)}\n`;
+  };
+  if (effective) {
+    body.effective = {
+      orchestrate: effective.orchestrate ?? null,
+      implement: effective.implement ?? null,
+      debug: effective.debug ?? null,
+      review: effective.review ?? null,
+    };
+    body.effectiveNote = 'effective 是当前主 Agent 下四步的实际执行者（含默认推荐；customized 为 true 的是你手动调配过的）：primaryAgent 是你、且环境里没有 AGENT_BOARD_DISPATCHED 时，你就是主 Agent，路由给别的 Agent 的任务用派发技能派出去（只派一层），路由给自己的自己做；用户当面指定了谁来做的听用户的';
+  }
+  body.note = '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认';
+  return `${JSON.stringify(body, null, 2)}\n`;
+}
+
+/** 向导算出的四步实际分工整理成路由文件里的样子（每步只留 agent / model / effort / customized）；拿不到时为 null，文件里就不写 effective。 */
+function normalizeEffective(value) {
+  if (!value || typeof value !== 'object') return null;
+  const out = {};
+  for (const key of ['orchestrate', 'implement', 'debug', 'review']) {
+    const row = value[key];
+    out[key] = row && typeof row.agent === 'string'
+      ? { agent: row.agent, model: row.model || null, effort: row.effort || null, customized: Boolean(row.customized) }
+      : null;
+  }
+  return out;
 }
 
 function isOwnedPreference(text) {
@@ -145,7 +172,7 @@ trigger: always_on
    - 使用 \`sync-memory\` 技能将最新进展、分支/commit、已验证结论与待办更新到 \`${memoryDir}\` 对应档案中（在交接日志中标注 \`[Antigravity]\` / \`[Codex]\` / \`[ZCode]\` 与日期）。
    - **严禁**将任何密码、Token 或完整 API Key 写入 \`${memoryDir}\`。
 4. **跨工具派活**：
-   - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护；没写的任务按主 Agent 当场的判断）；
+   - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护）：\`effective\` 是四步的实际执行者（含默认推荐），路由给其它 Agent 的任务用派发技能派出去，路由给自己的自己做，用户当面指定了谁来做的听用户的；
    - 主 Agent 自己做理解需求、拆分任务与验收时，建议用同一路由里 \`orchestrate\` 记的模型与推理强度（在 Agent Board「记忆配置 → 3. 模型与分工」第 1 步配置；只是建议，模型在你自己的界面里切换）；
    - 派发给 Codex 执行、续跑或评审时，使用 \`delegate-to-codex\` 技能，并带 \`--task <implement|debug|review>\`；
    - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能；
@@ -185,11 +212,17 @@ const SKILL_HOME = Object.freeze({
   agents: Object.freeze({ where: '用户级技能目录（Codex 与 ZCode 都从这里读取技能）', script: '~/.agents/skills', scriptWin: '.agents\\skills' }),
 });
 
-/** 技能说明里「谁可以派发」一节：防循环派发的规则，两个派发技能、两个安装位置都一样。 */
+/** 技能说明里「什么时候派、谁可以派发」两节：按分工路由主动派发与防循环派发的规则，两个派发技能、两个安装位置都一样。 */
 function dispatchRuleMd(selfAgent) {
-  return `## 谁可以派发（强制）
+  return `## 什么时候该用本技能（不用用户开口）
 
-- **只有主 Agent 发起派发，且只派一层。** 主 Agent 是 Agent Board「记忆配置 → 2. 选择主 Agent」里选定的那一端；被派发出去的会话只是执行者，由它自己完成任务。
+- 先看分工路由 \`dispatch-plan.json\`（脚本同目录，没有再看 Antigravity 插件根）里的 \`primaryAgent\` 与 \`effective\`：\`primaryAgent\` 是你、且环境里没有 \`AGENT_BOARD_DISPATCHED\` 时，你就是主 Agent。
+- \`effective\` 里路由给 ${selfAgent} 的任务类型（\`implement\` 开发实现、\`debug\` 排查问题与解 bug、\`review\` 代码评审），用户没有另说时直接用本技能派给 ${selfAgent}，不要自己做完再汇报；路由给自己的任务自己做，要派给另一端的用另一个派发技能。
+- 用户当面指定了谁来做的（“你自己做”“让 ${selfAgent} 干”），听用户的；只是追问已派发任务的结论、或改一句话这类小事，自己回也行。
+
+## 谁可以派发（强制）
+
+- **只有主 Agent 发起派发，且只派一层。** 主 Agent 是 Agent Board「记忆配置 → 2. 选择主 Agent」里选定的那一端（分工路由 \`dispatch-plan.json\` 的 \`primaryAgent\`）；被派发出去的会话只是执行者，由它自己完成任务。
 - **你自己就是被派发来的执行者时**（环境里有 \`AGENT_BOARD_DISPATCHED\`），不要使用任何派发技能：派发脚本会直接拒绝从这类会话里再发起派发（只读的 list-* 除外）。
 - 主 Agent 是 ${selfAgent} 时不要用本技能（那是派给你自己）：要把任务派给另一端，用另一个派发技能。
 - 派发脚本会自动在任务说明前加一段「你是被派发的执行者，不要再派发」的前言，并把 \`AGENT_BOARD_DISPATCHED\` 传给被派发的会话，不需要你自己写。
@@ -201,7 +234,7 @@ function delegateToCodexSkillMd(memoryDir, root = 'plugin') {
   const home = SKILL_HOME[root];
   return `---
 name: delegate-to-codex
-description: 当你是主 Agent 时，直接通过本机 Codex CLI 将开发、排查、代码评审或续跑旧会话的任务派发给 Codex 执行，无需用户手动复制粘贴。当用户说“让 Codex 干”、“交给 Codex”、“让 Codex 接着上次会话做”、“让 Codex 做 Code Review”或要求跨工具派活时使用。
+description: 当你是主 Agent 时，直接通过本机 Codex CLI 将开发、排查、代码评审或续跑旧会话的任务派发给 Codex 执行，无需用户手动复制粘贴。当用户说“让 Codex 干”、“交给 Codex”、“让 Codex 接着上次会话做”、“让 Codex 做 Code Review”或要求跨工具派活时使用；分工路由（dispatch-plan.json 的 effective）把开发、排查、评审这类任务派给 Codex、而你是主 Agent 时也使用。
 ---
 
 # 直接派发任务给本机 Codex CLI
@@ -918,7 +951,7 @@ function delegateToZcodeSkillMd(memoryDir, root = 'plugin') {
   const home = SKILL_HOME[root];
   return `---
 name: delegate-to-zcode
-description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs）将开发、排查或续跑任务派发给智谱 ZCode 执行，无需手动复制粘贴。当用户说“让 ZCode 干”、“派给智谱”、“交给 ZCode”或要求跨工具派活时使用。
+description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs）将开发、排查或续跑任务派发给智谱 ZCode 执行，无需手动复制粘贴。当用户说“让 ZCode 干”、“派给智谱”、“交给 ZCode”或要求跨工具派活时使用；分工路由（dispatch-plan.json 的 effective）把排查、开发这类任务派给 ZCode、而你是主 Agent 时也使用。
 ---
 
 # 直接派发任务给本机 ZCode CLI
@@ -936,7 +969,7 @@ ${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
 ## 用哪个模型
 
 - ZCode 的命令行没有指定模型的参数，派发时用的是 ZCode 自己的默认模型设置；本脚本不传模型参数。
-- 各任务派给哪端由分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）决定（\`tasks\` 里 \`agent\` 为 \`zcode\` 的条目是调配给 ZCode 的任务），路由里记录的模型只是给主 Agent 的参考：任务需要换模型时，提示用户在 ZCode 里切换默认模型，不要去改它的配置文件。路由由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配后写入，不要手工改。
+- 各任务派给哪端由分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）的 \`effective\` 决定（含默认推荐；\`tasks\` 里只记用户手动调配过的条目），路由里记录的模型只是给主 Agent 的参考：任务需要换模型时，提示用户在 ZCode 里切换默认模型，不要去改它的配置文件。路由由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配后写入，不要手工改。
 - 旧版按 Agent 勾选的派发偏好仍镜像在同目录 \`dispatch-models.json\`（\`models\` 的第一个是首选），与路由一起维护，同样只作参考。
 
 ## 常用派活模式
@@ -1464,8 +1497,10 @@ function buildPackages(memoryDir, platform = process.platform) {
 /**
  * dispatchModels：用户保存的派发偏好（{ codex: [模型…], zcode: […] }），安装或保存后镜像进对应的派发技能包。
  * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到各安装位置的 dispatch-plan.json。
+ * effectivePlan：向导算出的当前主 Agent 下四步实际分工（{ orchestrate, implement, debug, review } 每步 { agent, model, effort, customized }），
+ * 没选主 Agent 时为 null；镜像时写进同一个文件的 effective，主 Agent 据此决定自己做还是派发。
  */
-export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), platform = process.platform }) {
+export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), effectivePlan = () => null, platform = process.platform }) {
   const roots = Object.freeze({
     plugin: Object.freeze({ id: 'plugin', label: ROOT_LABEL.plugin, dir: path.join(home, '.gemini', 'config', 'plugins', 'shared-memory') }),
     agents: Object.freeze({ id: 'agents', label: ROOT_LABEL.agents, dir: path.join(home, '.agents', 'skills') }),
@@ -1724,17 +1759,22 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
   // 既没选主 Agent 也没调配过时没有可写的内容
   const hasPlanContent = () => Boolean(primaryAgent()) || Object.keys(dispatchPlan()).length > 0;
 
+  /** 四步实际分工（向导现算）；算不出来（向导读目录失败等）时为 null，路由文件里就不写 effective，不影响保存与安装。 */
+  const currentEffective = () => {
+    try { return normalizeEffective(effectivePlan()); } catch { return null; }
+  };
+
   /**
    * 把分工路由镜像到 Antigravity 插件根目录的 dispatch-plan.json（旧接口，保留；那里装的派发脚本读它）。装了任一技能包才会写；
    * 路径含符号链接、目标不可写、已有同名文件不是看板写的，都跳过并说明原因。文件里只有主 Agent 与任务路由元信息。
    */
-  function writeDispatchPlan(memoryDir) {
+  function writeDispatchPlan(memoryDir, effective = currentEffective()) {
     const packages = buildPackages(memoryDir, platform);
     if (!packages.some((pkg) => packageStatus(pkg).status !== 'missing')) return null;
     if (!hasPlanContent() && readSafeText(resolveTarget('plugin', PLAN_REL)).state === 'missing') return null;
     // 已安装的技能文件是旧版（不读路由文件）时照写，但在结果里说明要重装才生效
     const effect = usesDispatchPlan(packages, 'plugin') ? '' : '；已安装的技能文件是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
-    return writeOwnedJson('plugin', PLAN_REL, dispatchPlanJson(primaryAgent(), dispatchPlan()), {
+    return writeOwnedJson('plugin', PLAN_REL, dispatchPlanJson(primaryAgent(), dispatchPlan(), effective), {
       createdMessage: '已把分工路由写进插件目录',
       updatedMessage: '已更新插件目录里的分工路由文件',
       effect,
@@ -1742,7 +1782,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
   }
 
   /** Codex / ZCode 技能目录里每个已安装的派发技能包各带一份分工路由（脚本同目录）；还没选主 Agent 且没调配时不凭空建。 */
-  function writeAgentPlanFiles(memoryDir) {
+  function writeAgentPlanFiles(memoryDir, effective = currentEffective()) {
     const packages = buildPackages(memoryDir, platform);
     const results = [];
     for (const pkg of packages) {
@@ -1752,7 +1792,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
       const rel = PACKAGE_PLAN_REL[agent];
       if (!hasPlanContent() && readSafeText(resolveTarget('agents', rel)).state === 'missing') continue;
       const effect = usesDispatchPlan(packages, 'agents') ? '' : '；已安装的派发脚本是旧版，不会读取它，重新安装（勾选覆盖）后才生效';
-      const res = writeOwnedJson('agents', rel, dispatchPlanJson(primaryAgent(), dispatchPlan()), {
+      const res = writeOwnedJson('agents', rel, dispatchPlanJson(primaryAgent(), dispatchPlan(), effective), {
         createdMessage: '已把分工路由写进 Codex / ZCode 技能目录里的派发技能包',
         updatedMessage: '已更新 Codex / ZCode 技能目录里的分工路由文件',
         effect,
@@ -1762,8 +1802,11 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     return results;
   }
 
-  /** 所有安装位置的分工路由一起镜像（装了才写），返回结果数组。 */
-  const writeDispatchPlans = (memoryDir) => [writeDispatchPlan(memoryDir), ...writeAgentPlanFiles(memoryDir)].filter(Boolean);
+  /** 所有安装位置的分工路由一起镜像（装了才写），返回结果数组；四步实际分工只算一次，几处内容一致。 */
+  const writeDispatchPlans = (memoryDir) => {
+    const effective = currentEffective();
+    return [writeDispatchPlan(memoryDir, effective), ...writeAgentPlanFiles(memoryDir, effective)].filter(Boolean);
+  };
 
   function install({ items, overwrite = false, memoryDir }) {
     if (!Array.isArray(items) || !items.length) throw new SkillsError('请至少选择一个要安装的技能包');

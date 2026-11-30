@@ -196,6 +196,8 @@ export function renderConventionBlock(memoryDir) {
     `> 本区块由 Agent Board「记忆配置」维护，只更新两个标记之间的内容。共享记忆真相源：\`${memoryDir}\`。`,
     '',
     `- **开始任务前**：只读读取 \`${memoryDir}/MEMORY.md\`，按其中的「项目记忆索引」找到当前工作目录对应的项目档案（\`${memoryDir}/projects/<project>.md\`）并读取。`,
+    // 分工路由只对 Antigravity 有 always_on 的插件规则；Codex / ZCode / Claude 当主 Agent 时只有这一条常驻指令能告诉它们「按路由派活」
+    '- **按分工路由派活**：本机装有 Agent Board 的派发技能时（`~/.agents/skills` 里有 `delegate-to-codex` / `delegate-to-zcode`），开始任务前再读分工路由 `~/.agents/skills/delegate-to-codex/scripts/dispatch-plan.json` 或 `~/.agents/skills/delegate-to-zcode/scripts/dispatch-plan.json`（两份内容相同；Antigravity 读插件根目录的 `dispatch-plan.json`）里的 `effective`。`primaryAgent` 是你、且环境变量里没有 `AGENT_BOARD_DISPATCHED` 时，你就是主 Agent：路由给别的 Agent 的任务（开发实现、排查问题、代码评审）用对应派发技能派出去，只派一层；路由给自己的自己做；用户当面指定了谁来做的听用户的。',
     '- **完成里程碑或结束任务时**：把最新进展、commit 与待办追加到对应项目档案底部的「交接日志」，标注来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和日期；项目尚未建档时按档案结构新建并在 `MEMORY.md` 登记。',
     '- **事实与推断分离**：写明哪些已验证、哪些未验证或待办；已 push 的 commit 不等于线上已部署。',
     `- **安全红线**：严禁把任何密码、Token、API Key 或私有凭证写入 \`${memoryDir}\`；引用记忆时只取与当前任务相关的内容。`,
@@ -471,7 +473,20 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
   let primaryAgent = null;
   let hiddenAgents = [];
   let hiddenAgentsError = null;
-  const skillsInstaller = createSkillsInstaller({ home, dispatchModels: () => dispatchModels, primaryAgent: () => primaryAgent, dispatchPlan: () => dispatchPlan });
+  // 四步实际分工由向导算（server.mjs 建好向导后注册）：镜像分工路由时带上，主 Agent 据此决定自己做还是派发。
+  // 算不出来时沿用同一主 Agent 下上一次的结果，免得一次读日志失败就把路由文件里的 effective 清掉；换了主 Agent 就作废。
+  let effectivePlanProvider = null;
+  let lastEffective = null;
+  const effectivePlan = () => {
+    if (!primaryAgent || !effectivePlanProvider) return null;
+    try {
+      lastEffective = effectivePlanProvider();
+    } catch { /* 向导读目录失败等：沿用上一次的 */ }
+    return lastEffective;
+  };
+  const skillsInstaller = createSkillsInstaller({
+    home, dispatchModels: () => dispatchModels, primaryAgent: () => primaryAgent, dispatchPlan: () => dispatchPlan, effectivePlan,
+  });
   const settingsFile = path.join(boardDir, 'config.json');
   const defaultMemoryDir = path.join(home, '.ai-memory');
   let memoryDir = defaultMemoryDir;
@@ -741,8 +756,9 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
         saveSettings({ primaryAgent: action.agent });
         primaryAgent = action.agent;
         settingsError = null;
+        lastEffective = null;
         results.push({ action: action.action, agent: action.agent, file: settingsFile, outcome: 'updated', message: '已保存主 Agent' });
-        // 分工路由文件里记着主 Agent：切换后同步镜像到各安装位置（装了技能包才会写）
+        // 分工路由文件里记着主 Agent 与四步实际分工：切换后同步镜像到各安装位置（装了技能包才会写）
         for (const planRes of skillsInstaller.writeDispatchPlans(memoryDir)) results.push({ action: action.action, ...planRes });
       }
       return results;
@@ -851,6 +867,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     settingsFile,
     inspect,
     apply,
+    /** 注册「四步实际分工」的来源（向导）；之后镜像分工路由时会写进 dispatch-plan.json 的 effective。 */
+    setEffectivePlanProvider: (fn) => { effectivePlanProvider = typeof fn === 'function' ? fn : null; lastEffective = null; },
+    /** 把分工路由重新镜像到各安装位置（装了技能包才写）：实际分工变了（默认推荐随日志变化等）时由 server.mjs 定时调用。 */
+    writeDispatchPlans: () => skillsInstaller.writeDispatchPlans(memoryDir),
     /** 供自测使用：路径白名单的各个校验。 */
     policy,
   };

@@ -19,7 +19,8 @@
  *  - 会写文件的只有「记忆配置中心」（memory-config.mjs）：只写白名单路径，只改动标记块，
  *    首次修改前留 .bak。派发偏好写在本看板的 config.json，并镜像到已安装的派发技能包里看板自己维护的
  *    dispatch-models.json（派发脚本运行时读它决定默认模型）。写接口在 Host / Origin / Sec-Fetch-Site 之外还要求同源标识、
- *    JSON 请求体与进程级随机数，并限制请求体大小。
+ *    JSON 请求体与进程级随机数，并限制请求体大小。不经写接口的只有一处：分工路由 dispatch-plan.json（含四步实际分工）
+ *    在启动后与定时自动镜像一次，路径与属主保护与保存时相同，内容没变不写。
  *  - 发往前端的全部字符串经 redact() 脱敏。
  *
  * 用法：node server.mjs            启动服务（端口见下）
@@ -41,7 +42,7 @@ import { createSetupWizard } from './setup-wizard.mjs';
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.6.2';
+const VERSION = '1.6.3';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -2002,6 +2003,14 @@ const setupWizard = createSetupWizard({
   home: HOME, paths: PATHS, memoryConfig, usage, zcodeModels: zcodeModelUsage, scanning: () => usageScanning,
   readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(),
 });
+// 分工路由镜像里带上四步实际分工（含默认推荐），主 Agent 开始任务前据此决定自己做还是派发：启动后等用量登记簿读完再写第一次，
+// 之后定时刷新（默认推荐会随日志变化）。写不进去（技能目录含符号链接等）不影响看板。
+memoryConfig.setEffectivePlanProvider(() => setupWizard.effectivePlan());
+const refreshDispatchPlans = () => {
+  try { memoryConfig.writeDispatchPlans(); } catch { /* 镜像失败只是主 Agent 少一份参考，不影响看板 */ }
+};
+setTimeout(refreshDispatchPlans, 15_000).unref();
+setInterval(refreshDispatchPlans, 5 * 60_000).unref();
 /** 「记忆配置」弹窗的一次完整检测结果（只读）：记忆配置 + 环境扫描（复用前面查到的技能包状态，不重复扫描）。
  *  环境扫描单独兜底：它出错不影响记忆配置本身，页面上照常给出重试所需的令牌。 */
 function memoryConfigPayload(projects) {

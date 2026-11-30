@@ -685,3 +685,27 @@ test('向导：第 1 步（理解需求与统筹）不能换执行 Agent，但�
   assert.match(switched.why, /已保存的调配（这一步给 Antigravity）当前不可用：这一步固定由当前主 Agent Codex 自己做，先按默认推荐执行/);
   assert.match(switched.effect, /Codex 的模型要在它自己的界面里选/);
 });
+
+test('向导：effectivePlan 给出当前主 Agent 下四步的实际分工（与面板一致、含默认推荐、不含说明文字与路径），没选主 Agent 时为 null', () => {
+  const home = tempDir('agent-board-wizard-');
+  const saved = { review: { agent: 'codex', model: 'gpt-6.1-sol', effort: 'high' } };
+  const { wizard, paths, apps } = build({ home, primaryAgent: 'codex', dispatchPlan: () => saved });
+  installCodexBundle(apps);
+  installCodexHistory(paths);
+  installZcodeBundle(apps);
+  installZcodeHistory(paths);
+  const plan = wizard.effectivePlan();
+  assert.deepEqual(Object.keys(plan), ['orchestrate', 'implement', 'debug', 'review']);
+  // 与「3. 模型与分工」面板上的每一行一致：谁执行、模型、推理强度、是不是手动调配的
+  const rows = Object.fromEntries(wizard.inspect({ skills: skillsReady }).plan.dispatch.map((row) => [row.id, row]));
+  for (const [id, row] of Object.entries(plan)) {
+    assert.deepEqual([row.agent, row.model, row.effort, row.customized], [rows[id].agentKey, rows[id].model ?? null, rows[id].effort ?? null, Boolean(rows[id].customized)], id);
+  }
+  // 主 Agent 是 Codex：排查与实现派给 ZCode（默认推荐），评审按保存的配置留给 Codex 自己
+  assert.deepEqual([plan.orchestrate.agent, plan.implement.agent, plan.debug.agent, plan.review.agent], ['codex', 'zcode', 'zcode', 'codex']);
+  assert.deepEqual([plan.implement.customized, plan.debug.customized, plan.review.customized], [false, false, true]);
+  for (const row of Object.values(plan)) assert.deepEqual(Object.keys(row), ['agent', 'model', 'effort', 'customized']);
+  assert.equal(JSON.stringify(plan).includes(home), false, '只含路由，不含任何路径');
+  // 没选主 Agent：没有「实际分工」可言
+  assert.equal(build({ home, paths, apps }).wizard.effectivePlan(), null);
+});
