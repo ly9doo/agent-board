@@ -428,17 +428,17 @@ test('set-dispatch-plan：整份保存到 config.json、不覆盖其它字段；
   assert.deepEqual(config.inspect().dispatchPlan, {});
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')), { primaryAgent: 'antigravity', dispatchPlan: {} });
 
-  // 非法值：整份拒绝（orchestrate 固定、未知任务、未知端、非法模型名、非法推理强度、格式不对），已保存的不受影响
+  // 非法值：整份拒绝（未知任务、未知端、非法模型名、非法推理强度、格式不对；orchestrate 的端或格式不合法也一样），已保存的不受影响
   config.apply({ action: 'set-dispatch-plan', plan: { review: { agent: 'antigravity', model: 'gemini-4-hydrogen-high', effort: '' } } });
-  for (const bad of [null, [], 'gpt', 42, { orchestrate: { agent: 'codex', model: '', effort: '' } }, { unknown: { agent: 'codex' } }, { implement: { agent: 'claude' } }, { implement: { agent: 'codex', model: 'has space' } }, { implement: { agent: 'codex', model: '-m' } }, { implement: { agent: 'codex', effort: 'HIGH' } }, { implement: { agent: 'codex', effort: 'a'.repeat(25) } }, { implement: 'codex' }, { implement: { agent: 'codex', model: 5 } }]) {
+  for (const bad of [null, [], 'gpt', 42, { orchestrate: { agent: 'claude' } }, { orchestrate: 'codex' }, { orchestrate: { agent: 'codex', model: 'has space' } }, { unknown: { agent: 'codex' } }, { implement: { agent: 'claude' } }, { implement: { agent: 'codex', model: 'has space' } }, { implement: { agent: 'codex', model: '-m' } }, { implement: { agent: 'codex', effort: 'HIGH' } }, { implement: { agent: 'codex', effort: 'a'.repeat(25) } }, { implement: 'codex' }, { implement: { agent: 'codex', model: 5 } }]) {
     assert.throws(() => config.apply({ action: 'set-dispatch-plan', plan: bad }), UserError, JSON.stringify(bad));
   }
   assert.deepEqual(config.dispatchPlan(), { review: { agent: 'antigravity', model: 'gemini-4-hydrogen-high', effort: '' } });
 
-  // config.json 里的分工配置坏了：能认的认，认不了的（含 orchestrate 与未知任务）丢掉，不算错误
+  // config.json 里的分工配置坏了：能认的认（含合法的 orchestrate），认不了的（未知任务、非法的端）丢掉，不算错误
   fs.writeFileSync(path.join(boardDir, 'config.json'), JSON.stringify({ primaryAgent: 'codex', dispatchPlan: { orchestrate: { agent: 'codex' }, implement: { agent: 'nope' }, debug: { agent: 'zcode', model: 'glm-5.4', effort: '' }, review: 'x', unknown: { agent: 'codex' } } }));
   const lenient = setup(home, boardDir).config;
-  assert.deepEqual([lenient.inspect().settingsError, lenient.dispatchPlan()], [null, { debug: { agent: 'zcode', model: 'glm-5.4', effort: '' } }]);
+  assert.deepEqual([lenient.inspect().settingsError, lenient.dispatchPlan()], [null, { orchestrate: { agent: 'codex', model: '', effort: '' }, debug: { agent: 'zcode', model: 'glm-5.4', effort: '' } }]);
 });
 
 test('set-dispatch-plan：装了技能包时镜像到插件根与 Codex / ZCode 技能目录里的 dispatch-plan.json；切换主 Agent 同步更新镜像；非看板文件不覆盖', () => {
@@ -453,6 +453,7 @@ test('set-dispatch-plan：装了技能包时镜像到插件根与 Codex / ZCode 
   assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), {
     maintainedBy: 'agent-board',
     primaryAgent: 'antigravity',
+    orchestrate: null,
     tasks: { implement: null, debug: null, review: null },
     note: '由 Agent Board「记忆配置 → 3. 模型与分工」维护，请不要手工修改；tasks 只含调配过的任务（null = 按默认推荐），model / effort 为空串表示不指定、沿用该端默认',
   });
@@ -487,4 +488,16 @@ test('set-dispatch-plan：装了技能包时镜像到插件根与 Codex / ZCode 
   ]);
   assert.equal(fs.readFileSync(planFile, 'utf8'), '{"tasks":{"implement":{"agent":"codex"}}}');
   assert.deepEqual(config.inspect().dispatchPlan, { implement: { agent: 'zcode', model: 'glm-5.4', effort: '' } });
+});
+
+test('set-dispatch-plan：第 1 步（理解需求与统筹）可以选模型与推理强度，agent 记保存时的主 Agent', () => {
+  const home = sandbox();
+  const { config, boardDir } = setup(home);
+  config.apply({ action: 'set-primary-agent', agent: 'codex' });
+  config.apply({ action: 'set-dispatch-plan', plan: { orchestrate: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' } } });
+  assert.deepEqual(config.dispatchPlan(), { orchestrate: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'xhigh' } });
+  assert.deepEqual([config.inspect().dispatchPlan, JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')).dispatchPlan], [config.dispatchPlan(), config.dispatchPlan()]);
+  // 不给模型与推理强度也可以（等于沿用该端默认）
+  assert.equal(config.apply({ action: 'set-dispatch-plan', plan: { orchestrate: { agent: 'codex' } } })[0].outcome, 'updated');
+  assert.deepEqual(config.dispatchPlan(), { orchestrate: { agent: 'codex', model: '', effort: '' } });
 });

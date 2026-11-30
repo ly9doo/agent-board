@@ -1156,7 +1156,7 @@ html.modal-open { overflow: hidden; }
 /* 区块里的多列网格按内容区的实际宽度断点（容器查询）：左侧有 tab 列，内容区比视口窄一截，不能再看视口宽度。
    放在各条基础规则之后，同优先级时以后出现的为准。 */
 @container cfg-panel (min-width: 560px) { .cfg__agents { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-@container cfg-panel (min-width: 620px) { .cfg__step-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+@container cfg-panel (min-width: 620px) { .cfg__step-controls { grid-template-columns: repeat(3, minmax(0, 1fr)); } .cfg__step-controls--locked { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 @container cfg-panel (min-width: 680px) {
   .cfg__agents { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .cfg__projects, .cfg__models { grid-template-columns: repeat(2, minmax(0, 1fr)); }

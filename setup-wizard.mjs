@@ -24,8 +24,16 @@ const DISPATCH_EFFECT = Object.freeze({
   codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置',
   zcode: '写入分工配置供主 Agent 参考；因 ZCode 命令行无 --model 参数，实际模型由 ZCode 桌面端默认设置决定',
 });
-/** 「模型与分工」里可调配的三个任务（与 memory-config.mjs 的 DISPATCH_TASK_KEYS 一致）；orchestrate 固定给主 Agent。 */
+/** 「模型与分工」里可调配的三个任务（与 memory-config.mjs 的 DISPATCH_TASK_KEYS 一致）；orchestrate 固定给主 Agent，但模型与推理强度可选。 */
+/** 第 1 步（理解需求与统筹）由主 Agent 自己做：各端怎么生效（看板都无法代切模型，这里选的写进分工路由供它参考）。 */
+const ORCHESTRATE_EFFECT = Object.freeze({
+  antigravity: '由主 Agent 自己做；模型要在 Antigravity 的界面里切换，看板无法代切，这里选的模型与推理强度会写进分工路由供它参考',
+  codex: '由主 Agent 自己做；Codex 的模型要在它自己的界面里选（新开会话时按这里的选择来），看板无法代切，这里选的会写进分工路由',
+  zcode: '由主 Agent 自己做；ZCode 的模型由它自己的默认设置决定，看板无法代切，这里选的会写进分工路由供它参考',
+});
 const TASK_KEYS = Object.freeze(['implement', 'debug', 'review']);
+/** 分工配置的全部键（与 memory-config.mjs 一致）：TASK_KEYS 是可换执行 Agent 的三个任务，orchestrate 另算。 */
+const DISPATCH_PLAN_KEYS = Object.freeze(['orchestrate', ...TASK_KEYS]);
 const TASK_LABEL = Object.freeze({ implement: '实现类任务', debug: '查问题解决 bug', review: '评审' });
 const TASK_STEP = Object.freeze({
   implement: '实现类任务：写代码、跑测试、批量修改',
@@ -590,21 +598,34 @@ export function createSetupWizard({
       }
     }
 
-    // —— 四步分工：第一步锁定给主 Agent，其余三步在默认推荐之上套用已保存的调配 ——
+    // —— 四步分工：第一步由主 Agent 自己做（不能换执行 Agent，但模型与推理强度可选），其余三步在默认推荐之上套用已保存的调配 ——
     const orchModel = own?.id ?? (primary ? taskRecOf(primary, 'debug')?.model : null) ?? null;
+    const orchWhy = `主 Agent 全程负责。每个里程碑结束都把进展写回共享记忆，之后换哪个 Agent 接手都能读到同一份记录${own ? `；按你保存的派发偏好，它自己执行时优先用 ${own.id}（需要在 ${primaryLabel} 的界面里切换）` : orchModel ? `；复杂统筹建议用 ${orchModel}（仅供参考，需在 ${primaryLabel} 的界面里切换）` : ''}`;
+    const orchRec = { agentKey: primary ?? null, agent: primaryLabel, model: orchModel, effort: null, why: orchWhy };
+    const orchSaved = savedPlan.orchestrate ?? null;
+    // 这一项只对保存时的主 Agent 有效：换了主 Agent 就按默认推荐来，并写明原因
+    let orchApplied = { model: orchModel, effort: null, customized: false, why: orchWhy };
+    if (orchSaved && primary && orchSaved.agent === primary) {
+      orchApplied = {
+        model: orchSaved.model || null,
+        effort: orchSaved.effort || null,
+        customized: true,
+        why: `已按你保存的分工配置：理解需求与统筹这一步由 ${primaryLabel} 自己做${orchSaved.model ? `、用 ${orchSaved.model}` : '（不指定模型，沿用该端默认）'}${orchSaved.effort ? `，推理强度 ${orchSaved.effort}` : ''}；默认推荐是 ${orchModel ? `${primaryLabel} 用 ${orchModel}` : `沿用 ${primaryLabel} 的默认`}（${orchWhy}）`,
+      };
+    } else if (orchSaved) {
+      orchApplied = { model: orchModel, effort: null, customized: false, why: `已保存的调配（这一步给 ${AGENT_LABEL[orchSaved.agent] ?? orchSaved.agent}）当前不可用：这一步固定由当前主 Agent ${primaryLabel} 自己做，先按默认推荐执行` };
+    }
     const dispatch = [{
       id: 'orchestrate',
       step: '理解需求 · 拆分任务 · 验收结果 · 写回共享记忆',
-      editable: false,
+      // 执行 Agent 固定为主 Agent（不能换）；模型与推理强度可以自己选
+      editable: true,
       canChangeAgent: false,
       agentKey: primary ?? null,
       agent: primaryLabel,
-      model: orchModel,
-      effort: null,
-      customized: false,
-      recommended: { agentKey: primary ?? null, agent: primaryLabel, model: orchModel, effort: null, why: '' },
-      why: `主 Agent 全程负责。每个里程碑结束都把进展写回共享记忆，之后换哪个 Agent 接手都能读到同一份记录${own ? `；按你保存的派发偏好，它自己执行时优先用 ${own.id}（需要在 ${primaryLabel} 的界面里切换）` : orchModel ? `；复杂统筹建议用 ${orchModel}（仅供参考，需在 ${primaryLabel} 的界面里切换）` : ''}`,
-      effect: primary ? DISPATCH_EFFECT[primary] : null,
+      ...orchApplied,
+      recommended: orchRec,
+      effect: primary ? ORCHESTRATE_EFFECT[primary] : null,
     }];
     for (const task of TASK_KEYS) {
       const def = defaults[task];
@@ -663,8 +684,8 @@ export function createSetupWizard({
     }
     const saved = AGENT_KEYS.filter((key) => preferredOf(key).length);
     if (saved.length) notes.push(`已经保存过派发偏好（${saved.map((key) => AGENT_LABEL[key]).join('、')}）：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的）。`);
-    const customizedTasks = TASK_KEYS.filter((task) => dispatch.some((row) => row.id === task && row.customized));
-    if (customizedTasks.length) notes.push(`已经保存了分工配置（${customizedTasks.map((task) => TASK_LABEL[task]).join('、')}）：这几个任务按你在「3. 模型与分工」里的调配执行，其余按默认推荐；在面板里点「恢复默认」或「恢复全部默认」并保存可以改回。`);
+    const customizedTasks = DISPATCH_PLAN_KEYS.filter((task) => dispatch.some((row) => row.id === task && row.customized));
+    if (customizedTasks.length) notes.push(`已经保存了分工配置（${customizedTasks.map((task) => task === 'orchestrate' ? '理解需求与统筹' : TASK_LABEL[task]).join('、')}）：这几个任务按你在「3. 模型与分工」里的调配执行，其余按默认推荐；在面板里点「恢复默认」或「恢复全部默认」并保存可以改回。`);
     return { dispatch, roles, alerts: [], notes };
   }
 
