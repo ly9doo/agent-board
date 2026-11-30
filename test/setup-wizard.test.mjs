@@ -98,7 +98,7 @@ test('向导：全新机器上各端都未安装——不给推荐、没有模�
   assert.deepEqual(info.agents.map((agent) => agent.cli), [null, { path: null, source: null, ready: false }, { path: null, source: null, ready: false }]);
   assert.deepEqual([info.recommended, info.primary, info.planFor, info.models, info.node.ready], [null, null, null, [], false]);
   assert.deepEqual(info.plan.dispatch.map((row) => [row.id, row.step, row.agent, row.model, row.editable, row.canChangeAgent]), [
-    ['orchestrate', '理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', '（未选择）', null, false, false],
+    ['orchestrate', '理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', '（未选择）', null, true, false],
     ['implement', '实现类任务：写代码、跑测试、批量修改', '（未选择）', null, true, false],
     ['debug', '查问题 · 解决 bug：复现、定位根因、修复、回归验证', '（未选择）', null, true, false],
     ['review', '只读排查 · 代码评审', '（未选择）', null, true, false],
@@ -482,7 +482,7 @@ test('向导：没有可派发的对象时，下拉锁定的原因写的是「�
   assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
 });
 
-test('向导：四步结构——orchestrate 锁定不可编辑，其余三步可调配；agentOptions 标出可选项与效果说明', () => {
+test('向导：四步结构——orchestrate 不能换执行 Agent 但可选模型，其余三步可调配；agentOptions 标出可选项与效果说明', () => {
   const home = tempDir('agent-board-wizard-');
   const registry = [
     { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
@@ -495,7 +495,7 @@ test('向导：四步结构——orchestrate 锁定不可编辑，其余三步�
   installZcodeBundle(apps);
   const info = wizard.inspect({ skills: skillsReady });
   assert.deepEqual(info.plan.dispatch.map((row) => [row.id, row.editable, row.canChangeAgent, row.customized]), [
-    ['orchestrate', false, false, false],
+    ['orchestrate', true, false, false],
     ['implement', true, true, false],
     ['debug', true, true, false],
     ['review', true, true, false],
@@ -658,4 +658,30 @@ test('向导（Windows）：ZCode 的入口在安装根目录下、Codex 认 PAT
   assert.match(info.cliHints.codex, /%APPDATA%\\npm/);
   assert.match(info.cliHints.codex, /%LOCALAPPDATA%\\Microsoft\\WinGet\\Links/);
   assert.match(info.cliHints.zcode, /%LOCALAPPDATA%\\Programs\\ZCode/);
+});
+
+test('向导：第 1 步（理解需求与统筹）不能换执行 Agent，但已保存的模型与推理强度生效；换了主 Agent 后那一项不再适用', () => {
+  const registry = [
+    { agent: 'zcode', id: 'glm-x-fast', provider: 'zhipu', effort: 'low', calls: 30, outputTokens: 60_000, durationSamples: 10, avgDurationMs: 10_000, lastAtMs: DAY + 5_000 },
+    { agent: 'codex', id: 'gpt-x', provider: 'openai', effort: null, calls: 2, outputTokens: 900, durationSamples: 2, avgDurationMs: 3_000, lastAtMs: DAY + 6_000 },
+  ];
+  const saved = { orchestrate: { agent: 'antigravity', model: 'claude-opus-5-5-max', effort: '' } };
+  const home = tempDir('agent-board-wizard-');
+  const { wizard, paths, apps } = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'antigravity', dispatchPlan: () => saved });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const info = wizard.inspect({ skills: skillsReady });
+  const row = info.plan.dispatch[0];
+  assert.deepEqual([row.id, row.agentKey, row.model, row.effort, row.customized, row.editable, row.canChangeAgent], ['orchestrate', 'antigravity', 'claude-opus-5-5-max', null, true, true, false]);
+  assert.match(row.why, /已按你保存的分工配置：理解需求与统筹这一步由 Antigravity 自己做、用 claude-opus-5-5-max/);
+  // 默认推荐与生效说明：这一步不派发，是主 Agent 自己做，模型只能在它自己的界面里切换
+  assert.deepEqual([row.recommended.model, row.recommended.agentKey, /Antigravity 的界面里切换/.test(row.effect), /派发脚本/.test(row.effect)], ['gemini-4-hydrogen-high', 'antigravity', true, false]);
+  assert.ok(info.plan.notes.some((line) => /已经保存了分工配置（理解需求与统筹）/.test(line)), JSON.stringify(info.plan.notes));
+  // 换了主 Agent：这一项不再适用，按默认推荐显示并写明原因
+  const switched = build({ home, registry, catalog: fakeCatalog, primaryAgent: 'codex', dispatchPlan: () => saved }).wizard.inspect({ skills: skillsReady }).plan.dispatch[0];
+  // 默认推荐按 Codex 近期用得最多的模型给（登记簿里的 gpt-x）
+  assert.deepEqual([switched.agentKey, switched.model, switched.effort, switched.customized], ['codex', 'gpt-x', null, false]);
+  assert.match(switched.why, /已保存的调配（这一步给 Antigravity）当前不可用：这一步固定由当前主 Agent Codex 自己做，先按默认推荐执行/);
+  assert.match(switched.effect, /Codex 的模型要在它自己的界面里选/);
 });

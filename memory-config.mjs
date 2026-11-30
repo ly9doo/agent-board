@@ -110,15 +110,17 @@ const sameDispatchModels = (a, b) => {
   return keys.length === Object.keys(b).length && keys.every((key) => JSON.stringify(a[key]) === JSON.stringify(b[key]));
 };
 
-/** 「模型与分工」里可按任务调配的三个任务；orchestrate（理解需求与统筹）固定由主 Agent 负责，不接受配置。 */
+/** 「模型与分工」里可按任务调配的三个任务（执行 Agent、模型与推理强度都可以换）。 */
 export const DISPATCH_TASK_KEYS = Object.freeze(['implement', 'debug', 'review']);
+/** 分工配置里的全部键：多一个 orchestrate（理解需求与统筹）——执行 Agent 固定为主 Agent，但用的模型与推理强度可以自己选。 */
+export const DISPATCH_PLAN_KEYS = Object.freeze(['orchestrate', ...DISPATCH_TASK_KEYS]);
 /** 推理强度：小写字母、最多 24 个字符（与各端的档位名一致）。 */
 export const EFFORT_RE = /^[a-z]{1,24}$/;
 
 /**
  * 分工配置的规范化：{ implement: { agent, model, effort }, … }。model / effort 为空串表示「不指定，沿用该端默认」。
- * strict（来自请求）时格式不对就报错——包括试图修改 orchestrate；否则（来自 config.json）静默丢弃不合法的项，
- * 启动不因为一个字段坏了就失败。
+ * strict（来自请求）时格式不对就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
+ * orchestrate 的 agent 记的是保存时的主 Agent：之后换了主 Agent，这一项就不再适用（向导按默认推荐显示并写明原因）。
  */
 export function normalizeDispatchPlan(raw, strict = false) {
   const fail = (message) => {
@@ -130,11 +132,7 @@ export function normalizeDispatchPlan(raw, strict = false) {
   }
   const out = {};
   for (const [key, value] of Object.entries(raw)) {
-    if (key === 'orchestrate') {
-      fail('理解需求与统筹步骤固定由主 Agent 负责，不可修改');
-      continue;
-    }
-    if (!DISPATCH_TASK_KEYS.includes(key)) {
+    if (!DISPATCH_PLAN_KEYS.includes(key)) {
       fail(`未知的任务：${String(key).slice(0, 40)}`);
       continue;
     }

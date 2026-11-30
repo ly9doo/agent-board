@@ -5,7 +5,7 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.0';
+const PLUGIN_VERSION = '1.6.1';
 
 export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
@@ -45,6 +45,8 @@ export function dispatchPlanJson(primaryAgent, plan) {
   return `${JSON.stringify({
     maintainedBy: PREF_OWNER,
     primaryAgent: primaryAgent ?? null,
+    // 第 1 步（理解需求与统筹）：主 Agent 自己做时建议用的模型与推理强度（agent 记保存时的主 Agent）
+    orchestrate: plan.orchestrate ?? null,
     tasks: {
       implement: plan.implement ?? null,
       debug: plan.debug ?? null,
@@ -144,6 +146,7 @@ trigger: always_on
    - **严禁**将任何密码、Token 或完整 API Key 写入 \`${memoryDir}\`。
 4. **跨工具派活**：
    - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护；没写的任务按主 Agent 当场的判断）；
+   - 主 Agent 自己做理解需求、拆分任务与验收时，建议用同一路由里 \`orchestrate\` 记的模型与推理强度（在 Agent Board「记忆配置 → 3. 模型与分工」第 1 步配置；只是建议，模型在你自己的界面里切换）；
    - 派发给 Codex 执行、续跑或评审时，使用 \`delegate-to-codex\` 技能，并带 \`--task <implement|debug|review>\`；
    - 派发给智谱 ZCode 执行或续跑时，使用 \`delegate-to-zcode\` 技能；
    - **只有主 Agent 发起派发，且只派一层**：被派发出去的会话只是执行者，它们的环境里带着 \`AGENT_BOARD_DISPATCHED\`，不得再派发（派发脚本会直接拒绝）。你自己就是被派发来的执行者时，请自己完成任务。

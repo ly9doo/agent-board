@@ -252,7 +252,7 @@ test('skills-installer: 插件根的 dispatch-plan.json 镜像——装包后写
     // 选了主 Agent：写入（只有 primaryAgent 与 tasks 路由元信息，绝无凭据）
     primary = 'antigravity';
     assert.deepEqual(installer.writeDispatchPlan(memoryDir), { root: 'plugin', file: planFile, rel: 'dispatch-plan.json', outcome: 'created', message: '已把分工路由写进插件目录' });
-    assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), { maintainedBy: 'agent-board', primaryAgent: 'antigravity', tasks: { implement: null, debug: null, review: null }, note });
+    assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), { maintainedBy: 'agent-board', primaryAgent: 'antigravity', orchestrate: null, tasks: { implement: null, debug: null, review: null }, note });
     // 变了更新、没变不写、清空后 tasks 全为 null（文件不删）
     plan = { implement: { agent: 'codex', model: 'gpt-x', effort: 'high' } };
     assert.equal(installer.writeDispatchPlan(memoryDir).outcome, 'updated');
@@ -273,7 +273,7 @@ test('skills-installer: 插件根的 dispatch-plan.json 镜像——装包后写
     plan = { debug: { agent: 'zcode', model: 'glm-5.4', effort: '' } };
     const results = installer.install({ items: ['delegate-to-zcode'], memoryDir });
     assert.deepEqual(results.filter((row) => row.item === 'dispatch-plan.json').map((row) => row.outcome), ['created']);
-    assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), { maintainedBy: 'agent-board', primaryAgent: 'codex', tasks: { implement: null, debug: { agent: 'zcode', model: 'glm-5.4', effort: '' }, review: null }, note });
+    assert.deepEqual(JSON.parse(fs.readFileSync(planFile, 'utf8')), { maintainedBy: 'agent-board', primaryAgent: 'codex', orchestrate: null, tasks: { implement: null, debug: { agent: 'zcode', model: 'glm-5.4', effort: '' }, review: null }, note });
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

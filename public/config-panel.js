@@ -56,7 +56,7 @@
   const MAX_PROJECTS = 20;
   /** 与服务端一致（服务端仍是最终判定）：可按任务调配的三个任务；不带某一步提交 = 该步恢复默认推荐。 */
   const DISPATCH_TASKS = ['implement', 'debug', 'review'];
-  const TASK_NAME = { implement: '实现', debug: '查问题', review: '评审' };
+  const TASK_NAME = { orchestrate: '理解需求与统筹', implement: '实现', debug: '查问题', review: '评审' };
   /** 所选 Agent 在这一步怎么生效（与服务端 DISPATCH_EFFECT 同义，按当前草稿实时展示）。 */
   const AGENT_EFFECT = {
     antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切。',
@@ -474,7 +474,8 @@
   const savedPlan = () => state.config?.wizard?.dispatchPlan ?? state.config?.dispatchPlan ?? {};
   const planRows = () => wizardOf()?.plan?.dispatch ?? [];
   const rowOf = (id) => planRows().find((row) => row.id === id) ?? null;
-  const editableRows = () => DISPATCH_TASKS.map(rowOf).filter(Boolean);
+  /** 可调配的步骤：第 1 步（只能选模型与推理强度）与后三步。 */
+  const editableRows = () => ['orchestrate', ...DISPATCH_TASKS].map(rowOf).filter(Boolean);
   const catalogGroupOf = (agentKey) => (wizardOf()?.catalog ?? []).find((group) => group.key === agentKey) ?? null;
   const catalogModelOf = (agentKey, modelId) => (catalogGroupOf(agentKey)?.models ?? []).find((model) => model.id === modelId) ?? null;
   const stepSelect = (task, field) => refs.body.querySelector(`.cfg__step[data-step="${task}"] .cfg__select[data-field="${field}"]`);
@@ -692,7 +693,7 @@
     return wrap;
   }
 
-  /** 一张步骤卡：orchestrate 锁定展示（主 Agent 固定）；其余三步带三个下拉与生效说明。 */
+  /** 一张步骤卡：orchestrate（理解需求与统筹）固定由主 Agent 执行——没有执行 Agent 的下拉，但模型与推理强度可选；其余三步带三个下拉与生效说明。 */
   function stepCard(row) {
     const item = el('li', 'cfg__step');
     item.dataset.step = row.id;
@@ -701,40 +702,41 @@
     const body = el('div', 'cfg__step-body');
     body.append(head);
 
-    if (!row.editable) {
-      item.dataset.locked = '';
-      head.append(chip('主 Agent 固定', 'idle', '理解需求与统筹步骤固定由主 Agent 负责，不可调配'));
-      head.append(chip(row.agent, row.agentKey ? 'completed' : 'blocked'));
-      const who = el('span', 'cfg__step-who');
-      if (row.model) who.append(chip(row.model, 'idle', '复杂统筹的参考模型，需在该 Agent 自己的界面里切换'));
-      if (who.childElementCount) body.append(who);
-      body.append(note(row.why));
-      if (row.effect) body.append(note(row.effect));
-      item.append(body);
-      return item;
-    }
-
+    const agentLocked = row.id === 'orchestrate';
     const draft = state.planDraft?.[row.id] ?? { agent: '', model: '', effort: '' };
     const rec = row.recommended ?? {};
     const matchesRec = sameChoice(draft, { agent: rec.agentKey ?? '', model: rec.model ?? '', effort: rec.effort ?? '' });
     if (rowDirty(row)) item.dataset.dirty = '';
-    head.append(chip(matchesRec ? '默认推荐' : '已调配', matchesRec ? 'idle' : 'completed'));
+    if (agentLocked) {
+      item.dataset.locked = '';
+      head.append(chip('主 Agent 固定', 'idle', '理解需求与统筹固定由主 Agent 执行，不能换执行 Agent；用的模型与推理强度可以自己选'));
+      head.append(chip(row.agent, row.agentKey ? 'completed' : 'blocked'));
+      if (!matchesRec) head.append(chip('已调配', 'completed'));
+    } else {
+      head.append(chip(matchesRec ? '默认推荐' : '已调配', matchesRec ? 'idle' : 'completed'));
+    }
     if (!matchesRec) {
       const reset = button('恢复默认', 'btn--ghost cfg__step-reset', 'refresh', `reset-${row.id}`);
       reset.addEventListener('click', () => {
         setPlanDraft(row.id, { agent: rec.agentKey ?? '', model: rec.model ?? '', effort: rec.effort ?? '' }, `${TASK_NAME[row.id]}：已恢复默认推荐`);
-        focusStepSelect(row.id, 'agent');
+        focusStepSelect(row.id, agentLocked ? 'model' : 'agent');
       });
       head.append(reset);
     }
 
     const controls = el('div', 'cfg__step-controls');
-    controls.append(agentField(row, draft), modelField(row, draft));
+    if (agentLocked) controls.classList.add('cfg__step-controls--locked');
+    else controls.append(agentField(row, draft));
+    controls.append(modelField(row, draft));
     const effort = effortField(row, draft);
     if (effort) controls.append(effort);
     body.append(controls);
-    if (draft.agent && AGENT_EFFECT[draft.agent]) body.append(note(AGENT_EFFECT[draft.agent]));
-    body.append(note(matchesRec ? `默认推荐依据：${rec.why || row.why}` : planRecText(row)));
+    if (agentLocked && !draft.agent) {
+      body.append(text('p', 'cfg__select-help', '还没选主 Agent：先到「2. 选择主 Agent」里选好，再回来选模型'));
+    }
+    if (!agentLocked && draft.agent && AGENT_EFFECT[draft.agent]) body.append(note(AGENT_EFFECT[draft.agent]));
+    if (agentLocked && row.effect) body.append(note(row.effect));
+    body.append(note(matchesRec ? row.why : planRecText(row)));
     item.append(body);
     return item;
   }
@@ -864,7 +866,7 @@
     const badge = planStatus();
     sectionHead(section, 'gauge', 'cfg-h-plan', '3. 模型与分工', chip(badge.label, badge.tone, badge.tone === 'completed' ? '在步骤卡片里点「恢复默认」或下方「恢复全部默认」可改回' : undefined));
     const alerts = plan.alerts ?? [];
-    section.append(note(`按${wizard.primary ? '你选的' : '推荐的'}主 Agent ${plan.dispatch[0]?.agent ?? '（未选择）'}给出默认推荐，每一步都写明依据。第一步（理解与统筹）固定由主 Agent 负责；实现、查问题、评审三类任务可以按需调配执行 Agent 与模型，改完点「保存分工配置」。`));
+    section.append(note(`按${wizard.primary ? '你选的' : '推荐的'}主 Agent ${plan.dispatch[0]?.agent ?? '（未选择）'}给出默认推荐，每一步都写明依据。第一步（理解与统筹）固定由主 Agent 执行，不能换执行 Agent，但用的模型与推理强度可以自己选；实现、查问题、评审三类任务可以按需调配执行 Agent 与模型，改完点「保存分工配置」。`));
     for (const line of alerts) section.append(note(line, 'blocked'));
 
     const steps = el('ol', 'cfg__steps');
