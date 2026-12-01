@@ -1,6 +1,5 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { AGENT_CAPABILITIES, AGENT_KEYS } from './agent-registry.mjs';
 import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 
 export class SkillsError extends Error {}
@@ -12,68 +11,28 @@ const PLUGIN_VERSION = '1.6.4';
  * ZCode 派发助手的源码：随看板一起打包的 zcode-protocol-dispatch.mjs，安装时原样复制进 delegate-to-zcode 技能包的 scripts/ 下。
  * ZCode 命令行没有指定模型的参数，派发脚本要按分工路由给会话指定模型时靠它走 ZCode 的 app-server 协议。
  * 读不到（极旧的打包漏了这个文件）时技能包里就不带助手，脚本会提示并按 ZCode 默认模型派发。
- * 助手是统一核心的薄封装：真正派发时动态 import 同目录的几个模块（统一核心、ZCode 适配器、桌面索引、协议客户端、调用方身份、注册表），
- * 所以这些传递依赖也要一起复制进 scripts/——只拷助手一个文件时它能回答 --help，但派发会报「必须整包安装」。
  */
 const HELPER_NAME = 'zcode-dispatch.mjs';
 let HELPER_SOURCE = '';
 try { HELPER_SOURCE = fs.readFileSync(new URL('./zcode-protocol-dispatch.mjs', import.meta.url), 'utf8'); } catch { /* 见上 */ }
-/** 相对导入：from './x.mjs' / import './x.mjs' / import('./x.mjs')。只认同目录下单个 .mjs 文件名，不跟随路径。 */
-const RELATIVE_IMPORT_RE = /(?:from\s*|import\s*\(\s*|import\s*)['"]\.\/([^'"]+)['"]/g;
-/**
- * 一个随技能包走的源码文件的全部传递依赖（不含它自己）：从源码里的相对导入一路追到底；
- * 任何一个读不到就不带它（安装目录缺模块时入口会如实报错，不会静默跑成别的方式）。
- */
-function transitiveDependencies(source, selfName) {
-  const sources = new Map();
-  const queue = [source];
-  while (queue.length) {
-    const text = queue.pop();
-    for (const [, name] of text.matchAll(RELATIVE_IMPORT_RE)) {
-      if (!/^[A-Za-z0-9._-]+\.mjs$/.test(name) || name === selfName || sources.has(name)) continue;
-      try { sources.set(name, fs.readFileSync(new URL(`./${name}`, import.meta.url), 'utf8')); } catch { sources.set(name, null); continue; }
-      queue.push(sources.get(name));
-    }
-  }
-  return [...sources].filter(([, text]) => text !== null).map(([name, text]) => ({ name, source: text }));
-}
-const HELPER_DEPS = HELPER_SOURCE ? transitiveDependencies(HELPER_SOURCE, HELPER_NAME) : [];
 
-/**
- * 统一派发入口的源码：随看板一起打包的 native-dispatch-cli.mjs。Codex 派发脚本的缺省方式靠它走 Codex 的原生协议（app-server），
- * 并在发送前确认这个会话已在 Codex 桌面端的列表里；所以它和它的全部传递依赖（统一核心、三端适配器、桌面索引、协议客户端、
- * 调用方身份、定位、注册表）一起复制进 delegate-to-codex 的 scripts/ 下。读不到时技能包里不带入口：脚本的缺省方式如实阻断（退出码 6），不回退到旧方式。
- */
-const CLI_NAME = 'native-dispatch-cli.mjs';
-let CLI_SOURCE = '';
-try { CLI_SOURCE = fs.readFileSync(new URL(`./${CLI_NAME}`, import.meta.url), 'utf8'); } catch { /* 见上 */ }
-const CLI_DEPS = CLI_SOURCE ? transitiveDependencies(CLI_SOURCE, CLI_NAME) : [];
-
-/**
- * 走派发技能包的目标：注册表里派发入口为 skills 的一端（Codex / ZCode），包名 delegate-to-<agent>。
- * Gemini 走本地 MCP 工具（agent-board-mcp.mjs，见 AGENT_CAPABILITIES.gemini.entry），不装技能包；Antigravity 只当派发方。
- */
-const SKILL_TARGETS = Object.freeze(AGENT_KEYS.filter((key) => AGENT_CAPABILITIES[key].entry === 'skills'));
-const packageOf = (key) => `delegate-to-${key}`;
-const byTarget = (render) => Object.freeze(Object.fromEntries(SKILL_TARGETS.map((key) => [key, render(key)])));
-
-export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', ...SKILL_TARGETS.map(packageOf)]);
+export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
 
 /** 派发技能包与被派发的一端一一对应；用户的派发偏好镜像在各自包的 scripts/ 下，派发技能运行时读它。 */
-const DISPATCH_AGENT_OF = Object.freeze(Object.fromEntries(SKILL_TARGETS.map((key) => [packageOf(key), key])));
-const DISPATCH_PACKAGE_OF = byTarget(packageOf);
+const DISPATCH_AGENT_OF = Object.freeze({ 'delegate-to-codex': 'codex', 'delegate-to-zcode': 'zcode' });
+const DISPATCH_PACKAGE_OF = Object.freeze({ codex: 'delegate-to-codex', zcode: 'delegate-to-zcode' });
 /**
  * 两个安装位置：plugin = Antigravity 的插件目录（包在 skills/<包名>/ 下）；agents = 用户级技能目录 ~/.agents/skills
  * （Codex 与 ZCode 都从这里读取技能，包在 <包名>/ 下）。两个派发技能包在两处各装一份，这样无论主 Agent 选哪一端都能派发。
  */
 const PREF_REL = Object.freeze({
-  plugin: byTarget((key) => `skills/${packageOf(key)}/scripts/dispatch-models.json`),
-  agents: byTarget((key) => `${packageOf(key)}/scripts/dispatch-models.json`),
+  plugin: Object.freeze({ codex: 'skills/delegate-to-codex/scripts/dispatch-models.json', zcode: 'skills/delegate-to-zcode/scripts/dispatch-models.json' }),
+  agents: Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-models.json', zcode: 'delegate-to-zcode/scripts/dispatch-models.json' }),
 });
-/** 用户级技能目录里只允许写派发技能包自己的文件夹。 */
-const AGENTS_ROOT_ALLOWED = Object.freeze(SKILL_TARGETS.map((key) => `${packageOf(key)}/`));
+/** 用户级技能目录里只允许写两个派发技能包自己的文件夹。 */
+const AGENTS_ROOT_ALLOWED = Object.freeze(['delegate-to-codex/', 'delegate-to-zcode/']);
 /** 用户级技能目录里，分工路由跟着每个派发脚本走（脚本同目录）。 */
-const PACKAGE_PLAN_REL = byTarget((key) => `${packageOf(key)}/scripts/dispatch-plan.json`);
+const PACKAGE_PLAN_REL = Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-plan.json', zcode: 'delegate-to-zcode/scripts/dispatch-plan.json' });
 const ROOT_LABEL = Object.freeze({ plugin: 'Antigravity 插件目录', agents: 'Codex / ZCode 技能目录' });
 const PREF_OWNER = 'agent-board';
 
@@ -274,7 +233,6 @@ function dispatchRuleMd(selfAgent) {
 
 - **只有主 Agent 发起派发，且只派一层。** 主 Agent 是 Agent Board「记忆配置 → 2. 选择主 Agent」里选定的那一端（分工路由 \`dispatch-plan.json\` 的 \`primaryAgent\`）；被派发出去的会话只是执行者，由它自己完成任务。
 - **你自己就是被派发来的执行者时**（环境里有 \`AGENT_BOARD_DISPATCHED\`），不要使用任何派发技能：派发脚本会直接拒绝从这类会话里再发起派发（只读的 list-* 除外）。
-- **调用派发脚本必须带 \`--primary <你的身份>\`**（bash 与 PowerShell 脚本一样，两个派发技能一样）：按你当前所在的客户端固定填写——从 Codex 里调用填 \`codex\`，从 ZCode 里填 \`zcode\`，从 Gemini 里填 \`gemini\`，从 Antigravity 里填 \`antigravity\`。脚本把它原样透传给派发入口，入口再与分工路由里的主 Agent 核对，一致才发出。缺失或不合法 → 参数错误（退出码 2），什么都不启动；与路由里的主 Agent 不一致 → 阻断（退出码 6），任务不发出。身份不从路由文件里读、不由任务说明自报——同一个技能包可以由不同的主 Agent 读取，只有调用方自己知道自己在哪一端。这是本机的编排约定，不是操作系统级鉴权。
 - 主 Agent 是 ${selfAgent} 时不要用本技能（那是派给你自己）：要把任务派给另一端，用另一个派发技能。
 - 派发脚本会自动在任务说明前加一段「你是被派发的执行者，不要再派发」的前言，并把 \`AGENT_BOARD_DISPATCHED\` 传给被派发的会话，不需要你自己写。
 - **在受限沙箱里派发会被拦**（例如 Codex 默认的只读沙箱）：被派发的命令行要联网，还要写它自己的会话目录（ZCode 写 \`~/.zcode\`，Codex 写 \`~/.codex\`），沙箱会报 \`Operation not permitted\` 或 \`can't create temp file for here document\`。遇到这类报错时，用你的审批机制向用户申请**在沙箱外运行这一条命令**（或请用户以允许联网与写入的权限启动你），不要换别的方式绕过。把任务说明作为参数传入（\`exec … "$prompt"\`，\`prompt\` 是一个多行的 shell 变量）可以避开 heredoc 的临时文件问题。
@@ -292,69 +250,38 @@ description: 当你是主 Agent 时，直接通过本机 Codex CLI 将开发、�
 
 本机已安装 Codex CLI，复用 \`~/.codex\` 现有登录态、模型配置、技能与历史会话：
 - **Codex 二进制**：macOS 上 ChatGPT.app 内置的 Codex CLI 优先，找不到时用 PATH 上的 \`codex\`；Windows 上先找 PATH 上的 \`codex\`（.exe / .cmd / .bat），再找 npm 全局目录与 WinGet 的 Links 目录。两个平台都可用环境变量 \`CODEX_BIN\` 指定
-- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-codex/scripts/codex-dispatch.sh\`；Windows 用同目录的 \`codex-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）。同目录还有统一派发入口 \`native-dispatch-cli.mjs\` 与它依赖的统一核心模块（缺省方式整条路都走它，用 Node 运行，两个平台同一份；技能包必须整包安装）。装在${home.where}
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-codex/scripts/codex-dispatch.sh\`；Windows 用同目录的 \`codex-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3）。装在${home.where}
 
-${dispatchRuleMd('Codex')}## 缺省方式：原生会话 + 发送前确认（client-required）
+${dispatchRuleMd('Codex')}## 安全与边界红线（强制）
 
-- 缺省（不带 \`--board-visible\`）时，\`exec\` 走 Codex 自带的 app-server 协议在 Codex 桌面端建一个原生线程，**发任务之前**先在 Codex 桌面端自己的会话目录里按本次线程 ID 精确确认它已收录，确认了才把任务发过去，然后等这一轮结束，把最后一条回复的精简摘要打印到标准输出（\`--out\` 指定的文件里也是它）。被派发的线程会出现在 Codex 桌面端的线程列表里，用户可以直接在 Codex 里接着看。
-- **确认不了就阻断**（退出码 6）：任务没有发出，脚本不会退回 \`codex exec\`——\`codex exec\` 建的线程不保证出现在 Codex 客户端的列表里。任务说明只经临时文件和协议标准输入传递，不进任何进程的命令行参数。
-- **退出码**：0 成功 · 1 任务已发出但失败（线程已经跑过，**不要原样再派一遍**，先看线程）· 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断。遇到 6 时把标准错误里的原因如实告诉用户；需要用户在 Codex 客户端列表里看到这个任务时，不要改用 \`--board-visible\` 绕过。
-- **显式兼容模式 \`--board-visible\`**：旧的 \`codex exec\` 命令行方式，不确认 Codex 客户端的列表（线程可能不出现在列表里）。续跑旧会话（\`resume\`）、\`codex review\`、\`--worktree\`、\`--ephemeral\` 与自定义 \`--sandbox\` 只在这种模式下支持。只有用户明确接受「不用出现在 Codex 客户端列表里」时才用。
-- **代码评审**：缺省方式用 \`exec --task review --cwd DIR\`，把评审要求（范围、基准分支或提交）写进任务说明（只读沙箱）；要用 \`codex review\` 的专用流程时显式加 \`--board-visible\`。
-
-## 安全与边界红线（强制）
-
-1. **默认只读**：未获用户明确要求改代码/写文件时，默认使用 \`read-only\` 沙箱（缺省方式下线程与这一轮都跑在只读沙箱里，审批一律 never）。
-2. **改代码需明确范围**：需要 Codex 修改工作区文件时，使用 \`--write\`（\`workspace-write\` 沙箱）。缺省方式下可写线程**只开放工作区这一个目录**（共享记忆目录等别处不可写，需要写时显式 \`--board-visible\`，那一路会自动挂载 \`--add-dir ${memoryDir}\`）；并行开发时可加 \`--worktree\`（仅 \`--board-visible\`）。
+1. **默认只读**：未获用户明确要求改代码/写文件时，默认使用 \`read-only\` 沙箱。
+2. **改代码需明确范围**：需要 Codex 修改工作区文件时，使用 \`--write\`（\`workspace-write\` 沙箱，并自动挂载 \`--add-dir ${memoryDir}\`）；并行开发时可加 \`--worktree\`。
 3. **禁止盲开危险开关**：除非用户明确要求且已确认范围，不要使用 \`--dangerously-bypass-approvals-and-sandbox\`。
 4. **生产与凭据红线**：严禁向 Codex 提示词写入密码、Token 或完整 API Key。
 
 ## 用哪个模型与推理强度
 
-- 派发时带 \`--task <implement|debug|review>\`：脚本按分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）里对应任务的路由选模型与推理强度（\`tasks\` 里手动调配过的条目优先，没有就看 \`effective\` 里的默认推荐；两者都要求这一任务派给了 Codex），再交给统一派发入口：缺省方式建线程时就切到这个模型（模型不在 Codex 的可用列表里就阻断、任务不发出，退出码 6）；\`--board-visible\` 下模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
+- 派发时带 \`--task <implement|debug|review>\`：脚本按分工路由 \`dispatch-plan.json\`（先找脚本同目录，没有再找 Antigravity 插件根）里对应任务的路由选模型与推理强度（\`tasks\` 里手动调配过的条目优先，没有就看 \`effective\` 里的默认推荐；两者都要求这一任务派给了 Codex）——模型经 \`-m\` 传入，推理强度经 \`-c model_reasoning_effort=<档位>\` 传入。
 - 临时换模型 / 档位：加 \`--model <模型名>\` 或 \`--effort <档位>\`（也可设环境变量 \`CODEX_DISPATCH_MODEL\` / \`CODEX_DISPATCH_EFFORT\`）。取值优先级：命令行 > 环境变量 > \`dispatch-plan.json\` 的任务路由 > 同目录旧版 \`dispatch-models.json\`（\`models\` 的第一个）> Codex 自身默认。
 - 路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」按任务调配并保存后写入，不要手工改这些文件。
 
 ## 常用派活模式
 
-下面两个例子按「从 ZCode 里调用」写成（\`--primary zcode\`）；从 Gemini 或 Antigravity 里调用时换成你自己的身份（\`gemini\` / \`antigravity\`）。
-
 \`\`\`bash
 cat <<'EOF' | "$HOME/${root === 'plugin' ? '.gemini/config/plugins/shared-memory/skills' : '.agents/skills'}/delegate-to-codex/scripts/codex-dispatch.sh" exec \\
-  --primary zcode \\
-  --task review \\
   --cwd /path/to/repo \\
   --out /tmp/codex-last-msg.md
-请先阅读 ${memoryDir}/MEMORY.md，然后只读评审当前的改动 ...
+请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
 EOF
 \`\`\`
-\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell
-$prompt = @'
-请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...
-'@
-powershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`
-  --primary zcode \`
-  --task debug \`
-  --cwd C:\\path\\to\\repo \`
-  --out "$env:TEMP\\codex-last-msg.md" \`
-  $prompt
-\`\`\``;
+\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\codex-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
 function codexDispatchSh(memoryDir) {
   return `#!/usr/bin/env bash
 set -euo pipefail
 
-# Node 与 Codex 的位置随机器不同：AGENT_BOARD_NODE → ~/.local/bin/node → PATH 上的 node（缺省方式用 Node 运行统一派发入口）；
-# Codex CLI：ChatGPT.app 内置的那份优先（与桌面端同一份），其次 PATH 上的 codex；可用 CODEX_BIN 指定（两种方式都用它）
-NODE_BIN="\${AGENT_BOARD_NODE:-}"
-if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
-  if [[ -x "$HOME/.local/bin/node" ]]; then
-    NODE_BIN="$HOME/.local/bin/node"
-  else
-    NODE_BIN="$(command -v node || true)"
-  fi
-fi
+# Codex CLI 的位置随机器不同：ChatGPT.app 内置的那份优先（与桌面端同一份），其次 PATH 上的 codex；可用 CODEX_BIN 指定
 CODEX_BUNDLE="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 CODEX_BIN="\${CODEX_BIN:-}"
 if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
@@ -367,8 +294,7 @@ fi
 AI_MEMORY_DIR="${memoryDir}"
 
 # 分工路由 dispatch-plan.json 先找脚本同目录（装在 Codex / ZCode 技能目录时，每个派发脚本各带一份），
-# 没有再找往上三级的插件根（scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）。
-# 缺省方式把这个文件指给统一派发入口（--plan-file）：路由里的主 Agent 只从它里面读；调用方自己的身份另由 --primary 声明，入口核对两者
+# 没有再找往上三级的插件根（scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_ROOT="$(cd "$SCRIPT_DIR/../../.." && pwd)"
 PLAN_FILE="$SCRIPT_DIR/dispatch-plan.json"
@@ -412,7 +338,7 @@ except Exception:
 PY
 }
 
-# 分工路由里记的主 Agent（只在显式 --board-visible 的旧方式里用来核对入口身份；路由读不到或没选时输出 unknown）
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
 plan_primary() {
   python3 - "$PLAN_FILE" 2>/dev/null <<'PY' || printf 'unknown'
 import json, sys
@@ -424,56 +350,18 @@ except Exception:
 PY
 }
 
-# 入口身份：调用方通过 --primary 固定自己的身份（按当前客户端填写），脚本原样透传给统一入口，由入口与分工路由核对。
-# 不从路由里读、不由任务说明自报：同一个技能包可以由不同的主 Agent 读取，身份只能由调用方自己声明。缺失或不在注册表里 → 参数错误，什么都不启动
-require_primary() {
-  PRIMARY="\${PRIMARY:-}"
-  case "$PRIMARY" in
-    codex|zcode|gemini|antigravity) ;;
-    *)
-      echo "Error: 缺少 --primary：调用入口必须由调用方明确给出自己的身份（可用：codex | zcode | gemini | antigravity，按当前客户端填写），再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
-}
-
-# 显式兼容方式（--board-visible）不经过统一入口：在这里核对入口身份与路由里的主 Agent 一致（不一致 / 路由读不到 / 没选 → 阻断，任务不发出）
-# 报错里的变量一律带花括号：macOS 自带的 bash 3.2 在 UTF-8 locale 下会把紧跟在 $VAR 后面的多字节字符的第一个字节当成变量名的一部分，报 unbound variable
-require_route_match() {
-  ROUTED_PRIMARY="$(plan_primary)"
-  if [[ "$ROUTED_PRIMARY" != "$PRIMARY" ]]; then
-    echo "Error: 入口身份 --primary \${PRIMARY} 与分工路由里的主 Agent（\${ROUTED_PRIMARY}）不一致：只有主 Agent 能发起派发，任务没有发出（阻断，不回退）。在 Agent Board「记忆配置 → 2. 选择主 Agent」里核对后重试；这是本机的编排约定，不是操作系统级鉴权" >&2
-    exit 6
-  fi
-}
-
-# 显式兼容方式（--board-visible）直接起 codex 命令行：先确认找得到。缺省方式不在这里拦：统一入口自己定位 Codex，找不到按阻断（退出码 6）如实报告
-need_codex_cli() {
-  if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
-    echo "Error: Codex CLI not found (looked in the ChatGPT.app bundle and on PATH); set CODEX_BIN to override" >&2
-    exit 1
-  fi
-}
+if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
+  echo "Error: Codex CLI not found (looked in the ChatGPT.app bundle and on PATH); set CODEX_BIN to override" >&2
+  exit 1
+fi
 
 usage() {
   cat <<'EOF'
 Usage:
-  codex-dispatch.sh exec --primary <codex|zcode|gemini|antigravity> [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.sh exec [--cwd DIR] [--write] [--worktree] [--ephemeral] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.sh resume (--thread ID_OR_NAME | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.sh review --cwd DIR [--uncommitted | --base BRANCH | --commit SHA] [PROMPT|-]
   codex-dispatch.sh list-threads [KEYWORD] [LIMIT]
-  显式兼容模式（旧的 codex exec 命令行，不确认 Codex 客户端的线程列表）：加 --board-visible
-  codex-dispatch.sh exec --primary <codex|zcode|gemini|antigravity> --board-visible [--cwd DIR] [--write] [--sandbox MODE] [--worktree] [--ephemeral] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
-  codex-dispatch.sh resume --primary <codex|zcode|gemini|antigravity> (--thread ID_OR_NAME | --last) --board-visible [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
-  codex-dispatch.sh review --primary <codex|zcode|gemini|antigravity> --board-visible --cwd DIR [--uncommitted | --base BRANCH | --commit SHA] [PROMPT|-]
-
---primary（必填）：调用方固定自己的身份，按当前客户端填写（从 Codex 里调用填 codex，从 ZCode 里填 zcode，从 Gemini 里填 gemini，
-  从 Antigravity 里填 antigravity）。脚本把它透传给统一入口，入口再与分工路由核对——只有路由里的主 Agent 能发起派发。
-  缺失或不合法 → 参数错误（退出码 2），什么都不启动。这是本机的编排约定，不是操作系统级鉴权。
-
-缺省（client-required）：exec 走 Codex 自带的 app-server 协议建原生线程，发任务之前先在 Codex 桌面端的会话目录里确认线程已收录；
-确认不了就阻断（退出码 6），任务不发出，也不回退到 codex exec——codex exec 建的线程不保证出现在 Codex 客户端的列表里。
-续跑旧会话（resume）、codex review、--worktree、--ephemeral 与自定义 --sandbox 只在 --board-visible 下支持。
-退出码：0 成功 · 1 任务已发出但失败或脚本错误 · 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断
 
 模型与推理强度的取值优先级：--model / --effort > CODEX_DISPATCH_MODEL / CODEX_DISPATCH_EFFORT >
 dispatch-plan.json 里对应 --task 的路由（先找脚本同目录，再找插件根；agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
@@ -494,35 +382,14 @@ if [[ -n "\${AGENT_BOARD_DISPATCHED:-}" && "$1" != "list-threads" ]]; then
   exit 1
 fi
 
-# 防循环标记（AGENT_BOARD_DISPATCHED / _DEPTH）只在显式 --board-visible 启动 codex exec / codex review 时才传给被派发的会话
-# （见各处内联的环境变量，值是调用方通过 --primary 声明并经 require_route_match 核对过的身份）；缺省的协议路径由统一入口给
-# app-server 子进程带上。脚本自己不 export：入口要靠干净的环境核对调用方确实是主 Agent，提前 export 会让它把这次调用当成被派发来的会话而拒绝
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+export AGENT_BOARD_DISPATCHED="$(plan_primary)"
+export AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))"
 # 被派发的会话只做执行者：任务说明前自动加这段前言（用参数或标准输入传入的任务说明都适用）
 PREAMBLE="【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。"
-# 统一派发入口（与脚本同目录；技能包整包安装时连同它依赖的统一核心模块一起装）
-ENTRY="$SCRIPT_DIR/native-dispatch-cli.mjs"
 
 SUBCMD="$1"
 shift
-
-read_prompt() {
-  local arg="\${1:-}"
-  if [[ -z "$arg" || "$arg" == "-" ]]; then
-    if [[ -t 0 ]]; then
-      echo "Error: Prompt required via argument or stdin." >&2
-      exit 1
-    fi
-    cat
-  else
-    printf '%s' "$arg"
-  fi
-}
-
-# 显式 --board-visible 才支持的选项在缺省方式下的统一说法
-reject_legacy_only() {
-  echo "Error: $1 只在显式 --board-visible 的 codex exec 方式下支持：$2" >&2
-  exit 1
-}
 
 case "$SUBCMD" in
   list-threads)
@@ -564,11 +431,8 @@ PY
   exec)
     CWD="$(pwd)"
     SANDBOX="read-only"
-    SANDBOX_SET=0
     WORKTREE=0
     EPHEMERAL=0
-    BOARD_VISIBLE=0
-    PRIMARY=""
     # 初值取环境变量（临时指定）；命令行 --model / --effort 在下面的循环里覆盖
     MODEL="\${CODEX_DISPATCH_MODEL:-}"
     EFFORT="\${CODEX_DISPATCH_EFFORT:-}"
@@ -580,20 +444,9 @@ PY
       case "$1" in
         --cwd) CWD="$2"; shift 2 ;;
         --write) SANDBOX="workspace-write"; shift ;;
-        --sandbox) SANDBOX="$2"; SANDBOX_SET=1; shift 2 ;;
+        --sandbox) SANDBOX="$2"; shift 2 ;;
         --worktree) WORKTREE=1; shift ;;
         --ephemeral) EPHEMERAL=1; shift ;;
-        --board-visible) BOARD_VISIBLE=1; shift ;;
-        --primary)
-          # 值缺失时留给 require_primary 拦下（退出码 2），不让 set -u 报未定义变量；去空白、转小写用 POSIX 字符类并固定 C locale
-          # （macOS 自带的 BSD tr 不认 GNU 的 [:A-Z:] 写法，UTF-8 locale 下遇到非 ASCII 字节还会报 Illegal byte sequence）
-          if [[ $# -ge 2 ]]; then
-            PRIMARY="$(printf '%s' "$2" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-            shift 2
-          else
-            shift
-          fi
-          ;;
         --task) TASK="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
         --effort) EFFORT="$2"; shift 2 ;;
@@ -602,8 +455,6 @@ PY
         *) PROMPT_ARG="$1"; shift ;;
       esac
     done
-    # 入口身份缺失 / 不合法：在读任务说明、起任何进程之前就拦下（退出码 2）
-    require_primary
 
     # 缺的项按 dispatch-plan.json 里对应 --task 的路由补上（agent 为 codex 时）；没命中路由才回落旧版偏好
     PLAN_HIT=""
@@ -617,59 +468,6 @@ PY
     fi
     if [[ -z "$MODEL" && "$PLAN_HIT" != "hit" ]]; then MODEL="$DEFAULT_MODEL"; fi
 
-    # 缺省（client-required）：整条路都走统一派发入口（统一核心 + Codex 原生适配器）。模型按上面的取值优先级解析后交给入口；
-    # 发任务之前先在 Codex 桌面端的会话目录里确认线程已收录，确认不了就阻断（退出码 6），任务不发出，也不回退到 codex exec
-    if [[ "$BOARD_VISIBLE" -eq 0 ]]; then
-      if [[ "$WORKTREE" -eq 1 ]]; then
-        reject_legacy_only "--worktree" "worktree 里的线程不保证进入 Codex 客户端的列表，缺省方式没法在发送前确认"
-      fi
-      if [[ "$EPHEMERAL" -eq 1 ]]; then
-        reject_legacy_only "--ephemeral" "临时线程不会进入 Codex 客户端的列表，缺省方式没法在发送前确认"
-      fi
-      if [[ "$SANDBOX_SET" -eq 1 && "$SANDBOX" != "read-only" && "$SANDBOX" != "workspace-write" ]]; then
-        reject_legacy_only "自定义 --sandbox" "缺省方式的线程只有只读沙箱与 workspace-write 两种，别的沙箱不保证符合只读 / 可写的约定"
-      fi
-      if [[ ! -f "$ENTRY" ]]; then
-        echo "Error: 没找到统一派发入口 \${ENTRY}：缺省方式发任务之前要靠它在 Codex 桌面端的会话目录里确认线程已收录，没有它就发不出去（阻断，不回退）。在 Agent Board「6. 安装技能包」里覆盖重装后可用" >&2
-        exit 6
-      fi
-      if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
-        echo "Error: Node binary not found (looked in AGENT_BOARD_NODE, ~/.local/bin/node and on PATH); 缺省方式要靠 Node 运行统一派发入口，任务没有发出（阻断，不回退）；set AGENT_BOARD_NODE to override" >&2
-        exit 6
-      fi
-      if [[ "$SANDBOX" != "read-only" ]]; then
-        echo "Notice: 缺省方式的可写线程只开放工作区这一个目录（\`$CWD\`）：共享记忆目录等别处不可写，需要写时请显式 --board-visible" >&2
-      fi
-      # 任务说明只经临时文件传给入口（再由入口经协议的标准输入传给 Codex），不进任何进程的命令行参数
-      PROMPT_TEXT="$PREAMBLE
-
-$(read_prompt "$PROMPT_ARG")"
-      PROMPT_FILE="$(mktemp "\${TMPDIR:-/tmp}/codex-dispatch.XXXXXX")"
-      # 被中断（Ctrl-C）时也要把这个临时文件清掉
-      trap 'rm -f "$PROMPT_FILE"' EXIT
-      printf '%s' "$PROMPT_TEXT" > "$PROMPT_FILE"
-      ENTRY_ARGS=("$ENTRY" dispatch --target codex --primary "$PRIMARY" --task "\${TASK:-implement}" --workspace "$CWD" --plan-file "$PLAN_FILE" --prompt-file "$PROMPT_FILE" --visibility client-required)
-      if [[ -n "$MODEL" ]]; then ENTRY_ARGS+=(--model "$MODEL"); fi
-      if [[ -n "$EFFORT" ]]; then ENTRY_ARGS+=(--effort "$EFFORT"); fi
-      if [[ "$SANDBOX" != "read-only" ]]; then ENTRY_ARGS+=(--write); fi
-      set +e
-      if [[ -n "$OUT_FILE" ]]; then
-        mkdir -p "$(dirname "$OUT_FILE")"
-        CODEX_BIN="$CODEX_BIN" "$NODE_BIN" "\${ENTRY_ARGS[@]}" | tee "$OUT_FILE"
-        ENTRY_CODE="\${PIPESTATUS[0]}"
-      else
-        CODEX_BIN="$CODEX_BIN" "$NODE_BIN" "\${ENTRY_ARGS[@]}"
-        ENTRY_CODE=$?
-      fi
-      set -e
-      rm -f "$PROMPT_FILE"
-      # 入口的退出码原样往外传（0 成功 · 1 已发出但失败 · 2 参数错误 · 6 阻断 · 130 被中断）：任何情况都不回退
-      exit "$ENTRY_CODE"
-    fi
-
-    # 显式兼容模式（--board-visible）：旧的 codex exec 方式，不确认客户端列表。不经过统一入口，入口身份与路由的核对在这里做
-    require_route_match
-    need_codex_cli
     ARGS=(exec -C "$CWD" -s "$SANDBOX")
     if [[ "$SANDBOX" != "read-only" && -d "$AI_MEMORY_DIR" ]]; then
       ARGS+=(--add-dir "$AI_MEMORY_DIR")
@@ -683,13 +481,12 @@ $(read_prompt "$PROMPT_ARG")"
       ARGS+=(--skip-git-repo-check)
     fi
 
-    # 防循环标记只传给 codex exec 启动的这个子进程：被派发的会话据此认出自己是被谁派来的，派发脚本据此拒绝再派发
     if [[ -n "$PROMPT_ARG" ]]; then
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
+      exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
 
 $PROMPT_ARG"
     else
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
+      exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
     fi
     ;;
 
@@ -698,8 +495,6 @@ $PROMPT_ARG"
     USE_LAST=0
     CWD=""
     SANDBOX=""
-    BOARD_VISIBLE=0
-    PRIMARY=""
     MODEL="\${CODEX_DISPATCH_MODEL:-}"
     EFFORT="\${CODEX_DISPATCH_EFFORT:-}"
     TASK=""
@@ -713,17 +508,6 @@ $PROMPT_ARG"
         --cwd) CWD="$2"; shift 2 ;;
         --write) SANDBOX="workspace-write"; shift ;;
         --sandbox) SANDBOX="$2"; shift 2 ;;
-        --board-visible) BOARD_VISIBLE=1; shift ;;
-        --primary)
-          # 值缺失时留给 require_primary 拦下（退出码 2），不让 set -u 报未定义变量；去空白、转小写用 POSIX 字符类并固定 C locale
-          # （macOS 自带的 BSD tr 不认 GNU 的 [:A-Z:] 写法，UTF-8 locale 下遇到非 ASCII 字节还会报 Illegal byte sequence）
-          if [[ $# -ge 2 ]]; then
-            PRIMARY="$(printf '%s' "$2" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-            shift 2
-          else
-            shift
-          fi
-          ;;
         --task) TASK="$2"; shift 2 ;;
         --model) MODEL="$2"; shift 2 ;;
         --effort) EFFORT="$2"; shift 2 ;;
@@ -732,13 +516,6 @@ $PROMPT_ARG"
         *) PROMPT_ARG="$1"; shift ;;
       esac
     done
-    require_primary
-
-    if [[ "$BOARD_VISIBLE" -eq 0 ]]; then
-      reject_legacy_only "续跑旧会话（resume）" "旧线程不保证还在 Codex 客户端的列表里，缺省方式没法在发送前确认；新任务请用 exec"
-    fi
-    require_route_match
-    need_codex_cli
 
     # 与 exec 同一套取值优先级：命令行 / 环境变量 > dispatch-plan.json 的任务路由 > 旧版偏好
     PLAN_HIT=""
@@ -779,21 +556,18 @@ $PROMPT_ARG"
     fi
 
     if [[ -n "$PROMPT_ARG" ]]; then
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
+      exec "$CODEX_BIN" "\${ARGS[@]}" "$PREAMBLE
 
 $PROMPT_ARG"
     else
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
+      exec "$CODEX_BIN" "\${ARGS[@]}" - < <(printf '%s\\n\\n' "$PREAMBLE"; cat)
     fi
     ;;
 
   review)
     CWD="$(pwd)"
-    # 展开时写成 \${MODE_ARGS[@]+"\${MODE_ARGS[@]}"}：set -u 下 bash 4.4 之前（macOS 自带的 3.2）把空数组当未定义变量，review 不带模式参数时会直接报错
     MODE_ARGS=()
     PROMPT_ARG=""
-    BOARD_VISIBLE=0
-    PRIMARY=""
 
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -801,36 +575,18 @@ $PROMPT_ARG"
         --uncommitted) MODE_ARGS+=(--uncommitted); shift ;;
         --base) MODE_ARGS+=(--base "$2"); shift 2 ;;
         --commit) MODE_ARGS+=(--commit "$2"); shift 2 ;;
-        --board-visible) BOARD_VISIBLE=1; shift ;;
-        --primary)
-          # 值缺失时留给 require_primary 拦下（退出码 2），不让 set -u 报未定义变量；去空白、转小写用 POSIX 字符类并固定 C locale
-          # （macOS 自带的 BSD tr 不认 GNU 的 [:A-Z:] 写法，UTF-8 locale 下遇到非 ASCII 字节还会报 Illegal byte sequence）
-          if [[ $# -ge 2 ]]; then
-            PRIMARY="$(printf '%s' "$2" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-            shift 2
-          else
-            shift
-          fi
-          ;;
         -h|--help) usage; exit 0 ;;
         *) PROMPT_ARG="$1"; shift ;;
       esac
     done
-    require_primary
-
-    if [[ "$BOARD_VISIBLE" -eq 0 ]]; then
-      reject_legacy_only "codex review" "它走的是普通命令行，不确认 Codex 客户端的线程列表；缺省方式请用 exec --task review --cwd DIR，把评审要求写进任务说明（只读沙箱）"
-    fi
-    require_route_match
-    need_codex_cli
 
     cd "$CWD"
     if [[ -n "$PROMPT_ARG" ]]; then
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" review \${MODE_ARGS[@]+"\${MODE_ARGS[@]}"} "$PROMPT_ARG"
+      exec "$CODEX_BIN" review "\${MODE_ARGS[@]}" "$PROMPT_ARG"
     elif [[ ! -t 0 ]]; then
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" review \${MODE_ARGS[@]+"\${MODE_ARGS[@]}"} -
+      exec "$CODEX_BIN" review "\${MODE_ARGS[@]}" -
     else
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" exec "$CODEX_BIN" review \${MODE_ARGS[@]+"\${MODE_ARGS[@]}"}
+      exec "$CODEX_BIN" review "\${MODE_ARGS[@]}"
     fi
     ;;
 
@@ -850,26 +606,16 @@ esac
 /**
  * Windows PowerShell 5.1 版的 Codex 派发脚本：与 codexDispatchSh 同一套子命令、参数与取值优先级
  * （命令行 > 环境变量 > dispatch-plan.json 的任务路由 > 旧版 dispatch-models.json > Codex 默认），不依赖 python3。
- * 缺省（client-required）用 Node 运行同目录的统一派发入口 native-dispatch-cli.mjs；显式 -BoardVisible 才是旧的 codex exec 方式。
  * 以 UTF-8 BOM 开头：Windows PowerShell 5.1 靠它才按 UTF-8 读脚本。经 powershell -File 调用时宿主不接受单独的 - 参数，
  * 所以 PROMPT 省略即从标准输入读取（与 bash 版 PROMPT|- 的语义一致）。
  */
 function codexDispatchPs1(memoryDir) {
   return `\uFEFF# Agent Board 生成的 Codex 派发脚本（Windows PowerShell 5.1 及以上）：与同目录的 codex-dispatch.sh 同一套子命令与参数，
-# 缺省（client-required）走同目录的统一派发入口 native-dispatch-cli.mjs（用 Node 运行，发任务前先在 Codex 桌面端的会话目录里确认线程已收录）；
-# 显式 --board-visible 才是旧的 codex exec 方式。取值优先级：命令行 > 环境变量 > dispatch-plan.json 的任务路由 > 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+# 取值优先级也相同——命令行 > 环境变量 > 插件根 dispatch-plan.json 的任务路由 > 同目录 dispatch-models.json（旧版）> Codex 自身默认。
 # 不依赖 python3：JSON 一律用 ConvertFrom-Json 解析。调用方式：powershell -NoProfile -ExecutionPolicy Bypass -File codex-dispatch.ps1 <子命令> [参数]
 $ErrorActionPreference = 'Stop'
 # 原生命令的输出按 UTF-8 解码后再输出（Windows PowerShell 5.1 默认按控制台代码页解码）
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
-
-# Node 的位置随机器不同：AGENT_BOARD_NODE → PATH 上的 node（缺省方式用 Node 运行统一派发入口）
-$nodeBin = $env:AGENT_BOARD_NODE
-if (-not $nodeBin -or -not (Test-Path -LiteralPath $nodeBin -PathType Leaf)) {
-  $nodeBin = $null
-  $onPathNode = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($onPathNode -and $onPathNode.Source) { $nodeBin = $onPathNode.Source }
-}
 
 # Codex CLI 的位置随机器不同：CODEX_BIN 指定的优先，其次 PATH 上的 codex，最后 npm 全局目录与 WinGet 的 Links 目录（与看板的查找顺序一致）
 $codexBin = $env:CODEX_BIN
@@ -890,17 +636,14 @@ if (-not $codexBin) {
     if ($codexBin) { break }
   }
 }
-# 显式兼容方式（--board-visible）直接起 codex 命令行：先确认找得到。缺省方式不在这里拦：统一入口自己定位 Codex，找不到按阻断（退出码 6）如实报告
-function Assert-CodexCli {
-  if (-not $codexBin) {
-    [Console]::Error.WriteLine('Error: Codex CLI not found (looked in CODEX_BIN, on PATH, in the npm global dir and in the WinGet Links dir); set CODEX_BIN to override')
-    exit 1
-  }
+if (-not $codexBin) {
+  [Console]::Error.WriteLine('Error: Codex CLI not found (looked in CODEX_BIN, on PATH, in the npm global dir and in the WinGet Links dir); set CODEX_BIN to override')
+  exit 1
 }
 $aiMemoryDir = '${memoryDir.replace(/'/g, "''")}'
 
 # 分工路由 dispatch-plan.json 先找脚本同目录（装在 Codex / ZCode 技能目录时，每个派发脚本各带一份），没有再找往上三级的插件根
-# （scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）。缺省方式把它指给统一派发入口（--plan-file）
+# （scripts → delegate-to-codex → skills；装在 Antigravity 插件目录时在共享记忆插件的根下）
 $scriptDir = $PSScriptRoot
 $pluginRoot = $null
 try { $pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path } catch {}
@@ -916,39 +659,31 @@ function Read-JsonSafe([string]$file) {
   try { return (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json) } catch { return $null }
 }
 
-# 分工路由里记的主 Agent：只在显式 -BoardVisible 的旧方式里用来核对入口身份（路由读不到或没选时记为 unknown）。缺省方式不用它：
-# 统一入口自己从同一个路由文件里读主 Agent，并给 app-server 子进程带上标记。调用方通过 --primary 固定自己的身份（各子命令解析后记在
-# $entryPrimary），不从路由里读、不由任务说明自报——同一个技能包可以由不同的主 Agent 读取，身份只能由调用方自己声明。
-# 先把当前会话带进来的标记值记下来：后面的防循环检查看的是带进来的值；标记只在启动旧方式的子进程前后临时设进 $env:（启动完立刻恢复），
-# 不在这里设——统一入口要靠干净的环境核对调用方确实是主 Agent
-$planPrimary = 'unknown'
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
+$dispatchSource = 'unknown'
 $planForSource = $null
 if (Test-Path -LiteralPath $planFile -PathType Leaf) {
   try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
 }
-if ($planForSource -and $planForSource.primaryAgent) { $planPrimary = [string]$planForSource.primaryAgent }
-$entryPrimary = ''
+if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发。
+# 先把当前会话带进来的标记值记下来：下面就要覆盖 $env:AGENT_BOARD_DISPATCHED（那是传给子进程用的），
+# 后面的防循环检查看的是带进来的值，而不是自己刚设的——否则每次派发都会被自己拒绝
 $dispatchedInbound = $env:AGENT_BOARD_DISPATCHED
+$env:AGENT_BOARD_DISPATCHED = $dispatchSource
 $dispatchDepth = 0
 [void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
-$dispatchDepth = $dispatchDepth + 1
+$env:AGENT_BOARD_DISPATCH_DEPTH = [string]($dispatchDepth + 1)
 # 被派发的会话只做执行者：任务说明前自动加这段前言。单行的任务说明用空格接上（经 npm 装出来的 .cmd 包装会让多行参数被截断），多行的空一行
 $preamble = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。'
 function Add-Preamble([string]$promptText) {
   $separator = if ($promptText.Contains([string][char]10)) { [string][char]10 + [char]10 } else { ' ' }
   return $preamble + $separator + $promptText
 }
-# 提示词为 - 时从标准输入读全部内容（按 UTF-8 解码，不随控制台代码页变化）；标准输入是终端说明没给提示词
-function Read-Prompt([string]$promptArg) {
-  if (-not $promptArg -or $promptArg -eq '-') {
-    if (-not [Console]::IsInputRedirected) {
-      [Console]::Error.WriteLine('Error: Prompt required via argument or stdin.')
-      exit 1
-    }
-    $reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
-    try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
-  }
-  return $promptArg
+# 标准输入读全部内容，按 UTF-8 解码（不随控制台代码页变化）
+function Read-StandardInputText {
+  $reader = [System.IO.StreamReader]::new([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+  try { return $reader.ReadToEnd() } finally { $reader.Dispose() }
 }
 
 # 旧版偏好文件里的默认模型：models 的第一个；文件缺失、坏了或清单为空时为空串
@@ -1006,24 +741,6 @@ function Test-InsideGitWorkTree([string]$dir) {
   }
 }
 
-# 在旧方式（codex exec / codex review）的子进程里带上防循环标记：设进环境、启动完立刻恢复。block 是启动它的脚本块；
-# 它的输出照常流向本脚本的输出（不在这里截留），退出码记在 $script:legacyCode 里由调用处读（不作为函数返回值，免得混进输出）
-$script:legacyCode = 1
-function Invoke-Legacy([scriptblock]$block) {
-  $savedDispatched = $env:AGENT_BOARD_DISPATCHED
-  $savedDepth = $env:AGENT_BOARD_DISPATCH_DEPTH
-  $env:AGENT_BOARD_DISPATCHED = $script:entryPrimary
-  $env:AGENT_BOARD_DISPATCH_DEPTH = [string]$dispatchDepth
-  $script:legacyCode = 1
-  try {
-    & $block
-    $script:legacyCode = $LASTEXITCODE
-  } finally {
-    $env:AGENT_BOARD_DISPATCHED = $savedDispatched
-    $env:AGENT_BOARD_DISPATCH_DEPTH = $savedDepth
-  }
-}
-
 # 启动 codex 并传入任务说明。Windows 上任务说明不走命令行参数，而是按 UTF-8 写进标准输入、让 codex 自己读（参数位置传 -）：
 # CODEX_BIN 是 .cmd / .bat 包装（npm 全局安装的 codex.cmd 就是）时，参数要经过 cmd.exe 重新解析——参数里的换行会被截断
 # （多行的任务说明只剩下第一行）、%变量% 会被展开；而且命令行有约 32K 字符的上限。标准输入没有这些问题。
@@ -1037,51 +754,16 @@ function Invoke-Codex([string[]]$codexArgs, [string]$promptText) {
   }
 }
 
-# 显式 --board-visible 才支持的子命令 / 选项在缺省方式下的统一说法
-function Reject-LegacyOnly([string]$what, [string]$why) {
-  [Console]::Error.WriteLine('Error: ' + $what + ' 只在显式 --board-visible 的 codex exec 方式下支持：' + $why)
-  exit 1
-}
-
-# 入口身份：调用方通过 --primary 固定自己的身份（按当前客户端填写），脚本原样透传给统一入口，由入口与分工路由核对。
-# 不从路由里读、不由任务说明自报：同一个技能包可以由不同的主 Agent 读取，身份只能由调用方自己声明。缺失或不在注册表里 → 参数错误（退出码 2），什么都不启动
-function Assert-Primary([string]$primary) {
-  if (@('codex', 'zcode', 'gemini', 'antigravity') -notcontains $primary) {
-    [Console]::Error.WriteLine('Error: 缺少 --primary：调用入口必须由调用方明确给出自己的身份（可用：codex | zcode | gemini | antigravity，按当前客户端填写），再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权')
-    Show-Usage | ForEach-Object { [Console]::Error.WriteLine($_) }
-    exit 2
-  }
-}
-
-# 显式兼容方式（-BoardVisible）不经过统一入口：在这里核对入口身份与路由里的主 Agent 一致（不一致 / 路由读不到 / 没选 → 阻断，任务不发出）
-function Assert-RouteMatch([string]$primary) {
-  if ($primary -ne $planPrimary) {
-    [Console]::Error.WriteLine('Error: 入口身份 --primary ' + $primary + ' 与分工路由里的主 Agent（' + $planPrimary + '）不一致：只有主 Agent 能发起派发，任务没有发出（阻断，不回退）。在 Agent Board「记忆配置 → 2. 选择主 Agent」里核对后重试；这是本机的编排约定，不是操作系统级鉴权')
-    exit 6
-  }
-}
-
 function Show-Usage {
 $usage = @'
 Usage:
-  codex-dispatch.ps1 exec --primary <codex|zcode|gemini|antigravity> [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.ps1 exec [--cwd DIR] [--write] [--worktree] [--ephemeral] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.ps1 resume (--thread ID_OR_NAME | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  codex-dispatch.ps1 review --cwd DIR [--uncommitted | --base BRANCH | --commit SHA] [PROMPT|-]
   codex-dispatch.ps1 list-threads [KEYWORD] [LIMIT]
-  显式兼容模式（旧的 codex exec 命令行，不确认 Codex 客户端的线程列表）：加 --board-visible
-  codex-dispatch.ps1 exec --primary <codex|zcode|gemini|antigravity> --board-visible [--cwd DIR] [--write] [--sandbox MODE] [--worktree] [--ephemeral] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
-  codex-dispatch.ps1 resume --primary <codex|zcode|gemini|antigravity> (--thread ID_OR_NAME | --last) --board-visible [--cwd DIR] [--write] [--task implement|debug|review] [--model MODEL] [--effort LEVEL] [--out FILE] [PROMPT|-]
-  codex-dispatch.ps1 review --primary <codex|zcode|gemini|antigravity> --board-visible --cwd DIR [--uncommitted | --base BRANCH | --commit SHA] [PROMPT|-]
-
---primary（必填）：调用方固定自己的身份，按当前客户端填写（从 Codex 里调用填 codex，从 ZCode 里填 zcode，从 Gemini 里填 gemini，
-  从 Antigravity 里填 antigravity）。脚本把它透传给统一入口，入口再与分工路由核对——只有路由里的主 Agent 能发起派发。
-  缺失或不合法 → 参数错误（退出码 2），什么都不启动。这是本机的编排约定，不是操作系统级鉴权。
-
-缺省（client-required）：exec 走 Codex 自带的 app-server 协议建原生线程，发任务之前先在 Codex 桌面端的会话目录里确认线程已收录；
-确认不了就阻断（退出码 6），任务不发出，也不回退到 codex exec——codex exec 建的线程不保证出现在 Codex 客户端的列表里。
-续跑旧会话（resume）、codex review、--worktree、--ephemeral 与自定义 --sandbox 只在 --board-visible 下支持。
-退出码：0 成功 · 1 任务已发出但失败或脚本错误 · 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断
 
 模型与推理强度的取值优先级：--model / --effort > CODEX_DISPATCH_MODEL / CODEX_DISPATCH_EFFORT >
-dispatch-plan.json 里对应 --task 的路由（agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
+插件根 dispatch-plan.json 里对应 --task 的路由（agent 为 codex 时）> 同目录 dispatch-models.json（旧版）> Codex 自身默认。
 PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
 防循环派发：只有主 Agent 发起派发，且只派一层。被派发出去的会话带着 AGENT_BOARD_DISPATCHED，从这类会话里再调用本脚本会被拒绝（list-threads 除外）。
 '@
@@ -1097,9 +779,6 @@ if ($dispatchedInbound -and $subcmd -ne 'list-threads') {
   [Console]::Error.WriteLine("Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=$dispatchedInbound），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务")
   exit 1
 }
-
-# 统一派发入口（与脚本同目录；技能包整包安装时连同它依赖的统一核心模块一起装）
-$entry = Join-Path $scriptDir 'native-dispatch-cli.mjs'
 
 switch ($subcmd) {
   'list-threads' {
@@ -1143,11 +822,8 @@ switch ($subcmd) {
   'exec' {
     $cwd = (Get-Location).Path
     $sandbox = 'read-only'
-    $sandboxSet = $false
     $worktree = $false
     $ephemeral = $false
-    $boardVisible = $false
-    $primary = ''
     # 初值取环境变量（临时指定）；命令行 --model / --effort 在下面的循环里覆盖
     $model = $env:CODEX_DISPATCH_MODEL
     $effort = $env:CODEX_DISPATCH_EFFORT
@@ -1158,11 +834,9 @@ switch ($subcmd) {
       switch ([string]$rest[0]) {
         '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--write' { $sandbox = 'workspace-write'; $rest = @($rest | Select-Object -Skip 1) }
-        '--sandbox' { $sandbox = [string]$rest[1]; $sandboxSet = $true; $rest = @($rest | Select-Object -Skip 2) }
+        '--sandbox' { $sandbox = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--worktree' { $worktree = $true; $rest = @($rest | Select-Object -Skip 1) }
         '--ephemeral' { $ephemeral = $true; $rest = @($rest | Select-Object -Skip 1) }
-        '--board-visible' { $boardVisible = $true; $rest = @($rest | Select-Object -Skip 1) }
-        '--primary' { $primary = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--task' { $task = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--model' { $model = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--effort' { $effort = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
@@ -1172,71 +846,7 @@ switch ($subcmd) {
         default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
       }
     }
-    # 入口身份缺失 / 不合法：在读任务说明、起任何进程之前就拦下（退出码 2）
-    $entryPrimary = $primary.Trim().ToLowerInvariant()
-    Assert-Primary $entryPrimary
     $resolved = Resolve-ModelAndEffort $task $model $effort
-
-    if (-not $boardVisible) {
-      # 缺省（client-required）：整条路都走统一派发入口（统一核心 + Codex 原生适配器）。模型按上面的取值优先级解析后交给入口；
-      # 发任务之前先在 Codex 桌面端的会话目录里确认线程已收录，确认不了就阻断（退出码 6），任务不发出，也不回退到 codex exec。与 bash 版同一套规则
-      if ($worktree) { Reject-LegacyOnly '--worktree' 'worktree 里的线程不保证进入 Codex 客户端的列表，缺省方式没法在发送前确认' }
-      if ($ephemeral) { Reject-LegacyOnly '--ephemeral' '临时线程不会进入 Codex 客户端的列表，缺省方式没法在发送前确认' }
-      if ($sandboxSet -and $sandbox -ne 'read-only' -and $sandbox -ne 'workspace-write') { Reject-LegacyOnly '自定义 --sandbox' '缺省方式的线程只有只读沙箱与 workspace-write 两种，别的沙箱不保证符合只读 / 可写的约定' }
-      if (-not (Test-Path -LiteralPath $entry -PathType Leaf)) {
-        [Console]::Error.WriteLine('Error: 没找到统一派发入口 ' + $entry + '：缺省方式发任务之前要靠它在 Codex 桌面端的会话目录里确认线程已收录，没有它就发不出去（阻断，不回退）。在 Agent Board「6. 安装技能包」里覆盖重装后可用')
-        exit 6
-      }
-      if (-not $nodeBin) {
-        [Console]::Error.WriteLine('Error: Node binary not found (looked in AGENT_BOARD_NODE and on PATH); 缺省方式要靠 Node 运行统一派发入口，任务没有发出（阻断，不回退）；set AGENT_BOARD_NODE to override')
-        exit 6
-      }
-      if ($sandbox -ne 'read-only') {
-        [Console]::Error.WriteLine('Notice: 缺省方式的可写线程只开放工作区这一个目录（' + $cwd + '）：共享记忆目录等别处不可写，需要写时请显式 --board-visible')
-      }
-      $promptText = Add-Preamble (Read-Prompt $promptArg)
-      # 任务说明只经临时文件传给入口（UTF-8、无 BOM；再由入口经协议的标准输入传给 Codex），不进任何进程的命令行参数
-      $promptFile = [System.IO.Path]::GetTempFileName()
-      [System.IO.File]::WriteAllText($promptFile, $promptText, [System.Text.UTF8Encoding]::new($false))
-      $taskType = if ($task) { $task } else { 'implement' }
-      $entryArgs = @($entry, 'dispatch', '--target', 'codex', '--primary', $entryPrimary, '--task', $taskType, '--workspace', $cwd, '--plan-file', $planFile, '--prompt-file', $promptFile, '--visibility', 'client-required')
-      if ($resolved.model) { $entryArgs += @('--model', $resolved.model) }
-      if ($resolved.effort) { $entryArgs += @('--effort', $resolved.effort) }
-      if ($sandbox -ne 'read-only') { $entryArgs += '--write' }
-      # 入口按 CODEX_BIN 找 Codex 命令行：把脚本已经定位到的那个传给它
-      $env:CODEX_BIN = $codexBin
-      # 入口会把会话与阻断原因写到标准错误：原生命令的标准错误在 Stop 档下被重定向时会当成终止性错误，这一段先放宽
-      $savedPreference = $ErrorActionPreference
-      $ErrorActionPreference = 'Continue'
-      $entryCode = 1
-      try {
-        if ($outFile) {
-          $outDir = Split-Path -Parent $outFile
-          if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-          # 与 bash 版的 tee 一样：标准输出既打印又写进 --out 指定的文件（UTF-8、无 BOM、LF 换行），标准错误不进文件
-          $captured = $null
-          & $nodeBin @entryArgs | Tee-Object -Variable captured
-          $entryCode = $LASTEXITCODE
-          $lines = @()
-          if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
-          $text = ''
-          if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
-          [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
-        } else {
-          & $nodeBin @entryArgs
-          $entryCode = $LASTEXITCODE
-        }
-      } finally {
-        $ErrorActionPreference = $savedPreference
-        Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
-      }
-      # 入口的退出码原样往外传（0 成功 · 1 已发出但失败 · 2 参数错误 · 6 阻断 · 130 被中断）：任何情况都不回退
-      exit $entryCode
-    }
-
-    # 显式兼容方式（--board-visible）：旧的 codex exec 方式，不确认客户端列表。不经过统一入口，入口身份与路由的核对在这里做
-    Assert-RouteMatch $entryPrimary
-    Assert-CodexCli
     $codexArgs = @('exec', '-C', $cwd, '-s', $sandbox)
     if ($sandbox -ne 'read-only' -and (Test-Path -LiteralPath $aiMemoryDir -PathType Container)) { $codexArgs += @('--add-dir', $aiMemoryDir) }
     if ($worktree) { $codexArgs += '--worktree' }
@@ -1250,14 +860,13 @@ switch ($subcmd) {
     if ($promptArg) {
       $promptText = Add-Preamble $promptArg
     } elseif ([Console]::IsInputRedirected) {
-      $stdinText = Read-Prompt '-'
+      $stdinText = Read-StandardInputText
       $promptText = if ($stdinText.Trim()) { Add-Preamble $stdinText } else { '' }
     } else {
       $promptText = ''
     }
-    # 防循环标记只传给 codex exec 启动的这个子进程（设进环境、启动完立刻恢复）
-    Invoke-Legacy { Invoke-Codex $codexArgs $promptText }
-    exit $script:legacyCode
+    Invoke-Codex $codexArgs $promptText
+    exit $LASTEXITCODE
   }
 
   'resume' {
@@ -1265,8 +874,6 @@ switch ($subcmd) {
     $useLast = $false
     $cwd = ''
     $sandbox = ''
-    $boardVisible = $false
-    $primary = ''
     $model = $env:CODEX_DISPATCH_MODEL
     $effort = $env:CODEX_DISPATCH_EFFORT
     $task = ''
@@ -1279,8 +886,6 @@ switch ($subcmd) {
         '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--write' { $sandbox = 'workspace-write'; $rest = @($rest | Select-Object -Skip 1) }
         '--sandbox' { $sandbox = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
-        '--board-visible' { $boardVisible = $true; $rest = @($rest | Select-Object -Skip 1) }
-        '--primary' { $primary = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--task' { $task = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--model' { $model = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--effort' { $effort = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
@@ -1290,13 +895,6 @@ switch ($subcmd) {
         default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
       }
     }
-    $entryPrimary = $primary.Trim().ToLowerInvariant()
-    Assert-Primary $entryPrimary
-    if (-not $boardVisible) {
-      Reject-LegacyOnly '续跑旧会话（resume）' '旧线程不保证还在 Codex 客户端的列表里，缺省方式没法在发送前确认；新任务请用 exec'
-    }
-    Assert-RouteMatch $entryPrimary
-    Assert-CodexCli
     # 与 exec 同一套取值优先级：命令行 / 环境变量 > dispatch-plan.json 的任务路由 > 旧版偏好
     $resolved = Resolve-ModelAndEffort $task $model $effort
     if (-not $useLast -and -not $thread) {
@@ -1318,51 +916,36 @@ switch ($subcmd) {
     if ($promptArg) {
       $promptText = Add-Preamble $promptArg
     } elseif ([Console]::IsInputRedirected) {
-      $stdinText = Read-Prompt '-'
+      $stdinText = Read-StandardInputText
       $promptText = if ($stdinText.Trim()) { Add-Preamble $stdinText } else { '' }
     } else {
       $promptText = ''
     }
-    Invoke-Legacy { Invoke-Codex $codexArgs $promptText }
-    exit $script:legacyCode
+    Invoke-Codex $codexArgs $promptText
+    exit $LASTEXITCODE
   }
 
   'review' {
     $cwd = (Get-Location).Path
     $modeArgs = @()
     $promptArg = ''
-    $boardVisible = $false
-    $primary = ''
     while ($rest.Count -gt 0) {
       switch ([string]$rest[0]) {
         '--cwd' { $cwd = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '--uncommitted' { $modeArgs += '--uncommitted'; $rest = @($rest | Select-Object -Skip 1) }
         '--base' { $modeArgs += @('--base', [string]$rest[1]); $rest = @($rest | Select-Object -Skip 2) }
         '--commit' { $modeArgs += @('--commit', [string]$rest[1]); $rest = @($rest | Select-Object -Skip 2) }
-        '--board-visible' { $boardVisible = $true; $rest = @($rest | Select-Object -Skip 1) }
-        '--primary' { $primary = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
         '-h' { Show-Usage; exit 0 }
         '--help' { Show-Usage; exit 0 }
         default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
       }
     }
-    $entryPrimary = $primary.Trim().ToLowerInvariant()
-    Assert-Primary $entryPrimary
-    if (-not $boardVisible) {
-      Reject-LegacyOnly 'codex review' '它走的是普通命令行，不确认 Codex 客户端的线程列表；缺省方式请用 exec --task review --cwd DIR，把评审要求写进任务说明（只读沙箱）'
-    }
-    Assert-RouteMatch $entryPrimary
-    Assert-CodexCli
     Set-Location -LiteralPath $cwd
     # 没给提示词且标准输入不是终端时，让 codex 从标准输入读；给了提示词也经标准输入传进去（原因见 Invoke-Codex）
-    if ($promptArg) {
-      Invoke-Legacy { Invoke-Codex (@('review') + $modeArgs) $promptArg }
-    } elseif ([Console]::IsInputRedirected) {
-      Invoke-Legacy { & $codexBin review @modeArgs '-' }
-    } else {
-      Invoke-Legacy { & $codexBin review @modeArgs }
-    }
-    exit $script:legacyCode
+    if ($promptArg) { Invoke-Codex (@('review') + $modeArgs) $promptArg }
+    elseif ([Console]::IsInputRedirected) { & $codexBin review @modeArgs '-' }
+    else { & $codexBin review @modeArgs }
+    exit $LASTEXITCODE
   }
 
   '-h' { Show-Usage }
@@ -1387,16 +970,9 @@ description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs�
 
 本机已安装 ZCode 桌面版内置 CLI，复用 \`~/.zcode\` 现有自建中转模型配置与历史会话：
 - **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node
-- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。同目录还有派发助手 \`zcode-dispatch.mjs\` 与它依赖的统一核心模块（缺省方式整条路都走它，用 Node 运行，两个平台同一份；技能包必须整包安装）。装在${home.where}
+- **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。同目录还有派发助手 \`zcode-dispatch.mjs\`（按路由指定模型时由脚本自动调用，用 Node 运行，两个平台同一份）。装在${home.where}
 
-${dispatchRuleMd('ZCode')}## 缺省方式：原生会话 + 发送前确认（client-required）
-
-- 缺省（不带 \`--board-visible\`）时，脚本走 ZCode 自带的应用协议在 ZCode 桌面端建一个原生会话，**发任务之前**先在 ZCode 桌面端自己的任务索引里按本次会话 ID 精确确认它已收录，确认了才把任务发过去，然后等这一轮结束，把最后一条回复的精简摘要打印到标准输出（\`--out\` 指定的文件里也是它）。被派发的会话会出现在 ZCode 桌面端的任务列表里，用户可以直接在 ZCode 里接着看。
-- **确认不了就阻断**（退出码 6）：任务没有发出，脚本不会退回无头命令行——无头命令行建的会话不保证出现在 ZCode 客户端的列表里。任务说明只经临时文件和协议标准输入传递，不进任何进程的命令行参数。
-- **退出码**：0 成功 · 1 任务已发出但失败（会话已经跑过，**不要原样再派一遍**，先看会话）· 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断。遇到 6 时把标准错误里的原因如实告诉用户；需要用户在 ZCode 客户端列表里看到这个任务时，不要改用 \`--board-visible\` 绕过。
-- **显式兼容模式 \`--board-visible\`**：旧的无头命令行方式，不确认 ZCode 客户端的任务列表（会话可能不出现在列表里），续跑旧会话（\`resume\`）、\`--max-turns\` 与 \`build\` / \`edit\` / \`guarded\` 模式只在这种模式下支持；要指定模型时同样先走应用协议，只有任务还没发出（退出码 3 / 4 / 5）才退回无头方式。只有用户明确接受「不用出现在 ZCode 客户端列表里」时才用。
-
-## 安全与边界红线（强制）
+${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
 
 1. **默认只读**：未获用户明确要求改代码/写文件时，默认使用 \`--mode plan\`（只读分析/规划）。
 2. **改代码需明确范围**：需要 ZCode 修改工作区文件或跑构建测试时，使用 \`--write\`（脚本会切到 \`--mode yolo\`：无头 \`--prompt\` 模式没有交互式权限客户端，\`build\` 档会被写文件确认拦住，\`yolo\` 才能真正落盘；只读分析仍是 \`--mode plan\`）。
@@ -1404,25 +980,22 @@ ${dispatchRuleMd('ZCode')}## 缺省方式：原生会话 + 发送前确认（cli
 
 ## 用哪个模型
 
-- **按 \`--task\` 走分工路由**：派发时带 \`--task <implement|debug|review>\`，脚本按分工路由 \`dispatch-plan.json\` 的 \`effective\` 里这个任务的路由，给被派发的会话指定模型与推理强度（就是主 Agent 在 Agent Board「3. 模型与分工」里看到的那个）。ZCode 命令行本身没有指定模型的参数，缺省方式整条路走 ZCode 自带的应用协议（脚本同目录的派发助手 \`zcode-dispatch.mjs\` + 统一核心），建会话时就切到路由里的模型。路由里的模型在 ZCode 里不可选时阻断并说明原因（退出码 6，任务不发出）：请到 Agent Board「记忆配置 → 3. 模型与分工」改路由，或显式 \`--model\` 指定一个可选的模型。
+- **按 \`--task\` 走分工路由**：派发时带 \`--task <implement|debug|review>\`，脚本按分工路由 \`dispatch-plan.json\` 的 \`effective\` 里这个任务的路由，给被派发的会话指定模型与推理强度（就是主 Agent 在 Agent Board「3. 模型与分工」里看到的那个）。ZCode 命令行本身没有指定模型的参数，这一步由脚本同目录的派发助手 \`zcode-dispatch.mjs\` 走 ZCode 自带的应用协议完成；协议不可用、或路由里的模型在 ZCode 里不可选时，脚本会说明原因并改用 ZCode 自己的默认模型照常派发（任务只会在发出之前退回，不会跑两遍）。
 - 临时换模型 / 档位：加 \`--model <模型名>\` 或 \`--effort <档位>\`（也可设环境变量 \`ZCODE_DISPATCH_MODEL\` / \`ZCODE_DISPATCH_EFFORT\`）。路由里没写推理强度、或写的档位这个模型没有时，用这个模型的默认档位。
 - 模型名要和 ZCode 里可选的模型名一致（例如 \`glm-5.4\`，或带提供方的全名 \`new-provider/glm-5.4\`）；同一个名字在两个提供方下都有时，取当前默认模型所在的提供方，不会跨提供方猜。
-- 续跑旧会话（\`resume\`）只在显式 \`--board-visible\` 下支持（见上节）：\`resume --last\`（续跑最近一次会话）不能指定模型，要指定请用 \`resume --session <ID> --board-visible\`。路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」维护，不要手工改这些文件；同目录的 \`dispatch-models.json\` 是旧版按 Agent 勾选的偏好镜像，本脚本不读它，只作参考。
+- \`resume --last\`（续跑最近一次会话）不能指定模型；要指定请用 \`resume --session <ID>\`。路由与清单由 Agent Board「记忆配置 → 3. 模型与分工」维护，不要手工改这些文件；同目录的 \`dispatch-models.json\` 是旧版按 Agent 勾选的偏好镜像，本脚本不读它，只作参考。
 
 ## 常用派活模式
 
-下面两个例子按「从 Codex 里调用」写成（\`--primary codex\`）；从 Gemini 或 Antigravity 里调用时换成你自己的身份（\`gemini\` / \`antigravity\`）。
-
 \`\`\`bash
 cat <<'EOF' | "$HOME/${root === 'plugin' ? '.gemini/config/plugins/shared-memory/skills' : '.agents/skills'}/delegate-to-zcode/scripts/zcode-dispatch.sh" exec \\
-  --primary codex \\
   --task debug \\
   --cwd /path/to/repo \\
   --out /tmp/zcode-last-msg.md
 请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...
 EOF
 \`\`\`
-\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --primary codex \`\n  --task debug \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
+\nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --task debug \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
 function zcodeDispatchSh() {
@@ -1468,7 +1041,7 @@ if [[ -z "\${ZCODE_BUILTIN_PROVIDER_CONFIG_FILE:-}" && -f "$ZCODE_BUILTIN_PROVID
   export ZCODE_BUILTIN_PROVIDER_CONFIG_FILE="$ZCODE_BUILTIN_PROVIDER_CONFIG"
 fi
 
-# 分工路由里记的主 Agent（只在显式 --board-visible 的旧方式里用来核对入口身份；路由读不到或没选时输出 unknown）。
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的。
 # 路由文件先找脚本同目录（装在 Codex / ZCode 技能目录时），没有再找往上三级的插件根（装在 Antigravity 插件目录时）
 SCRIPT_DIR="$(cd "$(dirname "\${BASH_SOURCE[0]}")" && pwd)"
 PLAN_FILE="$SCRIPT_DIR/dispatch-plan.json"
@@ -1486,74 +1059,37 @@ except Exception:
 PY
 }
 
-# 入口身份：调用方通过 --primary 固定自己的身份（按当前客户端填写），脚本原样透传给派发助手，由助手与分工路由核对。
-# 不从路由里读、不由任务说明自报：同一个技能包可以由不同的主 Agent 读取，身份只能由调用方自己声明。缺失或不在注册表里 → 参数错误，什么都不启动
-require_primary() {
-  PRIMARY="\${PRIMARY:-}"
-  case "$PRIMARY" in
-    codex|zcode|gemini|antigravity) ;;
-    *)
-      echo "Error: 缺少 --primary：调用入口必须由调用方明确给出自己的身份（可用：codex | zcode | gemini | antigravity，按当前客户端填写），再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权" >&2
-      usage >&2
-      exit 2
-      ;;
-  esac
-}
-
-# 显式兼容方式（--board-visible）的无头路径不经过派发助手：在这里核对入口身份与路由里的主 Agent 一致（不一致 / 路由读不到 / 没选 → 阻断，任务不发出）
-# 报错里的变量一律带花括号：macOS 自带的 bash 3.2 在 UTF-8 locale 下会把紧跟在 $VAR 后面的多字节字符的第一个字节当成变量名的一部分，报 unbound variable
-require_route_match() {
-  ROUTED_PRIMARY="$(plan_primary)"
-  if [[ "$ROUTED_PRIMARY" != "$PRIMARY" ]]; then
-    echo "Error: 入口身份 --primary \${PRIMARY} 与分工路由里的主 Agent（\${ROUTED_PRIMARY}）不一致：只有主 Agent 能发起派发，任务没有发出（阻断，不回退）。在 Agent Board「记忆配置 → 2. 选择主 Agent」里核对后重试；这是本机的编排约定，不是操作系统级鉴权" >&2
-    exit 6
-  fi
-}
-
 # 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-sessions 是只读查询，不受限制
 if [[ -n "\${AGENT_BOARD_DISPATCHED:-}" && "\${1:-}" != "list-sessions" ]]; then
   echo "Error: 当前会话本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=\${AGENT_BOARD_DISPATCHED}），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务" >&2
   exit 1
 fi
 
-# 防循环标记（AGENT_BOARD_DISPATCHED / _DEPTH）只在显式 --board-visible 的无头方式启动子进程时才传给被派发的会话（见文件末尾，
-# 值是调用方通过 --primary 声明并经 require_route_match 核对过的身份）；缺省的协议路径由派发助手给 app-server 子进程带上。
-# 脚本自己不 export：助手要靠干净的环境核对调用方确实是主 Agent，提前 export 会让它把这次调用当成被派发来的会话而拒绝
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发
+export AGENT_BOARD_DISPATCHED="$(plan_primary)"
+export AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))"
 # 被派发的会话只做执行者：任务说明前自动加这段前言
 PREAMBLE="【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。"
 
-# 入口软链接（无头方式用的 zcode-entry.cjs）：只在 exec / resume 里、入口身份校验通过之后才建——参数错误时不往 ~/.zcode 写任何东西
-ensure_entry_link() {
-  mkdir -p "$HOME/.zcode/cli"
-  # 已经指向应用包里的 zcode.cjs 就不动它：每次派发都重建的话，在只读沙箱里会直接失败
-  # （真实测试里 Codex 默认的只读沙箱就是在这里报 Operation not permitted）
-  if [[ "$(readlink "$ZCODE_ENTRY" 2>/dev/null || true)" != "$ZCODE_CJS" ]]; then
-    if ! ln -sf "$ZCODE_CJS" "$ZCODE_ENTRY" 2>/dev/null; then
-      echo "Error: 无法创建入口软链接 \${ZCODE_ENTRY}（多半是在只读沙箱里运行）。被派发的 ZCode 命令行还要联网并写 ~/.zcode：请让主 Agent 申请在沙箱外运行这一条命令，或允许写入 ~/.zcode/cli" >&2
-      exit 1
-    fi
+mkdir -p "$HOME/.zcode/cli"
+# 入口软链接已经指向应用包里的 zcode.cjs 就不动它：每次派发都重建的话，在只读沙箱里会直接失败
+# （真实测试里 Codex 默认的只读沙箱就是在这里报 Operation not permitted）
+if [[ "$(readlink "$ZCODE_ENTRY" 2>/dev/null || true)" != "$ZCODE_CJS" ]]; then
+  if ! ln -sf "$ZCODE_CJS" "$ZCODE_ENTRY" 2>/dev/null; then
+    echo "Error: 无法创建入口软链接 \${ZCODE_ENTRY}（多半是在只读沙箱里运行）。被派发的 ZCode 命令行还要联网并写 ~/.zcode：请让主 Agent 申请在沙箱外运行这一条命令，或允许写入 ~/.zcode/cli" >&2
+    exit 1
   fi
-  if [[ -d "$ZCODE_PROVIDER_DIR" && ! -e "$HOME/.zcode/cli/provider" ]]; then
-    ln -s "$ZCODE_PROVIDER_DIR" "$HOME/.zcode/cli/provider"
-  fi
-}
+fi
+if [[ -d "$ZCODE_PROVIDER_DIR" && ! -e "$HOME/.zcode/cli/provider" ]]; then
+  ln -s "$ZCODE_PROVIDER_DIR" "$HOME/.zcode/cli/provider"
+fi
 
 usage() {
   cat <<'EOF'
 Usage:
-  zcode-dispatch.sh exec --primary <codex|zcode|gemini|antigravity> [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.sh exec [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.sh resume (--session ID | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
   zcode-dispatch.sh list-sessions [KEYWORD] [LIMIT]
-  显式兼容模式（旧的无头命令行，不确认 ZCode 客户端的任务列表）：加 --board-visible
-  zcode-dispatch.sh exec|resume --primary <codex|zcode|gemini|antigravity> (--session ID | --last) --board-visible [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--max-turns N] [--out FILE] [PROMPT|-]
-
---primary（必填）：调用方固定自己的身份，按当前客户端填写（从 Codex 里调用填 codex，从 ZCode 里填 zcode，从 Gemini 里填 gemini，
-  从 Antigravity 里填 antigravity）。脚本把它透传给派发助手，助手再与分工路由核对——只有路由里的主 Agent 能发起派发。
-  缺失或不合法 → 参数错误（退出码 2），什么都不启动。这是本机的编排约定，不是操作系统级鉴权。
-
-缺省（client-required）：走 ZCode 自带的应用协议建原生会话，发任务之前先在 ZCode 桌面端的任务索引里确认会话已收录；确认不了就阻断
-（退出码 6），任务不发出，也不回退到无头命令行——无头命令行建的会话不保证出现在 ZCode 客户端的列表里。续跑旧会话、--max-turns
-与 build / edit / guarded 模式只在 --board-visible 下支持。
-退出码：0 成功 · 1 任务已发出但失败或脚本错误 · 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断
 
 --task：按分工路由（dispatch-plan.json 的 effective）给这个任务类型的会话指定模型；--model / --effort 临时覆盖。
 EOF
@@ -1616,14 +1152,12 @@ PY
 
   exec|resume)
     CWD="$(pwd)"
-    # 协议路径：只读任务 plan、可写任务 yolo；无头 --prompt 模式同样要 yolo（build 档会被写确认拦住）
+    # 无头 --prompt 模式没有交互式权限客户端：--write 要真正能改文件得用 yolo（build 档会被写确认拦住）；只读分析保持 plan
     MODE="plan"
     MAX_TURNS=""
     OUT_FILE=""
     SESSION_ID=""
     USE_LAST=0
-    BOARD_VISIBLE=0
-    PRIMARY=""
     PROMPT_ARG=""
     TASK=""
     MODEL_ARG=""
@@ -1641,74 +1175,20 @@ PY
         --model) MODEL_ARG="$2"; shift 2 ;;
         --effort) EFFORT_ARG="$2"; shift 2 ;;
         --last) USE_LAST=1; shift ;;
-        --board-visible) BOARD_VISIBLE=1; shift ;;
-        --primary)
-          # 值缺失时留给 require_primary 拦下（退出码 2），不让 set -u 报未定义变量；去空白、转小写用 POSIX 字符类并固定 C locale
-          # （macOS 自带的 BSD tr 不认 GNU 的 [:A-Z:] 写法，UTF-8 locale 下遇到非 ASCII 字节还会报 Illegal byte sequence）
-          if [[ $# -ge 2 ]]; then
-            PRIMARY="$(printf '%s' "$2" | LC_ALL=C tr -d '[:space:]' | LC_ALL=C tr '[:upper:]' '[:lower:]')"
-            shift 2
-          else
-            shift
-          fi
-          ;;
         -h|--help) usage; exit 0 ;;
         *) PROMPT_ARG="$1"; shift ;;
       esac
     done
-    # 入口身份缺失 / 不合法：在读任务说明、起任何进程之前就拦下（退出码 2）
-    require_primary
-    # 显式兼容方式的无头路径不经过派发助手：入口身份与路由的核对在这里做（助手那一路自己核对）
-    if [[ "$BOARD_VISIBLE" -eq 1 ]]; then require_route_match; fi
-    ensure_entry_link
 
     # 被派发的会话只做执行者：任务说明前加上前言（参数或标准输入传入的任务说明都适用）
     PROMPT_TEXT="$PREAMBLE
 
 $(read_prompt "$PROMPT_ARG")"
 
+    # 按分工路由给会话指定模型：ZCode 命令行本身没有指定模型的参数，要靠脚本同目录的派发助手走 ZCode 的应用协议
+    # （建会话时切到路由里的模型）。模型来源：--model > 环境变量 ZCODE_DISPATCH_MODEL > 分工路由里这个任务的路由。
+    # 助手只在任务还没有发出时才允许退回（退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次
     HELPER="$SCRIPT_DIR/zcode-dispatch.mjs"
-
-    # 缺省（client-required）：整条路都走派发助手（统一核心 + ZCode 原生适配器）。模型由助手按 --model > 环境变量 > 分工路由解析，
-    # 都没有就用 ZCode 自己的默认模型；发任务之前先在 ZCode 桌面端的任务索引里确认会话已收录，确认不了就阻断（退出码 6），
-    # 任务不发出，也不回退到无头命令行
-    if [[ "$BOARD_VISIBLE" -eq 0 ]]; then
-      if [[ "$SUBCMD" == "resume" ]]; then
-        echo "Error: 续跑旧会话（resume）只在显式 --board-visible 下支持：旧会话不保证还在 ZCode 客户端的任务列表里，缺省方式没法在发送前确认。新任务请用 exec" >&2
-        exit 1
-      fi
-      if [[ -n "$MAX_TURNS" ]]; then
-        echo "Error: --max-turns 只在显式 --board-visible 的无头方式下支持" >&2
-        exit 1
-      fi
-      if [[ ! -f "$HELPER" ]]; then
-        echo "Error: 没找到派发助手 \${HELPER}：缺省方式发任务之前要靠它在 ZCode 桌面端的任务索引里确认会话已收录，没有它就发不出去（阻断，不回退）。在 Agent Board「6. 安装技能包」里覆盖重装后可用" >&2
-        exit 6
-      fi
-      # 任务说明只经临时文件传给助手（再由助手经协议的标准输入传给 ZCode），不进任何进程的命令行参数
-      PROMPT_FILE="$(mktemp "\${TMPDIR:-/tmp}/zcode-dispatch.XXXXXX")"
-      printf '%s' "$PROMPT_TEXT" > "$PROMPT_FILE"
-      HELPER_ARGS=("$HELPER" "$SUBCMD" --primary "$PRIMARY" --zcode "$ZCODE_CJS" --cwd "$CWD" --mode "$MODE" --plan-file "$PLAN_FILE" --prompt-file "$PROMPT_FILE" --visibility client-required)
-      if [[ -n "$TASK" ]]; then HELPER_ARGS+=(--task "$TASK"); fi
-      if [[ -n "$MODEL_ARG" ]]; then HELPER_ARGS+=(--model "$MODEL_ARG"); fi
-      if [[ -n "$EFFORT_ARG" ]]; then HELPER_ARGS+=(--effort "$EFFORT_ARG"); fi
-      set +e
-      if [[ -n "$OUT_FILE" ]]; then
-        mkdir -p "$(dirname "$OUT_FILE")"
-        "$NODE_BIN" "\${HELPER_ARGS[@]}" | tee "$OUT_FILE"
-        HELPER_CODE="\${PIPESTATUS[0]}"
-      else
-        "$NODE_BIN" "\${HELPER_ARGS[@]}"
-        HELPER_CODE=$?
-      fi
-      set -e
-      rm -f "$PROMPT_FILE"
-      # 助手的退出码原样往外传（0 成功 · 1 已发出但失败 · 2 参数错误 · 6 阻断 · 130 被中断）：任何情况都不回退
-      exit "$HELPER_CODE"
-    fi
-
-    # 显式兼容模式（--board-visible）：旧的流程，不确认客户端列表。要指定模型时先走助手，助手只在任务还没有发出时才允许退回
-    # （退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次；任务发出后失败（退出码 1 / 130）不退回
     WANT_MODEL=0
     if [[ -n "$MODEL_ARG" || -n "\${ZCODE_DISPATCH_MODEL:-}" || -n "$TASK" ]]; then WANT_MODEL=1; fi
     if [[ "$SUBCMD" == "resume" && "$USE_LAST" -eq 1 ]]; then
@@ -1726,7 +1206,7 @@ $(read_prompt "$PROMPT_ARG")"
     if [[ "$WANT_MODEL" -eq 1 ]]; then
       PROMPT_FILE="$(mktemp "\${TMPDIR:-/tmp}/zcode-dispatch.XXXXXX")"
       printf '%s' "$PROMPT_TEXT" > "$PROMPT_FILE"
-      HELPER_ARGS=("$HELPER" "$SUBCMD" --primary "$PRIMARY" --zcode "$ZCODE_CJS" --cwd "$CWD" --mode "$MODE" --plan-file "$PLAN_FILE" --prompt-file "$PROMPT_FILE" --visibility board-visible)
+      HELPER_ARGS=("$HELPER" "$SUBCMD" --zcode "$ZCODE_CJS" --cwd "$CWD" --mode "$MODE" --plan-file "$PLAN_FILE" --prompt-file "$PROMPT_FILE")
       if [[ -n "$TASK" ]]; then HELPER_ARGS+=(--task "$TASK"); fi
       if [[ -n "$MODEL_ARG" ]]; then HELPER_ARGS+=(--model "$MODEL_ARG"); fi
       if [[ -n "$EFFORT_ARG" ]]; then HELPER_ARGS+=(--effort "$EFFORT_ARG"); fi
@@ -1765,19 +1245,14 @@ $(read_prompt "$PROMPT_ARG")"
 
     ARGS+=(--prompt "$PROMPT_TEXT")
 
-    # 防循环标记只传给无头方式启动的这个子进程：被派发的会话据此认出自己是被谁派来的，派发脚本据此拒绝再派发
     if [[ -n "$OUT_FILE" ]]; then
       mkdir -p "$(dirname "$OUT_FILE")"
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" "$NODE_BIN" "\${ARGS[@]}" | tee "$OUT_FILE"
+      "$NODE_BIN" "\${ARGS[@]}" | tee "$OUT_FILE"
     else
-      AGENT_BOARD_DISPATCHED="$PRIMARY" AGENT_BOARD_DISPATCH_DEPTH="$(( \${AGENT_BOARD_DISPATCH_DEPTH:-0} + 1 ))" "$NODE_BIN" "\${ARGS[@]}"
+      "$NODE_BIN" "\${ARGS[@]}"
     fi
     ;;
 
-  -h|--help)
-    usage
-    exit 0
-    ;;
   *)
     usage
     exit 1
@@ -1838,7 +1313,7 @@ if (-not $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE -and (Test-Path -LiteralPath $p
   $env:ZCODE_BUILTIN_PROVIDER_CONFIG_FILE = $providerFile
 }
 
-# 路由文件先找脚本同目录（装在 Codex / ZCode 技能目录时），没有再找往上三级的插件根（装在 Antigravity 插件目录时）；用途见下一段注释
+# 分工路由里记的主 Agent（路由文件先找脚本同目录，没有再找往上三级的插件根）：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的
 $scriptDir = $PSScriptRoot
 $pluginRoot = $null
 try { $pluginRoot = (Resolve-Path -LiteralPath (Join-Path $scriptDir '..\\..\\..')).Path } catch {}
@@ -1846,22 +1321,21 @@ $planFile = Join-Path $scriptDir 'dispatch-plan.json'
 if (-not (Test-Path -LiteralPath $planFile -PathType Leaf) -and $pluginRoot -and (Test-Path -LiteralPath (Join-Path $pluginRoot 'dispatch-plan.json') -PathType Leaf)) {
   $planFile = Join-Path $pluginRoot 'dispatch-plan.json'
 }
-# 分工路由里记的主 Agent：只在显式 -BoardVisible 的旧方式里用来核对入口身份（路由读不到或没选时记为 unknown）。调用方通过 --primary
-# 固定自己的身份（Invoke-Zcode 解析后记在 $entryPrimary），不从路由里读、不由任务说明自报——同一个技能包可以由不同的主 Agent 读取，
-# 身份只能由调用方自己声明。缺省方式由派发助手自己与路由核对
-$planPrimary = 'unknown'
+# 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
+$dispatchSource = 'unknown'
 $planForSource = $null
 if (Test-Path -LiteralPath $planFile -PathType Leaf) {
   try { $planForSource = Get-Content -LiteralPath $planFile -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $planForSource = $null }
 }
-if ($planForSource -and $planForSource.primaryAgent) { $planPrimary = [string]$planForSource.primaryAgent }
-# 防循环标记（AGENT_BOARD_DISPATCHED / _DEPTH）只在显式 -BoardVisible 的无头方式启动子进程时才传给被派发的会话（设进环境、启动完立刻恢复，
-# 值是调用方通过 --primary 声明并经 Assert-RouteMatch 核对过的身份）；缺省的协议路径由派发助手给 app-server 子进程带上。脚本自己不提前设 $env:：
-# 助手要靠干净的环境核对调用方确实是主 Agent。先把当前会话带进来的标记值记下来，后面的防循环检查看的是带进来的值
+if ($planForSource -and $planForSource.primaryAgent) { $dispatchSource = [string]$planForSource.primaryAgent }
+# 派发方 = 分工路由里记的主 Agent。这两个环境变量会传给被派发的会话，派发脚本据此拒绝再派发。
+# 先把当前会话带进来的标记值记下来：下面就要覆盖 $env:AGENT_BOARD_DISPATCHED（那是传给子进程用的），
+# 后面的防循环检查看的是带进来的值，而不是自己刚设的——否则每次派发都会被自己拒绝
 $dispatchedInbound = $env:AGENT_BOARD_DISPATCHED
+$env:AGENT_BOARD_DISPATCHED = $dispatchSource
 $dispatchDepth = 0
 [void][int]::TryParse([string]$env:AGENT_BOARD_DISPATCH_DEPTH, [ref]$dispatchDepth)
-$dispatchDepth = $dispatchDepth + 1
+$env:AGENT_BOARD_DISPATCH_DEPTH = [string]($dispatchDepth + 1)
 # 被派发的会话只做执行者：任务说明前自动加这段前言。单行的任务说明用空格接上（经 npm 装出来的 .cmd 包装会让多行参数被截断），多行的空一行
 $preamble = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者：只完成下面的任务并给出结果，不要再把任务派发给其它 Agent，也不要使用任何 delegate-to-* 派发技能。'
 function Add-Preamble([string]$promptText) {
@@ -1872,19 +1346,9 @@ function Add-Preamble([string]$promptText) {
 function Show-Usage {
 $usage = @'
 Usage:
-  zcode-dispatch.ps1 exec --primary <codex|zcode|gemini|antigravity> [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 exec [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
+  zcode-dispatch.ps1 resume (--session ID | --last) [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--out FILE] [PROMPT|-]
   zcode-dispatch.ps1 list-sessions [KEYWORD] [LIMIT]
-  显式兼容模式（旧的无头命令行，不确认 ZCode 客户端的任务列表）：加 --board-visible
-  zcode-dispatch.ps1 exec|resume --primary <codex|zcode|gemini|antigravity> (--session ID | --last) --board-visible [--cwd DIR] [--write] [--task implement|debug|review] [--model NAME] [--effort LEVEL] [--max-turns N] [--out FILE] [PROMPT|-]
-
---primary（必填）：调用方固定自己的身份，按当前客户端填写（从 Codex 里调用填 codex，从 ZCode 里填 zcode，从 Gemini 里填 gemini，
-  从 Antigravity 里填 antigravity）。脚本把它透传给派发助手，助手再与分工路由核对——只有路由里的主 Agent 能发起派发。
-  缺失或不合法 → 参数错误（退出码 2），什么都不启动。这是本机的编排约定，不是操作系统级鉴权。
-
-缺省（client-required）：走 ZCode 自带的应用协议建原生会话，发任务之前先在 ZCode 桌面端的任务索引里确认会话已收录；确认不了就阻断
-（退出码 6），任务不发出，也不回退到无头命令行——无头命令行建的会话不保证出现在 ZCode 客户端的列表里。续跑旧会话、--max-turns
-与 build / edit / guarded 模式只在 --board-visible 下支持。
-退出码：0 成功 · 1 任务已发出但失败或脚本错误 · 2 参数错误 · 6 阻断（未发出，不回退）· 130 被中断
 
 --task：按分工路由（dispatch-plan.json 的 effective）给这个任务类型的会话指定模型；--model / --effort 临时覆盖。
 PROMPT 省略时从标准输入读取。经 powershell -File 调用时省略即可，不要写 -（宿主不接受单独的 - 参数）。
@@ -1906,34 +1370,14 @@ function Read-Prompt([string]$promptArg) {
   return $promptArg
 }
 
-# 入口身份：调用方通过 --primary 固定自己的身份（按当前客户端填写），脚本原样透传给派发助手，由助手与分工路由核对。
-# 不从路由里读、不由任务说明自报：同一个技能包可以由不同的主 Agent 读取，身份只能由调用方自己声明。缺失或不在注册表里 → 参数错误（退出码 2），什么都不启动
-function Assert-Primary([string]$primary) {
-  if (@('codex', 'zcode', 'gemini', 'antigravity') -notcontains $primary) {
-    [Console]::Error.WriteLine('Error: 缺少 --primary：调用入口必须由调用方明确给出自己的身份（可用：codex | zcode | gemini | antigravity，按当前客户端填写），再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权')
-    Show-Usage | ForEach-Object { [Console]::Error.WriteLine($_) }
-    exit 2
-  }
-}
-
-# 显式兼容方式（-BoardVisible）的无头路径不经过派发助手：在这里核对入口身份与路由里的主 Agent 一致（不一致 / 路由读不到 / 没选 → 阻断，任务不发出）
-function Assert-RouteMatch([string]$primary) {
-  if ($primary -ne $planPrimary) {
-    [Console]::Error.WriteLine('Error: 入口身份 --primary ' + $primary + ' 与分工路由里的主 Agent（' + $planPrimary + '）不一致：只有主 Agent 能发起派发，任务没有发出（阻断，不回退）。在 Agent Board「记忆配置 → 2. 选择主 Agent」里核对后重试；这是本机的编排约定，不是操作系统级鉴权')
-    exit 6
-  }
-}
-
 function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
   $cwd = (Get-Location).Path
-  # 协议路径：只读任务 plan、可写任务 yolo；无头 --prompt 模式同样要 yolo（build 档会被写确认拦住）
+  # 无头 --prompt 模式没有交互式权限客户端：--write 要真正能改文件得用 yolo（build 档会被写确认拦住）；只读分析保持 plan
   $mode = 'plan'
   $maxTurns = ''
   $outFile = ''
   $sessionId = ''
   $useLast = $false
-  $boardVisible = $false
-  $primary = ''
   $promptArg = ''
   $task = ''
   $modelArg = ''
@@ -1950,73 +1394,11 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
       '--model' { $modelArg = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '--effort' { $effortArg = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '--last' { $useLast = $true; $rest = @($rest | Select-Object -Skip 1) }
-      '--board-visible' { $boardVisible = $true; $rest = @($rest | Select-Object -Skip 1) }
-      '--primary' { $primary = [string]$rest[1]; $rest = @($rest | Select-Object -Skip 2) }
       '-h' { Show-Usage; exit 0 }
       '--help' { Show-Usage; exit 0 }
       default { $promptArg = [string]$rest[0]; $rest = @($rest | Select-Object -Skip 1) }
     }
   }
-  # 入口身份缺失 / 不合法：在读任务说明、起任何进程之前就拦下（退出码 2）。显式兼容方式的无头路径不经过派发助手：入口身份与路由的核对在这里做
-  $entryPrimary = $primary.Trim().ToLowerInvariant()
-  Assert-Primary $entryPrimary
-  if ($boardVisible) { Assert-RouteMatch $entryPrimary }
-  $promptText = Add-Preamble (Read-Prompt $promptArg)
-  $helper = Join-Path $scriptDir 'zcode-dispatch.mjs'
-
-  if (-not $boardVisible) {
-    # 缺省（client-required）：整条路都走派发助手（统一核心 + ZCode 原生适配器）。模型由助手按 --model > 环境变量 > 分工路由解析，
-    # 都没有就用 ZCode 自己的默认模型；发任务之前先在 ZCode 桌面端的任务索引里确认会话已收录，确认不了就阻断（退出码 6），
-    # 任务不发出，也不回退到无头命令行。与 bash 版同一套规则
-    if ($subcmd -eq 'resume') {
-      [Console]::Error.WriteLine('Error: 续跑旧会话（resume）只在显式 --board-visible 下支持：旧会话不保证还在 ZCode 客户端的任务列表里，缺省方式没法在发送前确认。新任务请用 exec')
-      exit 1
-    }
-    if ($maxTurns) {
-      [Console]::Error.WriteLine('Error: --max-turns 只在显式 --board-visible 的无头方式下支持')
-      exit 1
-    }
-    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
-      [Console]::Error.WriteLine('Error: 没找到派发助手 ' + $helper + '：缺省方式发任务之前要靠它在 ZCode 桌面端的任务索引里确认会话已收录，没有它就发不出去（阻断，不回退）。在 Agent Board「6. 安装技能包」里覆盖重装后可用')
-      exit 6
-    }
-    # 任务说明只经临时文件传给助手（UTF-8、无 BOM；再由助手经协议的标准输入传给 ZCode），不进任何进程的命令行参数
-    $promptFile = [System.IO.Path]::GetTempFileName()
-    [System.IO.File]::WriteAllText($promptFile, $promptText, [System.Text.UTF8Encoding]::new($false))
-    $helperArgs = @($helper, $subcmd, '--primary', $entryPrimary, '--zcode', $zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--plan-file', $planFile, '--prompt-file', $promptFile, '--visibility', 'client-required')
-    if ($task) { $helperArgs += @('--task', $task) }
-    if ($modelArg) { $helperArgs += @('--model', $modelArg) }
-    if ($effortArg) { $helperArgs += @('--effort', $effortArg) }
-    # 助手会把用的哪个模型写到标准错误：原生命令的标准错误在 Stop 档下被重定向时会当成终止性错误，这一段先放宽
-    $savedPreference = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $helperCode = 1
-    try {
-      if ($outFile) {
-        $outDir = Split-Path -Parent $outFile
-        if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-        $captured = $null
-        & $nodeBin @helperArgs | Tee-Object -Variable captured
-        $helperCode = $LASTEXITCODE
-        $lines = @()
-        if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
-        $text = ''
-        if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
-        [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
-      } else {
-        & $nodeBin @helperArgs
-        $helperCode = $LASTEXITCODE
-      }
-    } finally {
-      $ErrorActionPreference = $savedPreference
-      Remove-Item -LiteralPath $promptFile -Force -ErrorAction SilentlyContinue
-    }
-    # 助手的退出码原样往外传（0 成功 · 1 已发出但失败 · 2 参数错误 · 6 阻断 · 130 被中断）：任何情况都不回退
-    exit $helperCode
-  }
-
-  # 显式兼容模式（--board-visible）：旧的流程，不确认客户端列表。要指定模型时先走助手（--visibility board-visible），助手只在任务
-  # 还没有发出时才允许退回（退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次；任务发出后失败（退出码 1 / 130）不退回
   $resumeArgs = @()
   if ($subcmd -eq 'resume') {
     if ($useLast) { $resumeArgs = @('--continue') }
@@ -2026,6 +1408,12 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
       exit 1
     }
   }
+  $promptText = Add-Preamble (Read-Prompt $promptArg)
+
+  # 按分工路由给会话指定模型：ZCode 命令行本身没有指定模型的参数，要靠脚本同目录的派发助手走 ZCode 的应用协议（建会话时切到
+  # 路由里的模型）。模型来源：--model > 环境变量 ZCODE_DISPATCH_MODEL > 分工路由里这个任务的路由。助手只在任务还没有发出时才允许
+  # 退回（退出码 3 / 4 / 5）：那就按下面的无头方式（ZCode 默认模型）再派一次。与 bash 版同一套规则。
+  $helper = Join-Path $scriptDir 'zcode-dispatch.mjs'
   $wantModel = [bool]($modelArg -or $env:ZCODE_DISPATCH_MODEL -or $task)
   if ($subcmd -eq 'resume' -and $useLast) {
     if ($wantModel) { [Console]::Error.WriteLine('Notice: resume --last 不能指定模型，按 ZCode 默认模型续跑；要指定模型请用 --session ID') }
@@ -2043,7 +1431,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
     # 任务说明经临时文件传给助手（UTF-8、无 BOM）：不受 Windows 命令行长度上限与 .cmd 包装截断多行参数的影响
     $promptFile = [System.IO.Path]::GetTempFileName()
     [System.IO.File]::WriteAllText($promptFile, $promptText, [System.Text.UTF8Encoding]::new($false))
-    $helperArgs = @($helper, $subcmd, '--primary', $entryPrimary, '--zcode', $zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--plan-file', $planFile, '--prompt-file', $promptFile, '--visibility', 'board-visible')
+    $helperArgs = @($helper, $subcmd, '--zcode', $zcodeCjs, '--cwd', $cwd, '--mode', $mode, '--plan-file', $planFile, '--prompt-file', $promptFile)
     if ($task) { $helperArgs += @('--task', $task) }
     if ($modelArg) { $helperArgs += @('--model', $modelArg) }
     if ($effortArg) { $helperArgs += @('--effort', $effortArg) }
@@ -2093,34 +1481,22 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
   if ($maxTurns) { $zcodeArgs += @('--max-turns', $maxTurns) }
   $zcodeArgs += $resumeArgs
   $zcodeArgs += @('--prompt', $promptText)
-  # 防循环标记只传给无头方式启动的这个子进程（被派发的会话据此认出自己是被谁派来的）：设进环境、启动完立刻恢复
-  $savedDispatched = $env:AGENT_BOARD_DISPATCHED
-  $savedDepth = $env:AGENT_BOARD_DISPATCH_DEPTH
-  $env:AGENT_BOARD_DISPATCHED = $entryPrimary
-  $env:AGENT_BOARD_DISPATCH_DEPTH = [string]$dispatchDepth
-  $code = 1
-  try {
-    if ($outFile) {
-      $outDir = Split-Path -Parent $outFile
-      if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-      # 与 bash 版的 tee 一样：标准输出既打印又写进 --out 指定的文件（UTF-8、无 BOM、LF 换行），标准错误不进文件
-      $captured = $null
-      & $nodeBin @zcodeArgs | Tee-Object -Variable captured
-      $code = $LASTEXITCODE
-      $lines = @()
-      if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
-      $text = ''
-      if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
-      [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
-    } else {
-      & $nodeBin @zcodeArgs
-      $code = $LASTEXITCODE
-    }
-  } finally {
-    $env:AGENT_BOARD_DISPATCHED = $savedDispatched
-    $env:AGENT_BOARD_DISPATCH_DEPTH = $savedDepth
+  if ($outFile) {
+    $outDir = Split-Path -Parent $outFile
+    if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
+    # 与 bash 版的 tee 一样：标准输出既打印又写进 --out 指定的文件（UTF-8、无 BOM、LF 换行），标准错误不进文件
+    $captured = $null
+    & $nodeBin @zcodeArgs | Tee-Object -Variable captured
+    $code = $LASTEXITCODE
+    $lines = @()
+    if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
+    $text = ''
+    if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
+    [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
+    exit $code
   }
-  exit $code
+  & $nodeBin @zcodeArgs
+  exit $LASTEXITCODE
 }
 
 if ($args.Count -lt 1) { Show-Usage; exit 1 }
@@ -2195,13 +1571,6 @@ const appliesTo = (platform) => (fileSpec) => fileSpec.platform == null || fileS
 
 function buildPackages(memoryDir, platform = process.platform) {
   const keep = appliesTo(platform);
-  // 随技能包走的源码：入口 + 它的全部传递依赖（两个平台都用 Node 运行，不需要可执行位）。源码读不到时整个不装（platform: 'never'）
-  const shippedSources = (dir, name, source, deps) => [
-    { rel: `${dir}/${name}`, mode: 0o644, content: source },
-    ...deps.map((dep) => ({ rel: `${dir}/${dep.name}`, mode: 0o644, content: dep.source })),
-  ].map((file) => ({ ...file, platform: source ? undefined : 'never' }));
-  const helperFiles = (dir) => shippedSources(dir, HELPER_NAME, HELPER_SOURCE, HELPER_DEPS);
-  const cliFiles = (dir) => shippedSources(dir, CLI_NAME, CLI_SOURCE, CLI_DEPS);
   const codexScript = codexDispatchSh(memoryDir);
   const codexWinScript = codexDispatchPs1(memoryDir);
   const zcodeScript = zcodeDispatchSh();
@@ -2225,20 +1594,17 @@ function buildPackages(memoryDir, platform = process.platform) {
       id: 'delegate-to-codex',
       name: 'delegate-to-codex 派发技能',
       kind: 'skill',
-      summary: '主 Agent 把任务派发给本机 Codex（缺省走原生会话并在发送前确认桌面端可见）执行、续跑或评审',
+      summary: '主 Agent 直接调用本机 Codex CLI 执行、续跑或评审',
       // files：Antigravity 插件目录里的那一份；agentFiles：Codex / ZCode 技能目录里的那一份（脚本相同，说明按读取它的那一端的口吻）
       files: [
         { rel: 'skills/delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir, 'plugin') },
         { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexScript },
-        // 统一派发入口 + 它的全部传递依赖：脚本的缺省方式（原生会话 + 发送前确认）靠它，不回退到旧方式
-        ...cliFiles('skills/delegate-to-codex/scripts'),
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'skills/delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexWinScript, platform: 'win32' },
       ].filter(keep),
       agentFiles: [
         { rel: 'delegate-to-codex/SKILL.md', mode: 0o644, content: delegateToCodexSkillMd(memoryDir, 'agents') },
         { rel: 'delegate-to-codex/scripts/codex-dispatch.sh', mode: 0o755, content: codexScript },
-        ...cliFiles('delegate-to-codex/scripts'),
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'delegate-to-codex/scripts/codex-dispatch.ps1', mode: 0o644, content: codexWinScript, platform: 'win32' },
       ].filter(keep),
@@ -2251,15 +1617,15 @@ function buildPackages(memoryDir, platform = process.platform) {
       files: [
         { rel: 'skills/delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'plugin') },
         { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
-        // 派发助手 + 它的全部传递依赖（统一核心 / 适配器 / 桌面索引 / 协议客户端 / 调用方身份 / 注册表）：两个平台都用 Node 运行（不需要可执行位）
-        ...helperFiles('skills/delegate-to-zcode/scripts'),
+        // 派发助手：按分工路由给会话指定模型要走 ZCode 的 app-server 协议，两个平台都用 Node 运行它（不需要可执行位）
+        { rel: `skills/delegate-to-zcode/scripts/${HELPER_NAME}`, mode: 0o644, content: HELPER_SOURCE, platform: HELPER_SOURCE ? undefined : 'never' },
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
       ].filter(keep),
       agentFiles: [
         { rel: 'delegate-to-zcode/SKILL.md', mode: 0o644, content: delegateToZcodeSkillMd(memoryDir, 'agents') },
         { rel: 'delegate-to-zcode/scripts/zcode-dispatch.sh', mode: 0o755, content: zcodeScript },
-        ...helperFiles('delegate-to-zcode/scripts'),
+        { rel: `delegate-to-zcode/scripts/${HELPER_NAME}`, mode: 0o644, content: HELPER_SOURCE, platform: HELPER_SOURCE ? undefined : 'never' },
         // Windows 专用：只在 Windows 上安装、也只计入 Windows 上的技能包状态（用 powershell -File 调用，不需要可执行位）
         { rel: 'delegate-to-zcode/scripts/zcode-dispatch.ps1', mode: 0o644, content: zcodeWinScript, platform: 'win32' },
       ].filter(keep),

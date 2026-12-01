@@ -173,34 +173,6 @@ test('locate：找不到命令行时的提示按平台写明安装位置与环�
   assert.match(cliLookupHelp('zcode', 'darwin'), /ZCode\.app/);
   // Antigravity 没有可被派发的命令行，不需要提示
   assert.equal(cliLookupHelp('antigravity', 'win32'), null);
-  assert.match(cliLookupHelp('gemini', 'darwin'), /AGENT_BOARD_GEMINI_APP/);
-  assert.match(cliLookupHelp('gemini', 'darwin'), /Gemini\.app/);
-  assert.match(cliLookupHelp('gemini', 'win32'), /macOS/, '其它平台如实说明只在 macOS 上检测');
-  assert.doesNotMatch(cliLookupHelp('gemini', 'linux'), /AGENT_BOARD_GEMINI_APP/, '其它平台不引导去设一个用不上的环境变量');
-});
-
-test('locate: Gemini 命令行是 Gemini.app 内置的 agy——AGENT_BOARD_GEMINI_APP 指向应用包 → 应用目录里的 Gemini.app；只在 macOS 上找，不去 PATH 上找', () => {
-  const home = tempDir('agent-board-locate-');
-  const apps = path.join(home, 'Apps');
-  const notReady = { app: null, path: null, source: null, ready: false };
-  assert.deepEqual(createLocator({ home, platform: 'darwin', appRoots: [apps], env: {} }).geminiCli(), notReady);
-  const agy = writeExecutable(path.join(apps, 'Gemini.app', 'Contents', 'Helpers', 'agy'));
-  assert.deepEqual(createLocator({ home, platform: 'darwin', appRoots: [apps], env: {} }).geminiCli(), { app: path.join(apps, 'Gemini.app'), path: agy, source: 'bundle', ready: true });
-  const customApp = path.join(home, 'elsewhere', 'Gemini.app');
-  const customAgy = writeExecutable(path.join(customApp, 'Contents', 'Helpers', 'agy'));
-  assert.deepEqual(createLocator({ home, platform: 'darwin', appRoots: [apps], env: { AGENT_BOARD_GEMINI_APP: customApp } }).geminiCli(), { app: customApp, path: customAgy, source: 'env', ready: true });
-  // 环境变量指向的应用包里没有 agy：不能当成可用，继续在应用目录里找
-  assert.equal(createLocator({ home, platform: 'darwin', appRoots: [apps], env: { AGENT_BOARD_GEMINI_APP: path.join(home, 'missing') } }).geminiCli().path, agy);
-  // 不去 PATH 上找 agy：PATH 上的同名命令可能是不带桌面端会话的其它版本，不作为 Gemini 桌面端的入口
-  const binDir = path.join(home, 'bin');
-  writeExecutable(path.join(binDir, 'agy'));
-  assert.deepEqual(createLocator({ home, platform: 'linux', appRoots: [], env: { PATH: binDir } }).geminiCli(), notReady);
-  // 没有可执行位不算可用
-  fs.chmodSync(agy, 0o644);
-  assert.equal(createLocator({ home, platform: 'darwin', appRoots: [apps], env: {} }).geminiCli().ready, false);
-  for (const platform of ['linux', 'win32']) {
-    assert.deepEqual(createLocator({ home, platform, appRoots: [apps], env: { AGENT_BOARD_GEMINI_APP: customApp } }).geminiCli(), notReady, platform);
-  }
 });
 
 test('locate：Antigravity 的程序文件只记录路径——macOS 在应用包里，Windows 在安装目录的 resources/bin 下，其它系统不检测', () => {

@@ -38,9 +38,12 @@ import { createMemoryConfig, UserError } from './memory-config.mjs';
 import { createUsageCollector } from './usage.mjs';
 import { createProcessInspector } from './processes.mjs';
 import { createSetupWizard } from './setup-wizard.mjs';
-import { AGENT_KEYS, AGENT_LABELS } from './agent-registry.mjs';
-import { createGeminiCollector } from './gemini-collector.mjs';
-import { createLocator } from './locate.mjs';
+import {
+  fetchLatestRelease,
+  isNewerVersion,
+  selectReleaseAsset,
+  downloadReleaseAsset,
+} from './update-manager.mjs';
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -84,11 +87,10 @@ const PATHS = Object.freeze({
     : process.platform === 'win32'
       ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Antigravity', 'logs', 'language_server.log')
       : null,
-  // Gemini 客户端的诊断日志目录（仅 macOS）：只读其中 diagnostic*.log 的尾部，只统计事件次数与时间；它的本地数据库与设置不读
-  geminiLogDir: process.platform === 'darwin' ? path.join(HOME, 'Library', 'Caches', 'com.google.GeminiMacOS', 'Logs') : null,
 });
 const BOARD_DIR = fileURLToPath(new URL('./', import.meta.url));
 const PUBLIC_DIR = path.join(BOARD_DIR, 'public');
+const UPDATE_RUNNER = path.join(BOARD_DIR, 'update-runner.mjs');
 /** launchd 托管（start.sh --install-launchd）：重启 = 直接退出，由 KeepAlive 拉起新进程。 */
 const MANAGED = process.env.AGENT_BOARD_MANAGED === 'launchd';
 /** 重启接管：由前一个进程拉起，前任最多再占用端口约 1.5 秒，期间持续重试监听。 */
@@ -97,7 +99,7 @@ const LOG_DIR = process.platform === 'darwin' ? path.join(HOME, 'Library', 'Logs
 
 // ---- 代码指纹：启动后文件有改动时，前端提示重启服务 / 刷新页面 ----------------------
 const CODE_FILES = [
-  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs', 'agent-registry.mjs', 'native-dispatch.mjs', 'gemini-collector.mjs', 'protocol-client.mjs', 'dispatch-trust.mjs', 'desktop-index.mjs', 'gemini-protocol-dispatch.mjs', 'codex-protocol-dispatch.mjs', 'zcode-adapter.mjs', 'native-dispatch-cli.mjs', 'agent-board-mcp.mjs']],
+  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'update-manager.mjs', 'update-runner.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs']],
   ['assets', ['public/index.html', 'public/app.js', 'public/style.css', 'public/config-panel.js']],
 ];
 function fingerprintOf(files) {
@@ -113,17 +115,14 @@ function codeUpdate() {
   return { serverChanged: sig.server !== START_FINGERPRINT.server, assetsChanged: sig.assets !== START_FINGERPRINT.assets, assetsSig: sig.assets };
 }
 
-/** 首页有列的 Agent 取自注册表（agent-registry.mjs）；这里只补每一列的数据根目录与只读策略说明。 */
+const AGENT_KEYS = ['antigravity', 'codex', 'zcode'];
 const AGENT_META = {
-  antigravity: { label: AGENT_LABELS.antigravity, root: PATHS.brain, source: '~/.gemini/antigravity/brain', policy: '只读 messages/*.json、subagents/*.json、task.md 与产物文件名；transcript 增量提取每步的类型、状态、时间、工具名与 token 用量（用于实时阶段与用量看板），回复正文、思考过程、用户输入与工具参数不输出；steps 仅取修改时间；另只读 ~/Library/Logs/Antigravity/language_server.log 尾部，仅取额度用尽事件的时间戳与重置倒计时' },
-  codex: { label: AGENT_LABELS.codex, root: PATHS.codexHome, source: '~/.codex + /tmp/codex-*.md', policy: '只读 session_index.jsonl、rollout 头部与尾部、rollout_summaries 与派发结果；rollout 另增量提取工具调用 / 输出事件、生命周期事件与 token 用量 / 限额快照（用于实时阶段与用量看板），提示词、推理、工具参数与工具输出不输出；等价于 codex-dispatch.sh list-threads' },
-  zcode: { label: AGENT_LABELS.zcode, sub: '智谱', root: PATHS.zcodeDb, source: '~/.zcode/v2/tasks-index.sqlite + rollout', policy: 'sqlite 只读查询 tasks / task_groups；rollout 增量提取每次模型调用的状态元数据（完成原因、时间、耗时、工具名、token 用量与限额类响应头），请求头的其余字段、提示词、思考过程、回复正文与其余工具参数不输出' },
-  gemini: {
-    label: AGENT_LABELS.gemini, root: PATHS.geminiLogDir, source: '~/Library/Caches/com.google.GeminiMacOS/Logs（仅 macOS）',
-    policy: '只读 diagnostic*.log 的尾部，仅统计额度 / 会话相关组件的事件次数、日志修改时间与最近事件时间（用于显示客户端活动）；日志正文、模型名、token 数值不输出；不读取 Gemini 的本地数据库与设置（含账号信息）。Gemini 没有可供看板解析的会话文件，这一列不显示会话卡片，也不伪造客户端会话状态',
-  },
+  antigravity: { label: 'Antigravity', root: PATHS.brain, source: '~/.gemini/antigravity/brain', policy: '只读 messages/*.json、subagents/*.json、task.md 与产物文件名；transcript 增量提取每步的类型、状态、时间、工具名与 token 用量（用于实时阶段与用量看板），回复正文、思考过程、用户输入与工具参数不输出；steps 仅取修改时间；另只读 ~/Library/Logs/Antigravity/language_server.log 尾部，仅取额度用尽事件的时间戳与重置倒计时' },
+  codex: { label: 'Codex', root: PATHS.codexHome, source: '~/.codex + /tmp/codex-*.md', policy: '只读 session_index.jsonl、rollout 头部与尾部、rollout_summaries 与派发结果；rollout 另增量提取工具调用 / 输出事件、生命周期事件与 token 用量 / 限额快照（用于实时阶段与用量看板），提示词、推理、工具参数与工具输出不输出；等价于 codex-dispatch.sh list-threads' },
+  zcode: { label: 'ZCode', sub: '智谱', root: PATHS.zcodeDb, source: '~/.zcode/v2/tasks-index.sqlite + rollout', policy: 'sqlite 只读查询 tasks / task_groups；rollout 增量提取每次模型调用的状态元数据（完成原因、时间、耗时、工具名、token 用量与限额类响应头），请求头的其余字段、提示词、思考过程、回复正文与其余工具参数不输出' },
 };
 const STARTED_AT = Date.now();
+let updateInProgress = false;
 
 function intEnv(name, fallback, lo, hi) {
   const raw = process.env[name];
@@ -2020,11 +2019,10 @@ function zcodeModelUsage() {
   return zcodeModelCache.rows;
 }
 // 用量采集要分拍读完今天的日志才完整：没读完时登记簿里的今日次数与速度不全，向导据此如实说明
-let usageScanning = { antigravity: true, codex: true, zcode: true, gemini: false };
-const locator = createLocator({ home: HOME });
+let usageScanning = { antigravity: true, codex: true, zcode: true };
 const setupWizard = createSetupWizard({
   home: HOME, paths: PATHS, memoryConfig, usage, zcodeModels: zcodeModelUsage, scanning: () => usageScanning,
-  readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(), locator,
+  readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(),
 });
 // 分工路由镜像里带上四步实际分工（含默认推荐），主 Agent 开始任务前据此决定自己做还是派发：启动后等用量登记簿读完再写第一次，
 // 之后定时刷新（默认推荐会随日志变化）。写不进去（技能目录含符号链接等）不影响看板。
@@ -2048,14 +2046,69 @@ function memoryConfigPayload(projects) {
   return { ...config, wizard, wizardError };
 }
 
-// Gemini 客户端活动：只读诊断日志尾部的事件计数，不产生会话卡片（gemini-collector.mjs）；与 Antigravity 各自独立统计
-const geminiCollector = createGeminiCollector({ home: HOME, locator, readRange, statSafe, readdirSafe, readGuard: assertSafeToRead });
-function collectGemini() {
-  const result = geminiCollector.collect();
-  return finishAgent('gemini', result.items, { total: result.total, client: result.client, target: result.target, note: result.note });
+function updateTarget() {
+  if (process.platform === 'darwin') {
+    const marker = `${path.sep}Contents${path.sep}Resources${path.sep}board`;
+    const index = BOARD_DIR.lastIndexOf(marker);
+    if (index >= 0) {
+      const bundle = BOARD_DIR.slice(0, index);
+      if (bundle.endsWith('.app')) return { supported: true, platform: 'darwin', arch: process.arch, target: bundle };
+    }
+  }
+  if (process.platform === 'win32' && fs.existsSync(path.join(BOARD_DIR, 'desktop', 'windows', 'AgentBoard.cmd'))) {
+    return { supported: true, platform: 'win32', arch: process.arch, target: BOARD_DIR };
+  }
+  return { supported: false, platform: process.platform, arch: process.arch, reason: '当前运行的是源码目录，自动替换需要从已安装的 Agent Board 应用启动' };
 }
 
-const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity, gemini: collectGemini };
+function updateResult(release, target) {
+  let asset = null;
+  let assetError = null;
+  try { asset = selectReleaseAsset(release, target); } catch (err) { assetError = err.message; }
+  return { release, currentVersion: VERSION, available: isNewerVersion(VERSION, release), supported: target.supported && !assetError, target: { platform: target.platform, arch: target.arch, reason: target.reason ?? null }, asset, assetError };
+}
+
+async function checkForUpdate() {
+  const release = await fetchLatestRelease();
+  return updateResult(release, updateTarget());
+}
+
+function spawnUpdateRunner(archive, target) {
+  if (!fs.existsSync(UPDATE_RUNNER)) throw new Error('当前安装包没有内置更新程序，请先下载完整安装包');
+  fs.mkdirSync(LOG_DIR, { recursive: true });
+  const logFd = fs.openSync(path.join(LOG_DIR, 'updater.log'), 'a');
+  const child = spawn(process.execPath, [UPDATE_RUNNER, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid)], {
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    cwd: BOARD_DIR,
+    env: { ...process.env, AGENT_BOARD_UPDATE_PARENT: String(process.pid) },
+  });
+  fs.closeSync(logFd);
+  child.unref();
+}
+
+async function applyUpdate(res) {
+  if (updateInProgress) return sendJson(res, 409, { error: '已有更新正在进行' });
+  const target = updateTarget();
+  if (!target.supported) return sendJson(res, 409, { error: target.reason, supported: false });
+  updateInProgress = true;
+  let archive = null;
+  try {
+    const result = await checkForUpdate();
+    if (!result.available) return sendJson(res, 409, { error: `当前已经是最新版本 v${VERSION}`, result });
+    if (!result.asset) return sendJson(res, 409, { error: result.assetError ?? '没有适用于当前平台的更新包', result });
+    archive = path.join(os.tmpdir(), `agent-board-update-${process.pid}-${Date.now()}.zip`);
+    await downloadReleaseAsset(result.asset, archive);
+    spawnUpdateRunner(archive, target);
+    sendJson(res, 202, { accepted: true, result });
+    setTimeout(() => shutdown(true), 250).unref();
+  } finally {
+    updateInProgress = false;
+    if (archive && !fs.existsSync(archive)) archive = null;
+  }
+}
+
+const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity };
 const lastGood = new Map();
 const health = new Map();
 
@@ -2216,6 +2269,9 @@ const server = http.createServer((req, res) => {
     if (!health.size) buildSnapshot();
     return sendJson(res, 200, { name: 'agent-board', ok: true, version: VERSION, managed: MANAGED ? 'launchd' : 'standalone', uptimeSec: Math.round((now() - STARTED_AT) / 1000), clients: sseClients.size, sources: Object.fromEntries(health) });
   }
+  if (method === 'GET' && pathname === '/api/update/check') {
+    return checkForUpdate().then((result) => sendJson(res, 200, result)).catch((err) => sendJson(res, 502, { error: redact(err?.message ?? String(err)), currentVersion: VERSION }));
+  }
   if (method === 'GET' && pathname === '/api/memory-config') {
     // ?project=<绝对路径>：把手动输入的项目一并检测（只读；路径同样走白名单校验）
     try { return sendJson(res, 200, { ...memoryConfigPayload(url.searchParams.getAll('project')), nonce: WRITE_NONCE }); } catch (err) {
@@ -2226,6 +2282,7 @@ const server = http.createServer((req, res) => {
     return handleWrite(req, res, (body) => sendJson(res, 200, { results: memoryConfig.apply(body), config: memoryConfigPayload() }));
   }
   if (method === 'POST' && pathname === '/api/restart') return handleWrite(req, res, () => sendJson(res, 202, restart()));
+  if (method === 'POST' && pathname === '/api/update/apply') return handleWrite(req, res, () => applyUpdate(res));
   if (method === 'POST' && pathname === '/api/refresh') {
     // 清空增量缓存，让下一次采集完整重读（文件级只读操作不变）
     for (const cache of [zcodeState.growth, zcodeState.runs, codexState.tails, codexState.phases, codexState.meta, codexState.dispatch, agState.messages, agState.subagents, agState.phases]) cache.clear();

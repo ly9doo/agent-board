@@ -7,8 +7,6 @@
  *    这是安装包自带的全量清单，不是你在 ZCode 里实际配置的提供方（那份配置含凭据，看板不读）。
  *  - Antigravity：没有清单文件。从应用包的程序文件里取「模型显示名（档位）」，按命名规则推出模型 id，
  *    程序文件里确实存在这个 id 才列出。程序文件 macOS 在应用包里，Windows 在安装目录的 resources\bin 下（路径由 locate.mjs 给出）。
- *  - Gemini：没有可只读解析的清单文件（模型列表要执行 agy models 才能拿到，看板不执行命令去取）。如实返回空清单与原因；
- *    派发时模型名留空 = 用 Gemini 自己的默认模型。Gemini 与 Antigravity 即使有同名模型也各算各的，不借用 Antigravity 的清单。
  * 三个来源都按「文件大小 + 修改时间」缓存；文件过大、读不出来或不适用时返回空清单并说明原因。
  * 目录里有某个模型，不等于当前账号一定能用：以各 Agent 自己的界面为准。
  */
@@ -183,7 +181,5 @@ export function createModelCatalog({ home, locator, readGuard = () => {} }) {
       const server = locator.antigravityServer();
       return server ? readAntigravity(server) : { source: null, error: null, models: [] };
     },
-    // noCatalog：这一端本来就没有可只读解析的清单（不是读取失败），向导据此写说明
-    gemini: () => ({ source: null, error: 'Gemini 没有可只读解析的模型清单（看板不执行 agy models 去取）；模型名留空即用 Gemini 的默认模型', noCatalog: true, models: [] }),
   };
 }

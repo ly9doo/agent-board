@@ -11,7 +11,6 @@ import path from 'node:path';
 import { createLocator } from '../locate.mjs';
 import { createMemoryConfig } from '../memory-config.mjs';
 import { createSetupWizard } from '../setup-wizard.mjs';
-import { TOOL_NAMES } from '../agent-board-mcp.mjs';
 
 const created = [];
 process.on('exit', () => { for (const dir of created) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -57,8 +56,6 @@ const fakeCatalog = {
       { id: 'kimi-k2', name: 'kimi-k2', effort: null, levels: [], contextWindow: null, order: 2, origins: ['Kimi'] },
     ],
   }),
-  // Gemini 本来就没有可只读解析的清单：如实返回空与原因（不是读取失败）
-  gemini: () => ({ source: null, error: 'Gemini 没有可只读解析的模型清单（看板不执行 agy models 去取）；模型名留空即用 Gemini 的默认模型', noCatalog: true, models: [] }),
 };
 
 function build({ home, env = {}, platform = 'darwin', primaryAgent = null, registry = [], index = [], scanning = () => ({}), memoryConfig, catalog = null, dispatchModels, dispatchPlan } = {}) {
@@ -68,7 +65,6 @@ function build({ home, env = {}, platform = 'darwin', primaryAgent = null, regis
     zcodeRollout: path.join(home, '.zcode', 'cli', 'rollout'),
     codexSessions: path.join(home, '.codex', 'sessions'),
     brain: path.join(home, '.gemini', 'antigravity', 'brain'),
-    geminiLogDir: path.join(home, 'Library', 'Caches', 'com.google.GeminiMacOS', 'Logs'),
   };
   const wizard = createSetupWizard({
     home,
@@ -89,7 +85,6 @@ const installCodexBundle = (apps) => writeExecutable(path.join(apps, 'ChatGPT.ap
 const installCodexHistory = (paths) => writeFile(path.join(paths.codexSessions, '2026', '11', '28', 'rollout-2026-11-28T17-30-01-abc.jsonl'), '{}\n');
 const installZcodeBundle = (apps) => writeFile(path.join(apps, 'ZCode.app', 'Contents', 'Resources', 'glm', 'zcode.cjs'), '// stub\n');
 const installZcodeHistory = (paths) => writeFile(paths.zcodeDb, 'not a real database; only existence matters');
-const installGeminiBundle = (apps) => writeExecutable(path.join(apps, 'Gemini.app', 'Contents', 'Helpers', 'agy'));
 
 test('向导：全新机器上各端都未安装——不给推荐、没有模型，分工落到「未选择」，不报错', () => {
   const home = tempDir('agent-board-wizard-');
@@ -99,9 +94,8 @@ test('向导：全新机器上各端都未安装——不给推荐、没有模�
     ['antigravity', false, false, false, null],
     ['codex', false, false, false, null],
     ['zcode', false, false, false, null],
-    ['gemini', false, false, false, null],
   ]);
-  assert.deepEqual(info.agents.map((agent) => agent.cli), [null, { path: null, source: null, ready: false }, { path: null, source: null, ready: false }, { path: null, source: null, ready: false }]);
+  assert.deepEqual(info.agents.map((agent) => agent.cli), [null, { path: null, source: null, ready: false }, { path: null, source: null, ready: false }]);
   assert.deepEqual([info.recommended, info.primary, info.planFor, info.models, info.node.ready], [null, null, null, [], false]);
   assert.deepEqual(info.plan.dispatch.map((row) => [row.id, row.step, row.agent, row.model, row.editable, row.canChangeAgent]), [
     ['orchestrate', '理解需求 · 拆分任务 · 验收结果 · 写回共享记忆', '（未选择）', null, true, false],
@@ -114,14 +108,10 @@ test('向导：全新机器上各端都未安装——不给推荐、没有模�
     ['antigravity', false, '未安装'],
     ['codex', false, '未安装'],
     ['zcode', false, '未安装'],
-    ['gemini', false, '未安装'],
   ]);
   assert.deepEqual(info.dispatchPlan, {});
   assert.ok(info.plan.notes.some((note) => /还没有模型使用记录/.test(note)));
   assert.equal(info.home, home);
-  // 本地 MCP 入口：还没选主 Agent、也没有推荐时，启动参数里不带 --primary（面板会提示先选主 Agent）；注册状态的结论照常给出
-  assert.deepEqual([info.mcp.primary, info.mcp.args, info.mcp.command], [null, [info.mcp.file], info.node.path]);
-  assert.equal(info.mcp.registration.geminiDesktop, 'unverified');
 });
 
 test('向导：装了三个 Agent 且派发技能齐全——推荐 Antigravity 当主 Agent，分工把实现和评审分给两个命令行', () => {
@@ -134,19 +124,18 @@ test('向导：装了三个 Agent 且派发技能齐全——推荐 Antigravity 
   installZcodeHistory(paths);
   const agents = wizard.scanAgents({ skills: skillsReady });
   const byKey = Object.fromEntries(agents.map((agent) => [agent.key, agent]));
-  assert.deepEqual(agents.map((agent) => [agent.installed, agent.usedBefore, agent.desktopApp.exists]), [[true, true, false], [true, true, true], [true, true, true], [false, false, false]], 'Gemini 没装：第四行如实是未安装');
+  assert.deepEqual(agents.map((agent) => [agent.installed, agent.usedBefore, agent.desktopApp.exists]), [[true, true, false], [true, true, true], [true, true, true]]);
   assert.deepEqual([byKey.codex.cli.source, byKey.zcode.cli.source, byKey.antigravity.cli], ['bundle', 'bundle', null]);
-  assert.deepEqual(byKey.antigravity.dispatch, { entry: 'plugin', skillsInstalled: true, targets: ['codex', 'zcode'] });
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: true, targets: ['codex', 'zcode'] });
   // 三端都能当派发方：可派发的对象不含自己；skillsReady 只装了 Antigravity 插件目录那一份，Codex / ZCode 读取技能的目录里还没装
   assert.deepEqual([byKey.codex.dispatch, byKey.zcode.dispatch], [
-    { entry: 'skills', skillsInstalled: false, targets: ['zcode'] },
-    { entry: 'skills', skillsInstalled: false, targets: ['codex'] },
+    { skillsInstalled: false, targets: ['zcode'] },
+    { skillsInstalled: false, targets: ['codex'] },
   ]);
-  assert.equal(byKey.gemini.dispatch, null, '没装的端没有派发信息');
   const recommended = wizard.recommendPrimary(agents);
   assert.equal(recommended.key, 'antigravity');
   assert.ok(recommended.reasons.some((reason) => /可以把任务直接派给 Codex、ZCode 的命令行/.test(reason)), recommended.reasons.join('|'));
-  assert.deepEqual(recommended.candidates.map((candidate) => candidate.key), ['antigravity', 'codex', 'zcode'], '候选只列装了的端');
+  assert.deepEqual(recommended.candidates.map((candidate) => candidate.key), ['antigravity', 'codex', 'zcode']);
   assert.ok(recommended.candidates[0].score > recommended.candidates[1].score);
 
   const info = wizard.inspect({ skills: skillsReady });
@@ -173,7 +162,7 @@ test('向导：派发技能还没装时照常推荐，但明确写出「装了�
   const agents = wizard.scanAgents({ skills: skillsMissing });
   const byKey = Object.fromEntries(agents.map((agent) => [agent.key, agent]));
   assert.deepEqual([byKey.codex.cli, byKey.codex.desktopApp], [{ path: onPath, source: 'path', ready: true }, { path: null, exists: false }]);
-  assert.deepEqual(byKey.antigravity.dispatch, { entry: 'plugin', skillsInstalled: false, targets: ['codex', 'zcode'] });
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: false, targets: ['codex', 'zcode'] });
   const recommended = wizard.recommendPrimary(agents);
   assert.ok(recommended.reasons.some((reason) => /支持安装派发技能（现在还没装）/.test(reason)));
   const { plan } = wizard.inspect({ skills: skillsMissing });
@@ -337,12 +326,8 @@ test('向导：每个 Agent 可用的模型 = 自带目录里的 ∪ 近期用�
     ['antigravity', 'Antigravity', 2, 1, null],
     ['codex', 'Codex', 2, 1, null],
     ['zcode', 'ZCode', 3, 2, null],
-    ['gemini', 'Gemini', 0, 0, fakeCatalog.gemini().error],
   ]);
   assert.deepEqual(info.catalog[0].source, fakeCatalog.antigravity().source, '清单的来源（文件路径、说明）原样给出');
-  // Gemini 本来就没有可只读解析的清单：说明里写的是「没有清单、留空用默认模型」，不是「读取失败」
-  assert.deepEqual([info.catalog[3].noCatalog, info.catalog[3].recommendedByTask.implement], [true, null], '没有可用模型时每类任务的推荐为 null');
-  assert.ok(info.plan.notes.includes(`Gemini：${fakeCatalog.gemini().error}`), info.plan.notes.join('|'));
   assert.match(info.catalog[0].effect, /Antigravity 界面切换/);
   // 每端每类任务的推荐模型（切换执行 Agent 时预选用）：ZCode 实现给最快的、查问题给推理最强的、评审给用得最多的
   const byTask = info.catalog[2].recommendedByTask;
@@ -367,7 +352,7 @@ test('向导：每个 Agent 可用的模型 = 自带目录里的 ∪ 近期用�
   // 读不到目录：说明原因，这一端只剩近期用过的
   const blind = { ...fakeCatalog, zcode: () => ({ source: null, error: '清单文件读取失败', models: [] }), codex: () => ({ source: null, error: null, models: [] }) };
   const blindInfo = build({ home, registry, catalog: blind }).wizard.inspect();
-  assert.deepEqual(blindInfo.catalog.map((group) => [group.total, group.usedCount, group.source]), [[2, 1, fakeCatalog.antigravity().source], [1, 1, null], [2, 2, null], [0, 0, null]]);
+  assert.deepEqual(blindInfo.catalog.map((group) => [group.total, group.usedCount, group.source]), [[2, 1, fakeCatalog.antigravity().source], [1, 1, null], [2, 2, null]]);
   assert.ok(blindInfo.plan.notes.includes('Codex：没有读到它自带的模型目录（没有安装，或清单文件还不存在），下面只列出近期用过的模型'), blindInfo.plan.notes.join('|'));
   assert.ok(blindInfo.plan.notes.includes('ZCode：没有读到它自带的模型目录（清单文件读取失败），下面只列出近期用过的模型'), blindInfo.plan.notes.join('|'));
 });
@@ -425,11 +410,8 @@ test('向导：输出里只有元数据——不带数据目录里的文件名�
   installZcodeBundle(apps);
   writeFile(path.join(home, '.zcode', 'v2', 'other-config.json'), '{"apiKey":"SHOULD-NOT-LEAK-9c1d"}');
   writeFile(path.join(home, '.codex', 'other-config.toml'), 'token = "SHOULD-NOT-LEAK-9c1d"');
-  // Gemini 的诊断日志正文：向导只看目录里有没有文件，不读内容
-  writeFile(path.join(paths.geminiLogDir, 'diagnostic.log'), 'SHOULD-NOT-LEAK-9c1d');
   const text = JSON.stringify(wizard.inspect({ skills: skillsReady }));
   assert.equal(/SHOULD-NOT-LEAK|SECRET-SESSION-NAME/.test(text), false);
-  assert.deepEqual(wizard.inspect({ skills: skillsReady }).agents.find((agent) => agent.key === 'gemini').usedBefore, true, '日志目录里有文件就算用过');
   // 输出是 JSON：路径里的反斜杠在 Windows 上会被转义，按 JSON 里的写法比对
   const jsonText = (value) => JSON.stringify(value).slice(1, -1);
   assert.equal(text.includes(jsonText(path.join(home, '.zcode', 'v2', 'other-config.json'))), false);
@@ -454,7 +436,6 @@ test('向导 + 记忆配置中心：选过的主 Agent 重新打开还在，向�
     ['antigravity', false, '没有命令行，不能被派发'],
     ['codex', true, null],
     ['zcode', true, null],
-    ['gemini', false, '未安装'],
   ]);
   assert.equal(JSON.parse(fs.readFileSync(path.join(boardDir, 'config.json'), 'utf8')).primaryAgent, 'codex');
 });
@@ -470,9 +451,9 @@ test('向导：Codex / ZCode 也能当派发方——派发技能装在 Codex / 
   installCodexBundle(apps);
   installZcodeBundle(apps);
   const byKey = Object.fromEntries(wizard.scanAgents({ skills: skillsBoth }).map((agent) => [agent.key, agent]));
-  assert.deepEqual(byKey.antigravity.dispatch, { entry: 'plugin', skillsInstalled: true, targets: ['codex', 'zcode'] }, 'Antigravity 只认插件目录里那一份');
-  assert.deepEqual(byKey.codex.dispatch, { entry: 'skills', skillsInstalled: true, targets: ['zcode'] });
-  assert.deepEqual(byKey.zcode.dispatch, { entry: 'skills', skillsInstalled: true, targets: ['codex'] }, '派给自己的那个包不算');
+  assert.deepEqual(byKey.antigravity.dispatch, { skillsInstalled: true, targets: ['codex', 'zcode'] }, 'Antigravity 只认插件目录里那一份');
+  assert.deepEqual(byKey.codex.dispatch, { skillsInstalled: true, targets: ['zcode'] });
+  assert.deepEqual(byKey.zcode.dispatch, { skillsInstalled: true, targets: ['codex'] }, '派给自己的那个包不算');
   const info = wizard.inspect({ skills: skillsBoth });
   assert.deepEqual([info.planFor, info.dispatchBlocked], ['zcode', null]);
   assert.deepEqual(info.plan.dispatch.map((row) => [row.agentKey, row.canChangeAgent]), [['zcode', false], ['codex', true], ['codex', true], ['codex', true]]);
@@ -481,84 +462,10 @@ test('向导：Codex / ZCode 也能当派发方——派发技能装在 Codex / 
     ['antigravity', false, '没有命令行，不能被派发'],
     ['codex', true, null],
     ['zcode', true, null],
-    ['gemini', false, '未安装'],
   ]);
   // 推荐：三端都能派发，Antigravity 可派发的对象最多
   assert.equal(info.recommended.key, 'antigravity');
   assert.ok(info.recommended.reasons.some((reason) => reason.startsWith('Antigravity 装有派发技能')), info.recommended.reasons.join('|'));
-});
-
-test('向导：Gemini 装了（应用包内置 agy）就能被派发，可被派发的对象里有它；它当派发方走本地 MCP 工具——桌面端能否注册没有可靠依据，如实标为「未验证」并给可审阅的启动方式', () => {
-  const home = tempDir('agent-board-wizard-');
-  const { wizard, paths, apps } = build({ home, primaryAgent: 'antigravity' });
-  installAntigravity(paths);
-  installCodexBundle(apps);
-  installZcodeBundle(apps);
-  installGeminiBundle(apps);
-  const agents = wizard.scanAgents({ skills: skillsReady });
-  const byKey = Object.fromEntries(agents.map((agent) => [agent.key, agent]));
-  const agy = path.join(apps, 'Gemini.app', 'Contents', 'Helpers', 'agy');
-  assert.deepEqual([byKey.gemini.installed, byKey.gemini.usedBefore, byKey.gemini.desktopApp, byKey.gemini.canReceiveDispatch, byKey.gemini.entry, byKey.gemini.probe], [true, false, { path: path.join(apps, 'Gemini.app'), exists: true }, true, 'mcp', true]);
-  assert.deepEqual(byKey.gemini.cli, { path: agy, source: 'bundle', ready: true });
-  assert.deepEqual(byKey.gemini.dispatch, { entry: 'mcp', mcpRegistered: null, targets: ['codex', 'zcode'] }, '走 MCP 的端没有 skillsInstalled 一项；mcpRegistered 为 null = 看板不知道');
-  assert.deepEqual(byKey.antigravity.dispatch, { entry: 'plugin', skillsInstalled: true, targets: ['codex', 'zcode', 'gemini'] }, 'Antigravity 派给 Gemini 不需要技能包');
-  assert.deepEqual(byKey.codex.dispatch, { entry: 'skills', skillsInstalled: false, targets: ['zcode', 'gemini'] });
-  const info = wizard.inspect({ skills: skillsReady });
-  // Gemini 没有任何模型记录：不会被选作默认推荐，但可以被手动选为执行 Agent
-  assert.deepEqual(info.agentOptions.find((option) => option.key === 'gemini'), { key: 'gemini', label: 'Gemini', installed: true, isPrimary: false, canReceiveDispatch: true, selectable: true, disabledReason: null, cliHelp: null });
-  assert.ok(info.plan.dispatch.slice(1).every((row) => !/MCP/.test(row.why)), '主 Agent 是 Antigravity 时，提醒的是它自己的派发技能，与 Gemini 的 MCP 无关');
-
-  // 主 Agent 是 Gemini：能派给 Codex 与 ZCode，但 MCP 工具注册没确认——每一步都写明「确认后生效」
-  const asPrimary = build({ home, primaryAgent: 'gemini' }).wizard.inspect({ skills: skillsReady });
-  assert.deepEqual([asPrimary.planFor, asPrimary.dispatchBlocked], ['gemini', null]);
-  // 两个目标都没有模型记录：实现给排在前面的 Codex，查问题与评审给 ZCode
-  assert.deepEqual(asPrimary.plan.dispatch.map((row) => [row.agentKey, row.canChangeAgent]), [['gemini', false], ['codex', true], ['zcode', true], ['zcode', true]]);
-  assert.ok(asPrimary.plan.dispatch.slice(1).every((row) => /Gemini 的本地 MCP 工具在它的客户端里注册与否未验证：见「5\. Agent 接入」里 Gemini 卡片的说明，确认后生效/.test(row.why)), JSON.stringify(asPrimary.plan.dispatch));
-  assert.ok(!asPrimary.plan.dispatch.slice(1).some((row) => /派发技能包还没装/.test(row.why)), 'Gemini 不装技能包');
-  // 本地 MCP 入口：只给用户审阅的启动方式（主 Agent 身份固定在 --primary），注册状态如实为「未验证」，看板不读也不改 Gemini 的配置
-  const mcp = asPrimary.mcp;
-  assert.equal(mcp.name, 'agent-board');
-  assert.deepEqual(mcp.tools, [...TOOL_NAMES], '与 agent-board-mcp.mjs 实际暴露的工具一致');
-  assert.deepEqual(mcp.command, asPrimary.node.path);
-  assert.deepEqual(mcp.args, [mcp.file, '--primary', 'gemini']);
-  assert.equal(mcp.primary, 'gemini');
-  assert.ok(fs.existsSync(mcp.file) && mcp.file.endsWith('agent-board-mcp.mjs'), '启动参数指向仓库里真实存在的入口文件');
-  assert.deepEqual([mcp.registration.geminiDesktop, mcp.registration.agyMcp], ['unverified', 'antigravity-cli']);
-  assert.match(mcp.registration.detail, /agy mcp add.*Antigravity CLI.*不能据此宣称已注册到 Gemini 桌面/s);
-  assert.match(mcp.registration.quota, /不等于任务用的是 Gemini 桌面端的额度.*未验证/);
-  // 主 Agent 是别的端时：--primary 跟着当前主 Agent（或推荐）走；还没选主 Agent 也没有推荐时不带 --primary
-  assert.deepEqual(info.mcp.args, [info.mcp.file, '--primary', 'antigravity']);
-  assert.equal(info.mcp.primary, 'antigravity');
-
-  // 推荐：Gemini 与 Codex 都装了——Gemini 能派给 Codex，原因里写明走 MCP、注册状态需确认
-  const duoHome = tempDir('agent-board-wizard-');
-  const duo = build({ home: duoHome });
-  installGeminiBundle(duo.apps);
-  installCodexBundle(duo.apps);
-  // 两端得分相同（都能派、各有一个对象、都有桌面应用）：Codex 排在前面。Gemini 用过（日志目录里有文件）才排在它前面
-  assert.equal(duo.wizard.recommendPrimary(duo.wizard.scanAgents({ skills: skillsMissing })).key, 'codex');
-  writeFile(path.join(duo.paths.geminiLogDir, 'diagnostic.log'), 'x');
-  const recommended = duo.wizard.recommendPrimary(duo.wizard.scanAgents({ skills: skillsMissing }));
-  assert.equal(recommended.key, 'gemini');
-  assert.deepEqual(recommended.reasons, ['Gemini 通过本地 MCP 工具派发（注册未验证：Gemini 桌面端能否注册本地 MCP 没有可靠依据，见「5. Agent 接入」里 Gemini 卡片的说明）；注册后可以把任务直接派给 Codex 的命令行', '这台机器上用过（有历史会话）', '已安装桌面应用']);
-
-  // 用过 Gemini（数据目录在）但找不到 Gemini.app 里的 agy：不能被派发，提示里写明入口与指定的环境变量
-  const missingHome = tempDir('agent-board-wizard-');
-  const missing = build({ home: missingHome, primaryAgent: 'antigravity' });
-  installAntigravity(missing.paths);
-  installCodexHistory(missing.paths);
-  installZcodeHistory(missing.paths);
-  const geminiRow = missing.wizard.scanAgents({ skills: skillsReady }).find((agent) => agent.key === 'gemini');
-  assert.deepEqual([geminiRow.installed, geminiRow.usedBefore, geminiRow.canReceiveDispatch], [false, false, false], '什么都没留下：算没装');
-  fs.mkdirSync(path.join(missingHome, 'Library', 'Application Support', 'com.google.GeminiMacOS'), { recursive: true });
-  const missingInfo = missing.wizard.inspect({ skills: skillsReady });
-  const missingRow = missingInfo.agents.find((agent) => agent.key === 'gemini');
-  assert.deepEqual([missingRow.installed, missingRow.canReceiveDispatch], [true, false], '数据目录在就算装过');
-  assert.deepEqual(missingRow.cli, { path: null, source: null, ready: false });
-  assert.deepEqual(missingInfo.cliHints.gemini, missingInfo.agentOptions.find((option) => option.key === 'gemini').cliHelp);
-  assert.match(missingInfo.cliHints.gemini, /Contents\/Helpers\/agy/);
-  assert.match(missingInfo.cliHints.gemini, /AGENT_BOARD_GEMINI_APP/);
-  assert.equal(missingInfo.agentOptions.find((option) => option.key === 'gemini').disabledReason, '当前主 Agent 派不出去');
 });
 
 test('向导：没有可派发的对象时，下拉锁定的原因写的是「没有可派发的对象」，不再一律写成「主 Agent 无派发技能」', () => {
@@ -571,7 +478,6 @@ test('向导：没有可派发的对象时，下拉锁定的原因写的是「�
     ['antigravity', false, '没有可派发的对象，主 Agent 自己执行'],
     ['codex', false, '未安装'],
     ['zcode', false, '未安装'],
-    ['gemini', false, '未安装'],
   ]);
   assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
 });
@@ -607,7 +513,6 @@ test('向导：四步结构——orchestrate 不能换执行 Agent 但可选模�
     ['antigravity', true, true, null],
     ['codex', false, true, null],
     ['zcode', false, true, null],
-    ['gemini', false, false, '未安装'],
   ]);
 });
 
@@ -651,7 +556,6 @@ test('向导：保存了 dispatchPlan 时按任务套用并标记 customized；�
     ['antigravity', false, '没有命令行，不能被派发'],
     ['codex', true, null],
     ['zcode', true, null],
-    ['gemini', false, '未安装'],
   ]);
   assert.equal(switched.dispatchBlocked, null);
 
@@ -679,7 +583,6 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
     ['antigravity', false, '没有命令行，不能被派发', null],
     ['codex', true, null, null],
     ['zcode', true, null, null],
-    ['gemini', false, '未安装', null],
   ]);
   assert.equal(info.dispatchBlocked, null, '能派发时没有整段的说明');
   assert.deepEqual(info.cliHints, {}, '命令行都找得到时不给提示');
@@ -694,7 +597,6 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
     ['antigravity', false, '当前主 Agent Codex 本身没有派发技能，派不出去', false],
     ['codex', false, '未安装', false],
     ['zcode', false, '当前主 Agent Codex 本身没有派发技能，派不出去', false],
-    ['gemini', false, '未安装', false],
   ]);
 
   // ② 主 Agent 是 Antigravity（支持派发），但其它端装过却找不到命令行：没有可派发的对象，并写明怎么让命令行能被找到
@@ -707,10 +609,9 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
     ['antigravity', false, '没有可派发的对象，主 Agent 自己执行', false],
     ['codex', false, '当前主 Agent 派不出去', true],
     ['zcode', false, '当前主 Agent 派不出去', true],
-    ['gemini', false, '未安装', false],
   ]);
   assert.deepEqual([info.dispatchBlocked.kind, info.dispatchBlocked.text], ['no-targets', 'Antigravity 支持派发，但本机没有可派发的对象（其它 Agent 未安装或命令行不可用），任务由它自己执行；仍可调配它用的模型；让命令行能被找到的办法见「1. 环境扫描」各端卡片下方的提示']);
-  assert.deepEqual(Object.keys(info.cliHints), ['codex', 'zcode'], '没装的端不给「找不到命令行」的提示');
+  assert.deepEqual(Object.keys(info.cliHints), ['codex', 'zcode']);
   assert.match(info.cliHints.codex, /CODEX_BIN/);
   assert.match(info.cliHints.zcode, /AGENT_BOARD_ZCODE_APP/);
   assert.match(info.plan.dispatch[1].why, /没有可派发的对象，主 Agent 自己执行/);
@@ -725,7 +626,6 @@ test('向导：不能换执行 Agent 的原因分开写——主 Agent 本身没
     ['antigravity', true, null, null],
     ['codex', true, null, null],
     ['zcode', false, '命令行不可用', '让看板找到 ZCode 命令行：安装 ZCode 桌面版（/Applications 或 ~/Applications 下的 ZCode.app），或把环境变量 AGENT_BOARD_ZCODE_APP 设成 ZCode.app 的路径；设置后重启看板'],
-    ['gemini', false, '未安装', null],
   ]);
   assert.equal(info.dispatchBlocked, null, '能派发时没有整段的说明');
   assert.deepEqual(info.cliHints, { zcode: info.agentOptions[2].cliHelp });
@@ -739,8 +639,8 @@ test('向导（Windows）：ZCode 的入口在安装根目录下、Codex 认 PAT
   writeFile(path.join(local, 'bin', 'codex.cmd'), '@echo off\n');
   writeFile(path.join(local, 'Programs', 'ZCode', 'resources', 'glm', 'zcode.cjs'), '// stub\n');
   let info = win.wizard.inspect({ skills: skillsReady });
-  assert.deepEqual(info.agents.filter((agent) => agent.cli?.ready).map((agent) => [agent.key, agent.canReceiveDispatch, agent.cli.source]), [['codex', true, 'path'], ['zcode', true, 'bundle']]);
-  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [['antigravity', true, null], ['codex', true, null], ['zcode', true, null], ['gemini', false, '未安装']]);
+  assert.deepEqual(info.agents.filter((agent) => agent.cli).map((agent) => [agent.key, agent.canReceiveDispatch, agent.cli.source]), [['codex', true, 'path'], ['zcode', true, 'bundle']]);
+  assert.deepEqual(info.agentOptions.map((option) => [option.key, option.selectable, option.disabledReason]), [['antigravity', true, null], ['codex', true, null], ['zcode', true, null]]);
   assert.equal(info.dispatchBlocked, null);
 
   // 都找不到（换一个空的 LOCALAPPDATA，上面装的 ZCode 不在里面）：原因是「没有可派发的对象」
@@ -754,7 +654,6 @@ test('向导（Windows）：ZCode 的入口在安装根目录下、Codex 认 PAT
     ['antigravity', false, '没有可派发的对象，主 Agent 自己执行', false],
     ['codex', false, '当前主 Agent 派不出去', true],
     ['zcode', false, '当前主 Agent 派不出去', true],
-    ['gemini', false, '未安装', false],
   ]);
   assert.equal(info.dispatchBlocked.kind, 'no-targets');
   assert.match(info.cliHints.codex, /%APPDATA%\\npm/);

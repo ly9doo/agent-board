@@ -274,15 +274,11 @@ test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字
   assert.equal(config.apply({ action: 'set-hidden-agents', agents: ['codex'] })[0].outcome, 'unchanged');
   assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: ['zcode', 'codex', 'zcode'] }).map((item) => [item.outcome, item.message]), [['updated', '首页已隐藏 2 个 Agent']]);
   assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode'], '按固定顺序去重');
-  // Gemini 是首页的第四列：可以隐藏（提交的是完整清单），按注册表顺序固定排在最后
-  assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: ['zcode', 'gemini', 'codex'] }).map((item) => item.outcome), ['updated']);
-  assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode', 'gemini']);
-  assert.equal(config.apply({ action: 'set-hidden-agents', agents: ['codex', 'zcode'] })[0].outcome, 'updated');
   const reloaded = setup(home, boardDir).config;
   assert.deepEqual([reloaded.hiddenAgents(), reloaded.inspect().hiddenAgentsError, reloaded.inspect().settingsError], [['codex', 'zcode'], null, null], '重新打开还在');
 
   // 全部隐藏会让首页一列不剩：拒绝，已保存的不受影响。不是数组、首页没有列的 Agent（claude）同样拒绝
-  for (const bad of [['antigravity', 'codex', 'zcode', 'gemini'], 'codex', null, {}, ['claude'], ['nope'], [1], ['codex', '']]) {
+  for (const bad of [['antigravity', 'codex', 'zcode'], 'codex', null, {}, ['claude'], ['nope'], [1], ['codex', '']]) {
     assert.throws(() => config.apply({ action: 'set-hidden-agents', agents: bad }), UserError, JSON.stringify(bad));
   }
   assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode']);
@@ -295,17 +291,9 @@ test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字
   const lenient = write(['codex', 'nope', 'claude', 5, 'codex']);
   assert.deepEqual([lenient.hiddenAgents, lenient.hiddenAgentsError, lenient.settingsError], [['codex'], null, null]);
   assert.deepEqual(write('codex').hiddenAgents, []);
-  const allHidden = write(['antigravity', 'codex', 'zcode', 'gemini']);
-  assert.deepEqual(write(['antigravity', 'codex', 'zcode']).hiddenAgents, ['antigravity', 'codex', 'zcode'], 'Gemini 是首页的第四列：只隐藏三列不再算全部隐藏');
+  const allHidden = write(['antigravity', 'codex', 'zcode']);
   assert.deepEqual([allHidden.hiddenAgents, allHidden.settingsError], [[], null]);
   assert.match(allHidden.hiddenAgentsError, /已回退到全部展示/);
-
-  // Gemini 作为独立的一列：可以单独隐藏；四端全隐藏同样拒绝
-  const fourth = setup(sandbox()).config;
-  assert.deepEqual(fourth.apply({ action: 'set-hidden-agents', agents: ['gemini'] }).map((item) => [item.outcome, item.message]), [['updated', '首页已隐藏 1 个 Agent']]);
-  assert.deepEqual(fourth.hiddenAgents(), ['gemini']);
-  assert.throws(() => fourth.apply({ action: 'set-hidden-agents', agents: ['antigravity', 'codex', 'zcode', 'gemini'] }), UserError);
-  assert.deepEqual(fourth.hiddenAgents(), ['gemini']);
 });
 
 test('write-global zcode：与 Codex 同一套规则——保留原文、先备份、只动托管块；同目录其它文件不碰', () => {

@@ -13,21 +13,16 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { cliLookupHelp, createLocator } from './locate.mjs';
 import { createModelCatalog } from './model-catalog.mjs';
-import { AGENT_CAPABILITIES, AGENT_KEYS, AGENT_LABELS } from './agent-registry.mjs';
 
-/** Agent 的集合与标签取自注册表（agent-registry.mjs）：Antigravity / Codex / ZCode / Gemini 四端完全同级。 */
-const AGENT_LABEL = AGENT_LABELS;
-/** 主 Agent 当派发方时的入口叫法：技能包（Antigravity 插件目录 / 用户级技能目录）或本地 MCP 工具（Gemini）。 */
-const ENTRY_LABEL = Object.freeze({ plugin: '派发技能包', skills: '派发技能包', mcp: '本地 MCP 工具' });
+const AGENT_LABEL = Object.freeze({ antigravity: 'Antigravity', codex: 'Codex', zcode: 'ZCode' });
+const AGENT_KEYS = Object.freeze(Object.keys(AGENT_LABEL));
 /** 分工配置在每一端怎么生效（页面上按端如实说明）。 */
 const DISPATCH_EFFECT = Object.freeze({
   antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切',
   codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置',
   zcode: '派发脚本会按这里的模型与推理强度给被派发的 ZCode 会话指定（走 ZCode 自带的应用协议）；协议不可用或这个模型在 ZCode 里不可选时，沿用 ZCode 自己的默认模型',
-  gemini: '派发设计上走 Gemini.app 内置 agy 的 ACP 协议建原生会话（只用假协议验证过，真实环境未验收）；但看板当前没有可信的 Gemini 桌面侧会话列表，client-required 把任务派给 Gemini 会在发送前阻断、任务不发出（把这一步改由主 Agent 自己执行，或切换给 Codex / ZCode）；未指定模型则用 Gemini 的默认模型',
 });
 /** 「模型与分工」里可调配的三个任务（与 memory-config.mjs 的 DISPATCH_TASK_KEYS 一致）；orchestrate 固定给主 Agent，但模型与推理强度可选。 */
 /** 第 1 步（理解需求与统筹）由主 Agent 自己做：各端怎么生效（看板都无法代切模型，这里选的写进分工路由供它参考）。 */
@@ -35,7 +30,6 @@ const ORCHESTRATE_EFFECT = Object.freeze({
   antigravity: '由主 Agent 自己做；模型要在 Antigravity 的界面里切换，看板无法代切，这里选的模型与推理强度会写进分工路由供它参考',
   codex: '由主 Agent 自己做；Codex 的模型要在它自己的界面里选（新开会话时按这里的选择来），看板无法代切，这里选的会写进分工路由',
   zcode: '由主 Agent 自己做；ZCode 的模型由它自己的默认设置决定，看板无法代切，这里选的会写进分工路由供它参考',
-  gemini: '由主 Agent 自己做；Gemini 的模型要在它自己的界面里选，看板无法代切，这里选的会写进分工路由供它参考',
 });
 const TASK_KEYS = Object.freeze(['implement', 'debug', 'review']);
 /** 分工配置的全部键（与 memory-config.mjs 一致）：TASK_KEYS 是可换执行 Agent 的三个任务，orchestrate 另算。 */
@@ -55,23 +49,6 @@ const DISPATCH_HOME_LABEL = Object.freeze({
   antigravity: 'Antigravity 插件目录',
   codex: 'Codex / ZCode 技能目录（~/.agents/skills）',
   zcode: 'Codex / ZCode 技能目录（~/.agents/skills）',
-  gemini: 'Gemini 的本地 MCP 注册（未验证：Gemini 桌面端能否注册本地 MCP 没有可靠依据，看板不读也不改它的配置；见「5. Agent 接入」里 Gemini 卡片的说明）',
-});
-/**
- * Gemini 当主 Agent 时的派发入口：Agent Board 的本地 stdio MCP 服务（agent-board-mcp.mjs）。这里只给出「可审阅的启动方式」，
- * 页面原样展示给用户；看板不替任何客户端写 MCP 配置。
- * 注册状态如实标「未验证」：公开文档里 Gemini 的自定义 MCP 连接目前只在 Web / 手机端添加 URL，没有列 macOS 桌面端本地 stdio 的入口；
- * Gemini.app 内置 agy 的 `agy mcp add` 管理的是 Antigravity CLI 的配置（~/.gemini/antigravity-cli），不能据此宣称已注册到 Gemini 桌面。
- */
-const MCP_NAME = 'agent-board';
-/** 与 agent-board-mcp.mjs 的 TOOL_NAMES 一致（测试里核对）；不从那个模块导入：它是带启动逻辑的可执行入口。 */
-const MCP_TOOLS = Object.freeze(['dispatch_agent', 'get_dispatch_status', 'get_dispatch_result']);
-const MCP_FILE = fileURLToPath(new URL('./agent-board-mcp.mjs', import.meta.url));
-const MCP_REGISTRATION = Object.freeze({
-  geminiDesktop: 'unverified',
-  agyMcp: 'antigravity-cli',
-  detail: 'Gemini 桌面端（macOS）能否注册本地 stdio MCP 没有可靠依据：公开文档里的自定义 MCP 连接目前只在 Web / 手机端添加 URL；Gemini.app 内置 agy 的 agy mcp add 管理的是 Antigravity CLI 的配置（~/.gemini/antigravity-cli），不能据此宣称已注册到 Gemini 桌面。看板不读、不改 Gemini 的任何配置',
-  quota: 'Gemini.app 内置的 agy 跑了任务，不等于任务用的是 Gemini 桌面端的额度：归属未验证',
 });
 /** 技能包的这两种状态算可用：与模板一致，或用户改过但文件齐全。 */
 const PACKAGE_USABLE = new Set(['up-to-date', 'custom']);
@@ -223,17 +200,13 @@ export function createSetupWizard({
     antigravity: () => path.join(home, '.gemini', 'antigravity'),
     codex: () => path.join(home, '.codex'),
     zcode: () => path.join(home, '.zcode'),
-    // Gemini.app 的数据目录（macOS）：目录存在就算装过；里面的数据库与设置不读
-    gemini: () => path.join(home, 'Library', 'Application Support', 'com.google.GeminiMacOS'),
   };
-  // Antigravity 没有可被派发的命令行入口；其余各端以命令行为准（Gemini 是应用包内置的 agy，仅 macOS）
-  const cliOf = { antigravity: () => null, codex: locator.codexCli, zcode: locator.zcodeCli, gemini: locator.geminiCli };
+  // Antigravity 没有可被派发的命令行入口；其余两端以命令行为准
+  const cliOf = { antigravity: () => null, codex: locator.codexCli, zcode: locator.zcodeCli };
   const usedBefore = {
     antigravity: () => hasEntries(paths.brain),
     codex: () => hasRollout(paths.codexSessions),
     zcode: () => isFile(paths.zcodeDb) || hasEntries(paths.zcodeRollout),
-    // Gemini 用过 = 诊断日志目录里有文件（只看有没有文件，不读内容）；非 macOS 没有这个目录
-    gemini: () => Boolean(paths.geminiLogDir) && hasEntries(paths.geminiLogDir),
   };
   let historyCache = null;
 
@@ -262,25 +235,17 @@ export function createSetupWizard({
         desktopApp: locator.hasDesktopApps ? { path: app, exists: app !== null } : { path: null, exists: null },
         cli: cli ? { path: cli.path, source: cli.source, ready: cliReady } : null,
         usedBefore: usedBefore[key](),
-        // 能被派发 = 注册表里有原生会话协议（target）且命令行可用；probe 为真的一端每次派发前还要探测会话是否进了客户端列表
-        canReceiveDispatch: cliReady && AGENT_CAPABILITIES[key].target,
-        nativeTarget: AGENT_CAPABILITIES[key].target,
-        probe: AGENT_CAPABILITIES[key].probe,
-        entry: AGENT_CAPABILITIES[key].entry,
+        canReceiveDispatch: cliReady,
       };
     });
     for (const row of rows) {
-      // 四端都能当派发方：目标 = 除自己以外能被派发的端。技能包入口（Antigravity 插件目录 / Codex 与 ZCode 的技能目录）只看派给别的端的那些包；
-      // Gemini 走本地 MCP 工具，注册状态在 Gemini 自己的配置里，看板不读它：mcpRegistered 为 null = 未知，由用户在「Agent 接入」里确认
-      const viaSkills = row.entry === 'plugin' || row.entry === 'skills';
-      if (!row.installed) {
-        row.dispatch = null;
-        continue;
-      }
-      row.dispatch = { entry: row.entry };
-      if (viaSkills) row.dispatch.skillsInstalled = Object.entries(DISPATCH_PACKAGE).some(([target, id]) => target !== row.key && installedFor(row.key, id));
-      else row.dispatch.mcpRegistered = null;
-      row.dispatch.targets = rows.filter((other) => other.key !== row.key && other.canReceiveDispatch).map((other) => other.key);
+      // 三端都能当派发方：目标 = 除自己以外命令行可用的端；派发技能只看派给别的端的那些包（派给自己的用不上）
+      row.dispatch = row.installed
+        ? {
+          skillsInstalled: Object.entries(DISPATCH_PACKAGE).some(([target, id]) => target !== row.key && installedFor(row.key, id)),
+          targets: rows.filter((other) => other.key !== row.key && other.canReceiveDispatch).map((other) => other.key),
+        }
+        : null;
     }
     return rows;
   }
@@ -299,11 +264,9 @@ export function createSetupWizard({
     if (installed.length === 1) {
       reasons.push(`本机只检测到 ${pick.label} 这一个 Agent`);
     } else if (targets.length) {
-      reasons.push(pick.dispatch.entry === 'mcp'
-        ? `${pick.label} 通过本地 MCP 工具派发（注册未验证：Gemini 桌面端能否注册本地 MCP 没有可靠依据，见「5. Agent 接入」里 Gemini 卡片的说明）；注册后可以把任务直接派给 ${targetLabel} 的命令行`
-        : pick.dispatch.skillsInstalled
-          ? `${pick.label} 装有派发技能，可以把任务直接派给 ${targetLabel} 的命令行`
-          : `${pick.label} 支持安装派发技能（现在还没装）；装上后可以把任务直接派给 ${targetLabel} 的命令行`);
+      reasons.push(pick.dispatch.skillsInstalled
+        ? `${pick.label} 装有派发技能，可以把任务直接派给 ${targetLabel} 的命令行`
+        : `${pick.label} 支持安装派发技能（现在还没装）；装上后可以把任务直接派给 ${targetLabel} 的命令行`);
     } else {
       reasons.push(`本机其它 Agent 的命令行都不可用，暂时没有可派发的对象，${pick.label} 只能自己执行`);
     }
@@ -479,8 +442,7 @@ export function createSetupWizard({
    */
   function buildCatalog(history) {
     return AGENT_KEYS.map((key) => {
-      // 注入的目录缺某一端（或这一端没有可只读解析的清单）时按空清单处理，不报错
-      const entry = typeof modelCatalog[key] === 'function' ? modelCatalog[key]() : { source: null, error: null, models: [] };
+      const entry = modelCatalog[key]();
       const rows = new Map();
       for (const item of entry.models) {
         rows.set(item.id.toLowerCase(), {
@@ -509,7 +471,7 @@ export function createSetupWizard({
       }
       const models = [...rows.values()].sort((a, b) => Number(b.used) - Number(a.used) || (b.lastAtMs ?? 0) - (a.lastAtMs ?? 0) || a.order - b.order || a.id.localeCompare(b.id));
       return {
-        key, label: AGENT_LABEL[key], source: entry.source, error: entry.error, noCatalog: entry.noCatalog === true, effect: DISPATCH_EFFECT[key],
+        key, label: AGENT_LABEL[key], source: entry.source, error: entry.error, effect: DISPATCH_EFFECT[key],
         total: models.length, usedCount: models.filter((model) => model.used).length, models,
         // 每类任务在这一端的推荐模型（「3. 模型与分工」里切换执行 Agent 时预选用）；没有可用模型时为 null
         recommendedByTask: {
@@ -575,10 +537,9 @@ export function createSetupWizard({
       const used = usedMostOf(target.key);
       return used ? { model: used, why: `日志里没有速度数据；${used.id} ${usedText(used)}，是${target.label}近期用得最多的` } : { model: null, why: '' };
     };
-    const notInstalled = !canDispatch ? ''
-      : primaryDef.dispatch.entry === 'mcp'
-        ? `（${primaryDef.label} 的本地 MCP 工具在它的客户端里注册与否未验证：见「5. Agent 接入」里 Gemini 卡片的说明，确认后生效）`
-        : !primaryDef.dispatch.skillsInstalled ? `（派发技能包还没装进 ${DISPATCH_HOME_LABEL[primary]}：在「6. 安装技能包」里安装后生效）` : '';
+    const notInstalled = canDispatch && !primaryDef.dispatch.skillsInstalled
+      ? `（派发技能包还没装进 ${DISPATCH_HOME_LABEL[primary]}：在「6. 安装技能包」里安装后生效）`
+      : '';
     const volumeOf = (key) => models.filter((model) => model.agent === key).reduce((sum, model) => sum + usedOf(model), 0);
     const cliNote = (target) => `命令行可用（${CLI_SOURCE_LABEL[target.cli?.source] ?? '应用包内置'}）`;
     // 主 Agent 自己执行时用哪个模型：有偏好就写上第一个（只能在它自己的界面里切换，看板无法代切）
@@ -718,10 +679,8 @@ export function createSetupWizard({
       notes.push(`次数的口径不同：「今天」来自用量登记簿，「近 ${HISTORY_DAYS} 天」来自会话日志（Antigravity 按规划回复的条数、Codex 按轮次计，只读每个文件的尾部，是下限），「任务」来自 ZCode 任务索引的全部历史；只用来比较用得多不多。`);
     }
     for (const group of catalog) {
-      if (group.source) continue;
-      // 没有可只读解析清单的端（Gemini）不是「读失败」：如实写明没有清单、派发时沿用该端默认模型
-      if (group.noCatalog) notes.push(`${group.label}：${group.error}`);
-      else notes.push(`${group.label}：没有读到它自带的模型目录（${group.error ?? '没有安装，或清单文件还不存在'}），下面只列出近期用过的模型`);
+      const reason = group.error ?? '没有安装，或清单文件还不存在';
+      if (group.error || !group.source) notes.push(`${group.label}：没有读到它自带的模型目录（${reason}），下面只列出近期用过的模型`);
     }
     const saved = AGENT_KEYS.filter((key) => preferredOf(key).length);
     if (saved.length) notes.push(`已经保存过派发偏好（${saved.map((key) => AGENT_LABEL[key]).join('、')}）：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的）。`);
@@ -793,12 +752,8 @@ export function createSetupWizard({
     const cliHints = Object.fromEntries(agents
       .filter((agent) => agent.installed && agent.cli && !agent.cli.ready)
       .map((agent) => [agent.key, cliLookupHelp(agent.key, platform)]));
-    const node = locator.node();
-    // 本地 MCP 服务的启动方式：只是给用户审阅的一段说明，看板不替任何客户端写配置。主 Agent 身份由入口参数固定，
-    // 所以按当前（没选就按推荐的）主 Agent 给出；都还没有时省掉 --primary（入口会按参数错误拒绝）
-    const mcpPrimary = primary ?? recommended?.key ?? null;
     return {
-      home, node, agents, recommended, primary, planFor, models, plan,
+      home, node: locator.node(), agents, recommended, primary, planFor, models, plan,
       // 每个 Agent 可用的模型（自带目录 ∪ 近期用过），以及用户保存的派发偏好
       catalog, preference,
       // 已保存的分工配置（覆盖项），各端能否被选作执行 Agent（selectable / disabledReason；cliHelp 是这一端命令行不可用时怎么让它能被找到），
@@ -807,13 +762,6 @@ export function createSetupWizard({
       agentOptions,
       dispatchBlocked: planBlocked ? { kind: planBlocked, text: blockedText[planBlocked] } : null,
       cliHints,
-      // Gemini 当主 Agent 时的派发入口（agent-board-mcp.mjs）：启动方式可审阅；注册状态如实为「未验证」（见 MCP_REGISTRATION）
-      mcp: {
-        name: MCP_NAME, file: MCP_FILE, tools: [...MCP_TOOLS],
-        command: node.path, args: [MCP_FILE, ...(mcpPrimary ? ['--primary', mcpPrimary] : [])],
-        primary: mcpPrimary,
-        registration: MCP_REGISTRATION,
-      },
       // 读了多少个会话文件；capped 为真表示文件太多没读全
       history: { days: history.days, files: history.files, capped: history.capped },
       // 还在读今天日志的 Agent：它们的今日次数与速度暂时不全

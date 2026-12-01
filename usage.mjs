@@ -18,13 +18,8 @@
  * Agent 的 scanning 为真。所有文件内容都经注入的 readRange（server.mjs 的只读入口）。
  */
 import path from 'node:path';
-import { AGENT_KEYS } from './agent-registry.mjs';
 
-const AGENTS = AGENT_KEYS;
-/** 没有用量采集器的一端：写明为什么没有数值（不伪造 0 用量）。Gemini 的诊断日志只有组件调用记录，没有 token / 额度数值。 */
-const UNAVAILABLE_NOTES = Object.freeze({
-  gemini: 'Gemini 客户端的诊断日志里没有 token 用量与额度数值，看板也不读取它的本地数据库：用量未提供。Gemini 与 Antigravity 的额度分别统计，不合并',
-});
+const AGENTS = ['antigravity', 'codex', 'zcode'];
 const MINUTE = 60_000;
 /** 速度样本与每分钟产出的统计窗口（分钟）。 */
 const RATE_WINDOW_MIN = 30;
@@ -860,7 +855,6 @@ export function createUsageCollector({ paths, readRange, statSafe, readdirSafe, 
     return { ok: true, error: null, scanning, running: files.filter(isLive).length, today, models };
   }
 
-  // 有会话日志可解析的 Agent；Gemini 没有（见 UNAVAILABLE_NOTES）
   const trackers = { zcode: trackZcode, codex: trackCodex, antigravity: trackAntigravity };
 
   function collect() {
@@ -870,10 +864,6 @@ export function createUsageCollector({ paths, readRange, statSafe, readdirSafe, 
     // 不带采集时刻：数据只在有新记录、跨分钟或跨天时变化，SSE 端按内容去重，页面相对时间用 tick 的 now
     const usage = { dayStartMs: state.dayStartMs, agents: {} };
     for (const agent of AGENTS) {
-      if (!trackers[agent]) {
-        usage.agents[agent] = { ok: false, error: null, unavailable: UNAVAILABLE_NOTES[agent] ?? '这一端没有用量数据源', scanning: false, running: 0, today: newTotals(), models: [], quota: null };
-        continue;
-      }
       try {
         const scanning = trackers[agent](t, deadline);
         usage.agents[agent] = { ...agentView(agent, scanning, t), quota: null };

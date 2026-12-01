@@ -19,7 +19,6 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { AGENT_KEYS } from './agent-registry.mjs';
 import { createSkillsInstaller, SkillsError } from './skills-installer.mjs';
 
 /** 请求本身不合法（路径越界、缺少参数等），对应 HTTP 400。 */
@@ -30,28 +29,24 @@ export const START_MARK = '<!-- ai-memory:start -->';
 export const END_MARK = '<!-- ai-memory:end -->';
 export const PROJECT_FILES = Object.freeze({ agents: 'AGENTS.md', claude: 'CLAUDE.md' });
 
-/**
- * 用户明确允许写入的四个全局指令文件（相对主目录）。路径由传入的 home 拼出，不在代码里写死任何用户目录。
- * Gemini.app 不单独列：它内置的 agy 默认以 ~/.gemini 为配置目录（--gemini-dir 默认 .gemini），与 Antigravity 共用同一份 GEMINI.md；
- * 它是否读取这份约定尚未验收，所以不给它单独的写入卡（不伪造接入状态），见 docs/superpowers/acceptance/native-client-visibility.md。
- */
+/** 用户明确允许写入的四个全局指令文件（相对主目录）。路径由传入的 home 拼出，不在代码里写死任何用户目录。 */
 const GLOBAL_TARGETS = Object.freeze({
   antigravity: { dir: '.gemini', file: 'GEMINI.md' },
   codex: { dir: '.codex', file: 'AGENTS.md' },
   zcode: { dir: '.zcode', file: 'AGENTS.md' },
   claude: { dir: '.claude', file: 'CLAUDE.md' },
 });
-/** 可以被选作「主 Agent」的 Agent：注册表里的四端（Antigravity / Codex / ZCode / Gemini）完全同级。Claude Code 只接入约定，不参与分工与派发。 */
-const PRIMARY_AGENTS = AGENT_KEYS;
+/** 可以被选作「主 Agent」的 Agent（Antigravity / Codex / ZCode）。Claude Code 只接入约定，不参与分工与派发。 */
+const PRIMARY_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
 const PLUGIN_RULE = ['config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'];
 const MAX_INSTRUCTION_BYTES = 2 << 20;
 const SETTING_MAX_BYTES = 1 << 20;
 const MAX_MANUAL_PROJECTS = 20;
 const CONVENTION_RE = /ai-memory|MEMORY\.md/i;
-/** 首页上各有一列的 Agent：注册表里的四端（含 Gemini，与 Antigravity 各自独立统计）。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
-export const BOARD_AGENTS = AGENT_KEYS;
-/** 可以保存派发偏好的 Agent（同上四端）；每个清单最多这么多模型，顺序即优先级（第一个是默认模型）。 */
-const DISPATCH_AGENTS = AGENT_KEYS;
+/** 首页上各有一列的 Agent。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
+export const BOARD_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
+/** 可以保存派发偏好的 Agent（同上三个）；每个清单最多这么多模型，顺序即优先级（第一个是默认模型）。 */
+const DISPATCH_AGENTS = Object.freeze(['antigravity', 'codex', 'zcode']);
 const MAX_DISPATCH_MODELS = 12;
 /** 模型名只认目录里出现过的写法（字母数字开头，不含空白与 shell 元字符）：它会原样写进偏好文件，并作为参数传给派发脚本。 */
 const MODEL_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:@/-]{0,79}$/;
@@ -74,7 +69,7 @@ export function normalizeHiddenAgents(raw, strict = false) {
 }
 
 /**
- * 派发偏好的规范化：{ antigravity: [模型…], codex: […], zcode: […], gemini: […] }（键 = 注册表里的 Agent），每个清单按顺序去重，空清单去掉。
+ * 派发偏好的规范化：{ antigravity: [模型…], codex: […], zcode: […] }，每个清单按顺序去重，空清单去掉。
  * strict（来自请求）时格式不对就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
  */
 export function normalizeDispatchModels(raw, strict = false) {
@@ -638,7 +633,7 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       settingsFile,
       settingsError,
       primaryAgent,
-      // 用户保存的派发偏好：{ antigravity: [模型…], codex: […], zcode: […], gemini: […] }，顺序即优先级
+      // 用户保存的派发偏好：{ antigravity: [模型…], codex: […], zcode: […] }，顺序即优先级
       dispatchModels: { ...dispatchModels },
       // 用户保存的分工配置（只含调配过的任务）：{ implement: { agent, model, effort }, … }
       dispatchPlan: { ...dispatchPlan },
@@ -658,8 +653,6 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
         antigravity: {
           plugin: { path: plugin, exists: Boolean(pluginStat?.isFile()), hasConvention: pluginHas, enabled: pluginEnabled },
           gemini: { ...geminiInfo, action: pluginEnabled && geminiInfo.state === 'absent' ? null : actionOf(geminiInfo), needed: !pluginEnabled },
-          // Gemini.app 内置的 agy 默认也以 ~/.gemini 为配置目录（--gemini-dir 默认 .gemini）：与 Antigravity 共用这一份，是否读取待验收
-          alsoUsedBy: ['gemini'],
         },
         codex: { ...codexInfo, action: actionOf(codexInfo) },
         zcode: { global: { ...zcodeInfo, action: actionOf(zcodeInfo), hasConvention: zcodeInfo.state === 'manual' || zcodeInfo.state === 'managed' } },

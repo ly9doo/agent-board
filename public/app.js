@@ -11,8 +11,7 @@
   const USAGE_OPEN_KEY = 'agent-board-usage-open';
   /** 首页上隐藏了哪些 Agent：上次从服务端拿到的值缓存在这里，只为首屏不闪，真值始终以服务端为准。 */
   const HIDDEN_KEY = 'agent-board-hidden-agents';
-  /** 首页上各有一列的 Agent（与服务端注册表 AGENT_KEYS 一致）。Gemini 那一列没有会话卡片，只有客户端活动元数据。 */
-  const AGENTS = ['antigravity', 'codex', 'zcode', 'gemini'];
+  const AGENTS = ['antigravity', 'codex', 'zcode'];
 
   // 主题在首屏绘制前确定（本脚本于 <head> 内同步加载），避免深浅色闪变
   (() => {
@@ -22,7 +21,7 @@
     document.documentElement.dataset.theme = theme;
   })();
 
-  // 首页展示设置同理：正文还没解析时先把上次保存的值写到 <html> 上，由样式表藏起对应的列，避免先画四列再收起
+  // 首页展示设置同理：正文还没解析时先把上次保存的值写到 <html> 上，由样式表藏起对应的列，避免先画三列再收起
   (() => {
     try {
       const saved = JSON.parse(localStorage.getItem(HIDDEN_KEY) ?? '[]');
@@ -58,12 +57,9 @@
     antigravity: 'transcript 最近一条记录（或最新一步的输出）的时间',
   };
   const ALL_TAB = '__all__';
-  const AGENT_LABEL = { antigravity: 'Antigravity', codex: 'Codex', zcode: 'ZCode', gemini: 'Gemini' };
-  /** Gemini 列（客户端活动）：诊断日志尾部里按组件归类的事件次数的名称；只给次数，不给日志正文。 */
-  const EVENT_LABEL = { quotaCheck: '额度检查', modeFeatureQuota: '模式额度', usageLimits: '用量上限', conversationMonitor: '会话监控', clientSync: '客户端同步', other: '其它' };
-  const CLI_SOURCE_LABEL = { env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', installed: '常见安装位置', home: '用户目录' };
+  const AGENT_LABEL = { antigravity: 'Antigravity', codex: 'Codex', zcode: 'ZCode' };
 
-  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false, hidden: [], hiddenSig: null };
+  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false, hidden: [], hiddenSig: null, releaseCheck: null };
 
   const el = (tag, className) => {
     const node = document.createElement(tag);
@@ -548,10 +544,16 @@
       live: $('live'),
       toast: $('toast'),
       topbar: document.querySelector('.topbar'),
+      versionLabel: $('versionLabel'),
+      checkUpdateBtn: $('checkUpdateBtn'),
       updateBar: $('updateBar'),
       updateText: $('updateText'),
       restartBtn: $('restartBtn'),
       reloadBtn: $('reloadBtn'),
+      releaseBar: $('releaseBar'),
+      releaseText: $('releaseText'),
+      installUpdateBtn: $('installUpdateBtn'),
+      releaseLink: $('releaseLink'),
       jumpLinks: AGENTS.map((key) => document.querySelector(`.jump__link[data-agent="${key}"]`)),
       jumpCounts: AGENTS.map((key) => document.querySelector(`.jump__count[data-count="${key}"]`)),
       cols: Object.fromEntries(AGENTS.map((key) => [key, {
@@ -564,9 +566,6 @@
         sourceError: $(`src-err-${key}`),
         cards: $(`cards-${key}`),
         empty: $(`empty-${key}`),
-        // 只有没有会话来源的一列（Gemini）有这一块：客户端活动元数据 + 作为派发目标的结论
-        activity: $(`activity-${key}`),
-        activitySig: null,
         cardsById: new Map(),
       }])),
     };
@@ -617,6 +616,54 @@
       if (serverChanged) parts.push('服务端代码已更新，重启服务后生效');
       if (assetsChanged) parts.push('页面文件已更新，刷新后生效');
       setText(refs.updateText, `${parts.join('；')}。`);
+    }
+
+    function releaseDate(value) {
+      if (!value) return '';
+      const date = new Date(value);
+      return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN');
+    }
+
+    function renderReleaseCheck(result = state.releaseCheck) {
+      const current = state.snapshot?.server?.version;
+      setText(refs.versionLabel, current ? `v${current}` : 'v—');
+      if (!result) {
+        refs.releaseBar.hidden = true;
+        return;
+      }
+      refs.releaseBar.hidden = false;
+      refs.installUpdateBtn.hidden = true;
+      refs.releaseLink.hidden = true;
+      setData(refs.releaseBar, 'tone', result.error ? 'error' : null);
+      if (result.error) {
+        setText(refs.releaseText, result.error);
+        return;
+      }
+      const release = result.release;
+      if (!release) {
+        setText(refs.releaseText, '没有读到 GitHub Release 信息');
+        return;
+      }
+      if (!result.available) {
+        setText(refs.releaseText, `当前已是最新版本 v${current ?? release.version}`);
+      } else {
+        const date = releaseDate(release.publishedAt);
+        const summary = String(release.body ?? '').replace(/\s+/g, ' ').trim();
+        const suffix = summary ? `：${clipText(summary, 150)}` : '';
+        setText(refs.releaseText, `发现新版本 v${release.version}${date ? `（${date}）` : ''}${suffix}`);
+        if (release.url) {
+          refs.releaseLink.href = release.url;
+          refs.releaseLink.hidden = false;
+        }
+        if (result.supported && result.asset) {
+          refs.installUpdateBtn.hidden = false;
+          refs.installUpdateBtn.disabled = Boolean(result.installing);
+          refs.installUpdateBtn.setAttribute('aria-busy', String(Boolean(result.installing)));
+          setText(refs.installUpdateBtn, result.installing ? '正在更新…' : '立即更新');
+        } else {
+          setText(refs.releaseText, `${refs.releaseText.textContent}。${result.target?.reason ?? result.assetError ?? '当前运行方式不支持自动替换'}`);
+        }
+      }
     }
 
     /** 服务端只知道页面文件「相对它启动」有没有变，服务重启后它一律回答「没变」；所以只和本页加载时记下的指纹比：
@@ -679,6 +726,61 @@
 
     refs.restartBtn.addEventListener('click', restartServer);
     refs.reloadBtn.addEventListener('click', () => location.reload());
+
+    async function checkLatestRelease() {
+      if (state.releaseCheck?.checking) return;
+      state.releaseCheck = { checking: true };
+      refs.checkUpdateBtn.setAttribute('aria-busy', 'true');
+      refs.checkUpdateBtn.disabled = true;
+      renderReleaseCheck({ error: '正在检查 GitHub 最新版本…' });
+      try {
+        const response = await fetch('/api/update/check', { cache: 'no-store', headers: { Accept: 'application/json' } });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
+        state.releaseCheck = result;
+        renderReleaseCheck();
+        showToast(result.available ? `发现新版本 v${result.release.version}` : `当前已是最新版本 v${result.currentVersion}`);
+        announce(result.available ? `发现新版本 v${result.release.version}` : '当前已是最新版本');
+      } catch (error) {
+        state.releaseCheck = { error: `更新检查失败：${error.message}` };
+        renderReleaseCheck();
+        showToast(state.releaseCheck.error, 'error');
+      } finally {
+        refs.checkUpdateBtn.disabled = false;
+        refs.checkUpdateBtn.removeAttribute('aria-busy');
+      }
+    }
+
+    async function installLatestRelease() {
+      const result = state.releaseCheck;
+      if (!result?.available || !result.supported || !result.asset || result.installing) return;
+      state.releaseCheck = { ...result, installing: true };
+      renderReleaseCheck();
+      refs.checkUpdateBtn.disabled = true;
+      try {
+        const config = await fetch('/api/memory-config', { cache: 'no-store' }).then((response) => response.json());
+        const response = await fetch('/api/update/apply', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nonce: config.nonce, tag: result.release.tag }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+        state.releaseCheck = { ...result, installing: true, accepted: true };
+        renderReleaseCheck();
+        setText(refs.releaseText, `正在下载 v${result.release.version}，完成后会自动重启…`);
+        announce(`正在更新到 v${result.release.version}`);
+      } catch (error) {
+        state.releaseCheck = { ...result, installing: false, error: `自动更新失败：${error.message}` };
+        renderReleaseCheck();
+        showToast(state.releaseCheck.error, 'error');
+      } finally {
+        refs.checkUpdateBtn.disabled = false;
+      }
+    }
+
+    refs.checkUpdateBtn.addEventListener('click', checkLatestRelease);
+    refs.installUpdateBtn.addEventListener('click', installLatestRelease);
 
     function setConn(next) {
       if (state.conn === next) return;
@@ -744,104 +846,12 @@
       card.basis.hidden = !item.basis;
     }
 
-    /** 没有会话来源的一列（Gemini）：标签只写客户端的安装状态与「无会话来源」，不拿活动计数冒充任务数，也不写「显示 0 / 共 0」。 */
-    function clientChips(agent) {
-      const client = agent.client ?? {};
-      const chips = [];
-      if (!client.supported) {
-        chips.push({ text: '此系统不检测', tone: 'idle', title: client.reason ?? '' });
-      } else {
-        chips.push(client.app?.exists ? { text: '桌面应用已安装', tone: 'completed', title: client.app.path ?? '' } : { text: '未发现桌面应用', tone: 'idle' });
-        chips.push(client.cli?.ready
-          ? { text: '内置命令行可用', tone: 'completed', title: client.cli.path ?? '' }
-          : { text: '未找到内置命令行', tone: 'idle' });
-      }
-      chips.push({ text: '无会话来源 · 仅活动元数据', tone: 'idle', title: agent.note ?? '' });
-      return chips;
-    }
-
-    /** Gemini 列的主体：一块只含活动元数据的说明。内容变了才重建（节点很少）；相对时间由 tick 按 data-ts 逐秒刷新。 */
-    function renderActivity(col, agent) {
-      const client = agent.client ?? {};
-      const logs = client.logs;
-      const events = client.events;
-      const required = agent.target?.clientRequired ?? null;
-      const sig = JSON.stringify([
-        client.supported, client.app?.exists, client.cli?.ready, client.cli?.source,
-        logs && [logs.files, logs.bytes, logs.updatedAtMs, logs.partial, logs.error, logs.lastEventMs], events, required,
-      ]);
-      if (col.activitySig === sig) return;
-      col.activitySig = sig;
-
-      const node = (tag, className, value) => {
-        const item = el(tag, className);
-        item.textContent = value ?? '';
-        return item;
-      };
-      const intro = node('p', 'activity__note', agent.note);
-      const list = el('dl', 'activity__facts');
-      /** 标签 + 数值一行；返回数值节点（带时间的交给 tick 刷新）。 */
-      const row = (label, value, tone, title) => {
-        const item = el('div', 'activity__row');
-        setData(item, 'tone', tone);
-        if (title) item.title = title;
-        const data = node('dd', '', value);
-        item.append(node('dt', '', label), data);
-        list.append(item);
-        return data;
-      };
-      const cliText = client.cli?.ready ? `可用（${CLI_SOURCE_LABEL[client.cli.source] ?? '已找到'}）` : '未找到';
-
-      if (!client.supported) {
-        row('桌面应用', '此系统不检测', 'muted', client.reason ?? '');
-        row('内置命令行', cliText, client.cli?.ready ? null : 'muted', client.cli?.path ?? '');
-        row('诊断日志', '不检测', 'muted', client.reason ?? '');
-      } else {
-        row('桌面应用', client.app?.exists ? '已安装' : '未发现', client.app?.exists ? null : 'muted', client.app?.path ?? '');
-        row('内置命令行', cliText, client.cli?.ready ? null : 'muted', client.cli?.path ?? '');
-        let logData;
-        if (!logs) logData = row('诊断日志', '未找到日志目录', 'muted');
-        else if (!logs.files) logData = row('诊断日志', '目录里没有诊断日志', 'muted', logs.dir);
-        else {
-          const prefix = `${logs.files} 个文件 · ${fmtBytes(logs.bytes)} · 最近写入 `;
-          const suffix = logs.partial ? '（只扫了部分）' : '';
-          logData = row('诊断日志', `${prefix}${logs.updatedAtMs ? relTime(logs.updatedAtMs) : '—'}${suffix}`, logs.error ? 'error' : null, logs.dir);
-          if (logs.updatedAtMs) {
-            logData.dataset.ts = String(logs.updatedAtMs);
-            logData.dataset.tsPrefix = prefix;
-            logData.dataset.tsSuffix = suffix;
-          }
-        }
-        const lastData = row('最近事件', logs?.lastEventMs ? relTime(logs.lastEventMs) : '日志尾部没有可解析的事件', logs?.lastEventMs ? null : 'muted');
-        if (logs?.lastEventMs) {
-          lastData.dataset.ts = String(logs.lastEventMs);
-          lastData.title = fullTime(logs.lastEventMs);
-        }
-        const parts = Object.entries(events ?? {}).filter(([, count]) => count > 0).map(([kind, count]) => `${EVENT_LABEL[kind] ?? kind} ${count}`);
-        row('事件计数', parts.length ? parts.join(' · ') : events ? '尾部窗口里没有相关事件' : '—', null, '只统计日志尾部窗口里额度 / 会话相关组件的事件次数，不含任何消息内容');
-        row('用量 · 额度', '未提供', 'muted', '诊断日志里没有稳定的 token 用量 / 额度数值字段；看板不读取 Gemini 的本地数据库，也不用密钥查余额');
-      }
-      const dispatch = row('作为派发目标', required ? (required.supported ? '可在客户端列表核对后派发' : '发送前阻断') : '结论未提供', required?.supported ? null : 'blocked', required?.reason ?? '');
-      col.activity.replaceChildren(intro, list);
-
-      if (logs?.partial) col.activity.append(node('p', 'activity__detail', '只扫了最新的部分日志文件 / 尾部：事件计数是下限'));
-      if (logs?.error) col.activity.append(node('p', 'activity__detail activity__detail--error', `日志读取中断：${logs.error}`));
-      if (required && !required.supported) {
-        col.activity.append(node('p', 'activity__detail', required.detail ?? ''));
-        if (required.nextStep) col.activity.append(node('p', 'activity__detail', `下一步：${required.nextStep}`));
-      } else if (!required) {
-        col.activity.append(node('p', 'activity__detail', '服务端还没有给出「作为派发目标」的结论（当前运行的服务端较旧）：重启服务后显示'));
-      }
-    }
-
     function renderAgent(key, agent, source) {
       const col = refs.cols[key];
       const items = agent.items ?? [];
       const counts = agent.counts ?? {};
-      // 没有会话来源的一端（Gemini）带 client：标签改写成客户端状态；主体是活动说明块，不显示「暂无记录」
-      const clientCol = Boolean(agent.client);
-      const chips = clientCol ? clientChips(agent)
-        : [...STATUS_ORDER.filter((status) => counts[status] > 0).map((status) => ({ text: `${STATUS_LABEL[status]} ${counts[status]}`, tone: status })), { text: `显示 ${items.length} / 共 ${agent.total ?? items.length}` }];
+      const chips = STATUS_ORDER.filter((status) => counts[status] > 0).map((status) => ({ text: `${STATUS_LABEL[status]} ${counts[status]}`, tone: status }));
+      chips.push({ text: `显示 ${items.length} / 共 ${agent.total ?? items.length}` });
       const chipsSig = chips.map((chip) => chip.text).join('|');
       if (col.chipsSig !== chipsSig) {
         col.chipsSig = chipsSig;
@@ -849,7 +859,6 @@
           const node = el('span', 'chip');
           node.textContent = chip.text;
           setData(node, 'tone', chip.tone);
-          node.title = chip.title ?? '';
           return node;
         }));
       }
@@ -878,11 +887,7 @@
         if (card.root !== cursor) col.cards.insertBefore(card.root, cursor);
         else cursor = cursor.nextElementSibling;
       }
-      // 有活动说明块可显示时（Gemini，且数据源正常）不再显示「暂无记录」；数据源失败则照常显示读取失败
-      const activity = clientCol && ok && col.activity;
-      if (col.activity) col.activity.hidden = !activity;
-      if (activity) renderActivity(col, agent);
-      col.empty.hidden = items.length > 0 || Boolean(activity);
+      col.empty.hidden = items.length > 0;
       setText(col.empty, ok ? '暂无记录' : `数据源读取失败：${source.error ?? '未知错误'}`);
     }
 
@@ -1126,6 +1131,7 @@
       renderJump(agents);
       renderMemory(snapshot.memory ?? { available: false, projects: [], recentHandoffs: [] });
       renderUpdate(snapshot.update);
+      renderReleaseCheck();
       syncTopbar();
       measureClamps(document.querySelectorAll('.clamp[data-dirty]'));
       renderUsage();
@@ -1133,10 +1139,12 @@
 
     // ---- 实时通道（SSE）与手动刷新 ------------------------------------------------
     function applySnapshot(snapshot) {
+      const previousVersion = state.snapshot?.server?.version;
       state.snapshot = snapshot;
       state.now = snapshot.server?.now || Date.now();
       // 第一份快照：本页加载的就是此刻的页面文件，记下指纹，之后变了才提示刷新
       if (state.assetsSig == null) state.assetsSig = snapshot.update?.assetsSig ?? '';
+      if (state.releaseCheck?.installing && previousVersion && snapshot.server?.version !== previousVersion) state.releaseCheck = null;
       renderAll();
       state.seeded = true;
       // 重启后新进程的启动时间不同：SSE 自动重连拿到的第一份快照即视为重启完成
@@ -1361,9 +1369,6 @@
       const fOutput = field('今日输出');
       stats.append(fCalls.box, fInput.box, fOutput.box);
       const error = el('p', 'uagent__error');
-      // 没有用量数据源的一端（Gemini）：说明为什么「未提供」，而不是把 0 当成统计结果
-      const note = el('p', 'uagent__note');
-      note.setAttribute('role', 'note');
       const quota = el('p', 'uagent__quota');
       const quotaText = el('span');
       const quotaReset = el('span');
@@ -1371,8 +1376,8 @@
       const models = el('div', 'uagent__models');
       const empty = el('p', 'uagent__empty');
       empty.textContent = '今天还没有模型调用';
-      root.append(head, stats, error, note, quota, models, empty);
-      const tile = { root, chip, fCalls, fInput, fOutput, error, note, quota, quotaText, quotaReset, models, empty };
+      root.append(head, stats, error, quota, models, empty);
+      const tile = { root, chip, fCalls, fInput, fOutput, error, quota, quotaText, quotaReset, models, empty };
       usageDom.agents.set(key, tile);
       return tile;
     }
@@ -1603,12 +1608,9 @@
       setText(k.calls.note, `${models.length} 个模型${errors ? ` · 出错 ${errors}` : ''}${scanning ? ' · 正在统计今日记录…' : ''}`);
       setText(k.output.value, `${fmtTokens(sum((a) => a.today?.output ?? 0))} tokens`);
       setText(k.output.note, input ? `输入 ${fmtTokens(input)} · 缓存命中 ${Math.round((cached / input) * 100)}%` : '');
-      // 一个速率样本都没有（刚过零点、还在统计、日志读不了）时不写「平均 0.0」，直接说明原因；
-      // 展示着的几端都没有用量数据源（例如只展示 Gemini）时，原因不是「读取失败」而是「没有数据源」
-      const allDown = keys.every((key) => agents[key] && !agents[key].ok);
-      const noSource = keys.every((key) => agents[key]?.unavailable);
+      // 一个速率样本都没有（刚过零点、还在统计、日志读不了）时不写「平均 0.0」，直接说明原因
       const noRate = scanning ? '正在统计今日记录…'
-        : allDown ? (noSource ? '展示着的这几端没有可统计的用量数据源' : '日志读取失败，没有速率数据')
+        : keys.every((key) => agents[key] && !agents[key].ok) ? '日志读取失败，没有速率数据'
         : models.length ? '刚过零点，暂无速率' : '今天还没有模型调用';
       setText(k.rate.value, rates5.length ? `${fmtRate(sumAll(rates5))} tok/min` : '—');
       setText(k.rate.note, rates5.length ? `近 30 分钟平均 ${fmtRate(sumAll(rates30))} tok/min` : noRate);
@@ -1621,10 +1623,7 @@
       usageDom.grid.append(tile.root);
       const list = agent.models ?? [];
       const running = agent.running ?? 0;
-      // 没有用量数据源的一端（Gemini：诊断日志里没有 token / 额度字段，服务端标 unavailable 且没有 error）：如实写「未提供」，不拿 0 冒充统计结果
-      const unavailable = !agent.ok && !agent.error && Boolean(agent.unavailable);
-      const [chipText, tone] = unavailable ? ['用量未提供', 'idle']
-        : !agent.ok ? (agent.error ? ['读取失败', 'error'] : ['无数据', 'idle'])
+      const [chipText, tone] = !agent.ok ? (agent.error ? ['读取失败', 'error'] : ['无数据', 'idle'])
         // 今日记录没读完时 scanning 为真：有会话在跑就以运行状态为主，只在后面注明还在补齐
         : running ? [`运行中 · ${running} 个会话${agent.scanning ? ' · 统计中' : ''}`, 'running']
         : agent.scanning ? ['正在统计今日记录…', 'blocked'] : [list.length ? '今天有调用' : '今天无调用', 'idle'];
@@ -1632,15 +1631,13 @@
       setData(tile.chip, 'tone', tone);
       tile.error.hidden = !agent.error;
       setText(tile.error, agent.error ?? '');
-      tile.note.hidden = !unavailable;
-      if (unavailable) setText(tile.note, `${agent.unavailable}；诊断日志里也没有 token 用量与额度数值，所以这一端没有可统计的用量数据，不计入汇总`);
-      const today = unavailable ? {} : agent.today ?? {};
-      setText(tile.fCalls.value, unavailable ? '未提供' : `${fmtCount(today.calls ?? 0)} 次`);
-      setText(tile.fCalls.note, unavailable ? '' : [today.compactions ? `压缩 ${today.compactions}` : '', today.errors ? `出错 ${today.errors}` : ''].filter(Boolean).join(' · '));
-      setText(tile.fInput.value, unavailable ? '未提供' : fmtTokens(today.input ?? 0));
+      const today = agent.today ?? {};
+      setText(tile.fCalls.value, `${fmtCount(today.calls ?? 0)} 次`);
+      setText(tile.fCalls.note, [today.compactions ? `压缩 ${today.compactions}` : '', today.errors ? `出错 ${today.errors}` : ''].filter(Boolean).join(' · '));
+      setText(tile.fInput.value, fmtTokens(today.input ?? 0));
       const hit = today.input ? Math.round((today.cached / today.input) * 100) : null;
       setText(tile.fInput.note, hit == null ? '' : `缓存命中 ${hit}%`);
-      setText(tile.fOutput.value, unavailable ? '未提供' : fmtTokens(today.output ?? 0));
+      setText(tile.fOutput.value, fmtTokens(today.output ?? 0));
       // Antigravity：本地只在「额度用尽」时记下预计重置时间
       const quota = key === 'antigravity' ? agent.quota : null;
       tile.quota.hidden = !quota;
