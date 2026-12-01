@@ -97,7 +97,7 @@ const LOG_DIR = process.platform === 'darwin' ? path.join(HOME, 'Library', 'Logs
 
 // ---- 代码指纹：启动后文件有改动时，前端提示重启服务 / 刷新页面 ----------------------
 const CODE_FILES = [
-  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs', 'agent-registry.mjs', 'native-dispatch.mjs', 'gemini-collector.mjs']],
+  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs', 'agent-registry.mjs', 'native-dispatch.mjs', 'gemini-collector.mjs', 'protocol-client.mjs', 'dispatch-trust.mjs', 'desktop-index.mjs', 'gemini-protocol-dispatch.mjs', 'codex-protocol-dispatch.mjs', 'zcode-adapter.mjs']],
   ['assets', ['public/index.html', 'public/app.js', 'public/style.css', 'public/config-panel.js']],
 ];
 function fingerprintOf(files) {
