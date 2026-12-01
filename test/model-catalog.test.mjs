@@ -183,3 +183,21 @@ test('model-catalog（Windows）：ZCode 与 Antigravity 的内置清单都在�
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('model-catalog: Gemini 没有可只读解析的模型清单——如实返回空与原因，不执行 agy models，也不把日志里的代码路径当成模型名', () => {
+  const home = tempDir('agent-board-catalog-');
+  try {
+    const reads = [];
+    const locator = createLocator({ home, env: {}, platform: 'darwin', appRoots: [] });
+    const gemini = createModelCatalog({ home, locator, readGuard: (file) => reads.push(file) }).gemini();
+    assert.deepEqual([gemini.source, gemini.models], [null, []]);
+    assert.match(gemini.error, /只读/, '空清单要说明原因：看板不执行命令去拉清单');
+    assert.equal(gemini.noCatalog, true, '标明这一端本来就没有清单（不是读取失败）');
+    assert.deepEqual(reads, [], '不读任何文件');
+    // 与 Antigravity 互不影响：Gemini 这一维为空不改变 Antigravity 的清单
+    const catalog = createModelCatalog({ home, locator });
+    assert.deepEqual(catalog.antigravity(), { source: null, error: null, models: [] });
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

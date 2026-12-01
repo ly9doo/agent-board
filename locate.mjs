@@ -2,7 +2,8 @@
  * 本机可执行文件定位：只做存在性检查，不执行任何命令，也不读取任何配置文件。
  *
  * 供两处使用：环境扫描（新机器上装了哪些 Agent、命令行是否可用）与派发技能包的依赖检查 / 脚本模板。
- * 查找顺序与 skills-installer.mjs 生成的派发脚本保持一致：环境变量指定 → 应用包内置 → 用户目录 → PATH 上的同名命令；
+ * 查找顺序与 skills-installer.mjs 生成的派发脚本保持一致：环境变量指定 → 应用包内置 → 用户目录 → PATH 上的同名命令
+ * （Gemini 桌面版只在 macOS 的应用包里找内置的 agy，不查 PATH）；
  * Windows 上 Codex 在 PATH 之后还补查常见安装位置。
  * 所有路径都由传入的用户主目录拼出来，文件里不写死任何一台机器的路径。
  */
@@ -82,6 +83,8 @@ const ZCODE_WIN_CLI_REL = ['resources', 'glm', 'zcode.cjs'];
 const ZCODE_WIN_PROVIDER_REL = ['resources', 'config', 'provider'];
 /** Antigravity 的程序文件（模型目录从它里面取显示名）：macOS 在应用包里，Windows 在安装根目录的 resources\bin 下。 */
 const ANTIGRAVITY_SERVER_REL = ['Contents', 'Resources', 'bin', 'language_server'];
+/** Gemini 桌面版内置的命令行入口 agy（仅 macOS）：原生会话派发（ACP）与 MCP 注册都通过它。 */
+const GEMINI_CLI_REL = ['Contents', 'Helpers', 'agy'];
 const ANTIGRAVITY_WIN_SERVER_REL = ['resources', 'bin', 'language_server.exe'];
 
 /**
@@ -116,6 +119,23 @@ export function createLocator({
     if (isWin) return windowsAntigravityDirs.map((dir) => path.join(dir, ...ANTIGRAVITY_WIN_SERVER_REL)).find(isFile) ?? null;
     return null;
   };
+  /**
+   * Gemini 桌面版内置的命令行 agy：AGENT_BOARD_GEMINI_APP → 应用目录里的 Gemini.app（仅 macOS）。
+   * 不去 PATH 上找：同名命令可能是不带桌面端会话的其它版本，不能当作 Gemini 桌面端的入口；Windows / Linux 没有可验证的安装布局，一律未就绪。
+   */
+  const geminiCli = () => {
+    if (platform !== 'darwin') return { app: null, path: null, source: null, ready: false };
+    const candidates = [
+      ...(env.AGENT_BOARD_GEMINI_APP ? [{ app: env.AGENT_BOARD_GEMINI_APP, source: 'env' }] : []),
+      ...roots.map((root) => ({ app: path.join(root, 'Gemini.app'), source: 'bundle' })),
+    ];
+    for (const { app, source } of candidates) {
+      const entry = path.join(app, ...GEMINI_CLI_REL);
+      if (isExecutableFile(entry, platform)) return { app, path: entry, source, ready: true };
+    }
+    return { app: null, path: null, source: null, ready: false };
+  };
+
   /** Codex CLI：CODEX_BIN 指定的 → ChatGPT.app 内置的那份（与桌面端同一份，仅 macOS）→ PATH 上的 codex → Windows 上的常见安装位置。 */
   const codexCli = () => {
     if (env.CODEX_BIN && isExecutableFile(env.CODEX_BIN, platform)) return { path: env.CODEX_BIN, source: 'env', ready: true };
@@ -158,7 +178,7 @@ export function createLocator({
   };
 
   // hasDesktopApps：只有 macOS 有应用包；hasBundledServer：有应用包或 Windows 安装目录的平台上，能找到 Antigravity 的程序文件
-  return { platform, hasDesktopApps: platform === 'darwin', hasBundledServer: platform === 'darwin' || isWin, macApp, antigravityServer, codexCli, zcodeCli, node };
+  return { platform, hasDesktopApps: platform === 'darwin', hasBundledServer: platform === 'darwin' || isWin, macApp, antigravityServer, geminiCli, codexCli, zcodeCli, node };
 }
 
 /**
@@ -175,10 +195,16 @@ export function cliLookupHelp(agent, platform = process.platform) {
       ? '让看板找到 ZCode 命令行：安装 ZCode 桌面版（默认装在 %LOCALAPPDATA%\\Programs\\ZCode），或把环境变量 AGENT_BOARD_ZCODE_APP 设成安装根目录（含 resources\\ 的那一层）；设置后重启看板'
       : '让看板找到 ZCode 命令行：安装 ZCode 桌面版（/Applications 或 ~/Applications 下的 ZCode.app），或把环境变量 AGENT_BOARD_ZCODE_APP 设成 ZCode.app 的路径；设置后重启看板';
   }
+  if (agent === 'gemini') {
+    return platform === 'darwin'
+      ? '让看板找到 Gemini 命令行：安装 Gemini 桌面版（/Applications 或 ~/Applications 下的 Gemini.app，命令行在其 Contents/Helpers/agy），或把环境变量 AGENT_BOARD_GEMINI_APP 设成 Gemini.app 的路径；设置后重启看板'
+      : 'Gemini 桌面版与它内置的命令行目前只在 macOS 上能被看板定位，Windows / Linux 暂不支持；需要派发给 Gemini 时请换用 macOS，或把这一步改由主 Agent 自己执行';
+  }
   return null;
 }
 
 export const locateMacApp = (name, options) => createLocator(options).macApp(name);
+export const locateGeminiCli = (options) => createLocator(options).geminiCli();
 export const locateCodexCli = (options) => createLocator(options).codexCli();
 export const locateZcodeCli = (options) => createLocator(options).zcodeCli();
 export const locateNode = (options) => createLocator(options).node();

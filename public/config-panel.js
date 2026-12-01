@@ -49,6 +49,7 @@
     antigravity: { mark: 'A', name: 'Antigravity' },
     codex: { mark: 'C', name: 'Codex' },
     zcode: { mark: 'Z', name: 'ZCode', sub: '智谱' },
+    gemini: { mark: 'G', name: 'Gemini' },
     claude: { mark: 'Cl', name: 'Claude Code' },
   };
   /** 首页上各有一列的 Agent（与服务端一致）。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
@@ -311,12 +312,13 @@
     return list;
   }
 
-  /** 这一端在协作里能扮演的角色。三端都能当派发方；Antigravity 没有命令行，只能当派发方、不能被派发。 */
+  /** 这一端在协作里能扮演的角色。四端都能当派发方；Antigravity 没有命令行，只能当派发方、不能被派发；Gemini 当派发方走本地 MCP 工具（注册状态看板不读）。 */
   function scanRole(agent) {
     const parts = [];
     if (agent.dispatch) {
       const targets = agent.dispatch.targets.map((key) => AGENT_META[key].name).join('、');
       if (!targets) parts.push('其它 Agent 的命令行都不可用，暂时没有可派发的对象');
+      else if (agent.dispatch.entry === 'mcp') parts.push(`通过本地 MCP 工具派发（注册状态看板不确认，需在「Agent 接入」里确认）：注册后可以把任务派给 ${targets} 的命令行`);
       else if (agent.dispatch.skillsInstalled) parts.push(`装有派发技能：可以把任务派给 ${targets} 的命令行`);
       else parts.push(`支持安装派发技能：装上后可以把任务派给 ${targets} 的命令行`);
     }

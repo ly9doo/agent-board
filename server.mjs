@@ -38,6 +38,9 @@ import { createMemoryConfig, UserError } from './memory-config.mjs';
 import { createUsageCollector } from './usage.mjs';
 import { createProcessInspector } from './processes.mjs';
 import { createSetupWizard } from './setup-wizard.mjs';
+import { AGENT_KEYS, AGENT_LABELS } from './agent-registry.mjs';
+import { createGeminiCollector } from './gemini-collector.mjs';
+import { createLocator } from './locate.mjs';
 
 // ---------------------------------------------------------------------------
 // 配置
@@ -81,6 +84,8 @@ const PATHS = Object.freeze({
     : process.platform === 'win32'
       ? path.join(process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming'), 'Antigravity', 'logs', 'language_server.log')
       : null,
+  // Gemini 客户端的诊断日志目录（仅 macOS）：只读其中 diagnostic*.log 的尾部，只统计事件次数与时间；它的本地数据库与设置不读
+  geminiLogDir: process.platform === 'darwin' ? path.join(HOME, 'Library', 'Caches', 'com.google.GeminiMacOS', 'Logs') : null,
 });
 const BOARD_DIR = fileURLToPath(new URL('./', import.meta.url));
 const PUBLIC_DIR = path.join(BOARD_DIR, 'public');
@@ -92,7 +97,7 @@ const LOG_DIR = process.platform === 'darwin' ? path.join(HOME, 'Library', 'Logs
 
 // ---- 代码指纹：启动后文件有改动时，前端提示重启服务 / 刷新页面 ----------------------
 const CODE_FILES = [
-  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs']],
+  ['server', ['server.mjs', 'memory-config.mjs', 'skills-installer.mjs', 'zcode-protocol-dispatch.mjs', 'usage.mjs', 'processes.mjs', 'setup-wizard.mjs', 'model-catalog.mjs', 'locate.mjs', 'agent-registry.mjs', 'native-dispatch.mjs', 'gemini-collector.mjs']],
   ['assets', ['public/index.html', 'public/app.js', 'public/style.css', 'public/config-panel.js']],
 ];
 function fingerprintOf(files) {
@@ -108,11 +113,15 @@ function codeUpdate() {
   return { serverChanged: sig.server !== START_FINGERPRINT.server, assetsChanged: sig.assets !== START_FINGERPRINT.assets, assetsSig: sig.assets };
 }
 
-const AGENT_KEYS = ['antigravity', 'codex', 'zcode'];
+/** 首页有列的 Agent 取自注册表（agent-registry.mjs）；这里只补每一列的数据根目录与只读策略说明。 */
 const AGENT_META = {
-  antigravity: { label: 'Antigravity', root: PATHS.brain, source: '~/.gemini/antigravity/brain', policy: '只读 messages/*.json、subagents/*.json、task.md 与产物文件名；transcript 增量提取每步的类型、状态、时间、工具名与 token 用量（用于实时阶段与用量看板），回复正文、思考过程、用户输入与工具参数不输出；steps 仅取修改时间；另只读 ~/Library/Logs/Antigravity/language_server.log 尾部，仅取额度用尽事件的时间戳与重置倒计时' },
-  codex: { label: 'Codex', root: PATHS.codexHome, source: '~/.codex + /tmp/codex-*.md', policy: '只读 session_index.jsonl、rollout 头部与尾部、rollout_summaries 与派发结果；rollout 另增量提取工具调用 / 输出事件、生命周期事件与 token 用量 / 限额快照（用于实时阶段与用量看板），提示词、推理、工具参数与工具输出不输出；等价于 codex-dispatch.sh list-threads' },
-  zcode: { label: 'ZCode', sub: '智谱', root: PATHS.zcodeDb, source: '~/.zcode/v2/tasks-index.sqlite + rollout', policy: 'sqlite 只读查询 tasks / task_groups；rollout 增量提取每次模型调用的状态元数据（完成原因、时间、耗时、工具名、token 用量与限额类响应头），请求头的其余字段、提示词、思考过程、回复正文与其余工具参数不输出' },
+  antigravity: { label: AGENT_LABELS.antigravity, root: PATHS.brain, source: '~/.gemini/antigravity/brain', policy: '只读 messages/*.json、subagents/*.json、task.md 与产物文件名；transcript 增量提取每步的类型、状态、时间、工具名与 token 用量（用于实时阶段与用量看板），回复正文、思考过程、用户输入与工具参数不输出；steps 仅取修改时间；另只读 ~/Library/Logs/Antigravity/language_server.log 尾部，仅取额度用尽事件的时间戳与重置倒计时' },
+  codex: { label: AGENT_LABELS.codex, root: PATHS.codexHome, source: '~/.codex + /tmp/codex-*.md', policy: '只读 session_index.jsonl、rollout 头部与尾部、rollout_summaries 与派发结果；rollout 另增量提取工具调用 / 输出事件、生命周期事件与 token 用量 / 限额快照（用于实时阶段与用量看板），提示词、推理、工具参数与工具输出不输出；等价于 codex-dispatch.sh list-threads' },
+  zcode: { label: AGENT_LABELS.zcode, sub: '智谱', root: PATHS.zcodeDb, source: '~/.zcode/v2/tasks-index.sqlite + rollout', policy: 'sqlite 只读查询 tasks / task_groups；rollout 增量提取每次模型调用的状态元数据（完成原因、时间、耗时、工具名、token 用量与限额类响应头），请求头的其余字段、提示词、思考过程、回复正文与其余工具参数不输出' },
+  gemini: {
+    label: AGENT_LABELS.gemini, root: PATHS.geminiLogDir, source: '~/Library/Caches/com.google.GeminiMacOS/Logs（仅 macOS）',
+    policy: '只读 diagnostic*.log 的尾部，仅统计额度 / 会话相关组件的事件次数、日志修改时间与最近事件时间（用于显示客户端活动）；日志正文、模型名、token 数值不输出；不读取 Gemini 的本地数据库与设置（含账号信息）。Gemini 没有可供看板解析的会话文件，这一列不显示会话卡片，也不伪造客户端会话状态',
+  },
 };
 const STARTED_AT = Date.now();
 
@@ -2011,10 +2020,11 @@ function zcodeModelUsage() {
   return zcodeModelCache.rows;
 }
 // 用量采集要分拍读完今天的日志才完整：没读完时登记簿里的今日次数与速度不全，向导据此如实说明
-let usageScanning = { antigravity: true, codex: true, zcode: true };
+let usageScanning = { antigravity: true, codex: true, zcode: true, gemini: false };
+const locator = createLocator({ home: HOME });
 const setupWizard = createSetupWizard({
   home: HOME, paths: PATHS, memoryConfig, usage, zcodeModels: zcodeModelUsage, scanning: () => usageScanning,
-  readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(),
+  readGuard: assertSafeToRead, dispatchModels: () => memoryConfig.dispatchModels(), dispatchPlan: () => memoryConfig.dispatchPlan(), locator,
 });
 // 分工路由镜像里带上四步实际分工（含默认推荐），主 Agent 开始任务前据此决定自己做还是派发：启动后等用量登记簿读完再写第一次，
 // 之后定时刷新（默认推荐会随日志变化）。写不进去（技能目录含符号链接等）不影响看板。
@@ -2038,7 +2048,14 @@ function memoryConfigPayload(projects) {
   return { ...config, wizard, wizardError };
 }
 
-const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity };
+// Gemini 客户端活动：只读诊断日志尾部的事件计数，不产生会话卡片（gemini-collector.mjs）；与 Antigravity 各自独立统计
+const geminiCollector = createGeminiCollector({ home: HOME, locator, readRange, statSafe, readdirSafe, readGuard: assertSafeToRead });
+function collectGemini() {
+  const result = geminiCollector.collect();
+  return finishAgent('gemini', result.items, { total: result.total, client: result.client, note: result.note });
+}
+
+const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity, gemini: collectGemini };
 const lastGood = new Map();
 const health = new Map();
 
