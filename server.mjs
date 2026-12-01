@@ -2081,7 +2081,8 @@ async function spawnUpdateRunner(archive, target) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   const logFd = fs.openSync(path.join(LOG_DIR, 'updater.log'), 'a');
   try {
-    const child = spawn(process.execPath, [stagedRunner, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid)], {
+    // --node / --port：更新完重启时沿用当前服务的 Node 和端口（否则会听 PATH 上的 node 和默认端口）
+    const child = spawn(process.execPath, [stagedRunner, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid), '--node', process.execPath, '--port', String(PORT)], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
       cwd: path.dirname(archive),

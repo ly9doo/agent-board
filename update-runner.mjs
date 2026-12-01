@@ -15,7 +15,11 @@ const archive = path.resolve(arg('--archive'));
 const target = path.resolve(arg('--target'));
 const platform = arg('--platform');
 const parentPid = Number(arg('--pid'));
+// 运行中的服务所用的 Node 与监听的端口（都可省略）：重启时沿用它，而不是听 PATH 上的 node 和默认端口
+const nodeBinary = arg('--node');
+const listenPort = arg('--port');
 if (!archive || !target || !['darwin', 'win32'].includes(platform) || !Number.isInteger(parentPid)) process.exit(2);
+if (listenPort && !/^\d{1,5}$/.test(listenPort)) process.exit(2);
 
 function log(message) { process.stderr.write(`[agent-board-updater] ${message}\n`); }
 function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
@@ -64,6 +68,11 @@ async function replaceAndLaunch(extracted) {
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
+  if (platform === 'win32') {
+    // 便携目录就是用户的安装目录，里面可能有用户自己放的文件（例如指定 Node 的启动器）：新包里没有的同名文件原样带过去，目录不带
+    const kept = (await fsp.readdir(target, { withFileTypes: true })).filter((entry) => entry.isFile() && !fs.existsSync(path.join(extracted, entry.name)));
+    for (const entry of kept) await fsp.copyFile(path.join(target, entry.name), path.join(extracted, entry.name));
+  }
   const backup = `${target}.old-${Date.now()}`;
   await fsp.rename(target, backup);
   try {
@@ -76,7 +85,11 @@ async function replaceAndLaunch(extracted) {
     spawn('/usr/bin/open', [target], { detached: true, stdio: 'ignore' }).unref();
   } else {
     const launcher = path.join(target, 'desktop', 'windows', 'AgentBoard.cmd');
-    spawn('cmd.exe', ['/d', '/c', 'start', '', launcher], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    // 沿用上一版服务的 Node 和端口：启动脚本认 AGENT_BOARD_NODE / AGENT_BOARD_PORT（与 start.sh 同一约定）
+    const env = { ...process.env };
+    if (nodeBinary) env.AGENT_BOARD_NODE = nodeBinary;
+    if (listenPort) env.AGENT_BOARD_PORT = listenPort;
+    spawn('cmd.exe', ['/d', '/c', 'start', '', launcher], { detached: true, stdio: 'ignore', windowsHide: true, env }).unref();
   }
   await fsp.rm(backup, { recursive: true, force: true }).catch(() => {});
 }
