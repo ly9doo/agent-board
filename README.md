@@ -302,7 +302,7 @@ node server.mjs
 | `AGENT_BOARD_ZCODE_LIMIT` / `AGENT_BOARD_CODEX_LIMIT` / `AGENT_BOARD_ANTIGRAVITY_LIMIT` | `10 / 8 / 8` | 每栏最多展示的卡片数（统计数字仍按全部记录计算） |
 | `AGENT_BOARD_GITHUB_TOKEN` / `GH_TOKEN` | 未设置 | 私有 GitHub 仓库更新检查与下载使用的令牌；也可以改用已登录的 `gh auth login`，令牌不会输出 |
 | `AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS` | `300000` | 被派发的 ZCode CLI 启动后多久之内算「刚启动」（显示为运行中）；超过后仍没有模型调用记录的改判为空闲（10000–1800000，毫秒） |
-| `AGENT_BOARD_NODE` | 未设置 | 运行 ZCode 命令行要用的 Node（`start.sh`、环境扫描与派发技能包共用）。不设置时依次找 `~/.local/bin/node`、`PATH` 上的 `node`（Windows 上没有扩展名的文件执行不了，只找 `PATH` 上的 `node.exe` / `.cmd` / `.bat`） |
+| `AGENT_BOARD_NODE` | 未设置 | 运行 ZCode 命令行要用的 Node（`start.sh`、环境扫描与派发技能包共用）。不设置时依次找 `~/.local/bin/node`、`PATH` 上的 `node`（Windows 上没有扩展名的文件执行不了，只找 `PATH` 上的 `node.exe` / `.cmd` / `.bat`）。Windows 上自带的启动脚本 `desktop/windows/start-windows.ps1` 也认它（端口同理认 `AGENT_BOARD_PORT`），更新器重启时会把当前服务用的 Node 和端口按这两个变量传下去；ZCode 的 PowerShell 派发脚本依次找：这个变量 → 安装技能包时看板自己所用的 Node → ZCode 桌面版自带的运行时 → `PATH` 上的 `node` |
 | `CODEX_BIN` | 未设置 | Codex 命令行（环境扫描与派发技能包使用）。不设置时 macOS 先找 ChatGPT.app 内置的那份，再找 `PATH` 上的 `codex`；Windows 先找 `PATH` 上的 `codex`（`.exe` / `.cmd` / `.bat`），再找 npm 全局目录（`%APPDATA%\npm`）与 WinGet 的 Links 目录（`%LOCALAPPDATA%\Microsoft\WinGet\Links`）。Codex 桌面版（商店应用）自带的引擎不是独立安装的命令行，不在自动查找范围内，需要时用这个变量指定 |
 | `AGENT_BOARD_ZCODE_APP` | 未设置 | ZCode 桌面应用的位置。macOS 指 `ZCode.app`（命令行入口在它的 `Contents/Resources/glm/zcode.cjs`），不设置时在 `/Applications`、`~/Applications` 下找；Windows 指安装根目录（含 `resources\` 的那一层，入口在 `resources\glm\zcode.cjs`），不设置时在 `%LOCALAPPDATA%\Programs\ZCode`、`%ProgramFiles%\ZCode` 下找 |
 | `AGENT_BOARD_LAUNCHD_LABEL` | `com.local.agent-board` | 仅 `start.sh` 使用：LaunchAgent 的服务名与 plist 文件名（沙箱测试时用来区分，平时不用改） |
@@ -322,7 +322,7 @@ node server.mjs
 | `GET /api/memory-config` | **只读检测**：记忆目录状态、各端接入状态、最近项目（取自 ZCode 设置与任务索引）及各自指令文件的状态、将要写入的约定内容预览、环境扫描与模型分工建议（`wizard`），以及本次进程的写入令牌 `nonce`；另带已保存的首页展示（`hiddenAgents`，值不合法、已回退到全部展示时带说明 `hiddenAgentsError`）。可用重复的 `project=<路径>` 参数追加要检测的项目 |
 | `POST /api/memory-config/apply` | 应用配置，JSON 请求体 `{"nonce":"…","action":"…"}`。`action` 取值：`set-memory-dir`（另带 `dir`）、`init-memory`、`set-primary-agent`（另带 `agent`：`antigravity` / `codex` / `zcode`）、`set-dispatch-models`（旧版按 Agent 勾选的派发偏好，另带 `models`：`{ "antigravity": ["模型名", …], "codex": […], "zcode": […] }`，整份替换；每个清单最多 12 个，第一个是默认模型）、`set-dispatch-plan`（另带 `plan`：`{ "implement": { "agent": "codex", "model": "gpt-6.1-sol", "effort": "high" }, "debug": …, "review": … }`，整份替换已保存的分工配置；任务只认 `implement` / `debug` / `review` 与 `orchestrate`（理解需求与统筹：`agent` 记保存时的主 Agent，只有模型与推理强度有意义；换了主 Agent 后这一项不再适用、按默认推荐显示），未知任务 / Agent、不合法的模型名或推理强度都会被拒绝；`model` / `effort` 为空串表示不指定、沿用该端默认，空对象等于全部恢复默认推荐；保存后同时镜像到插件根的 `dispatch-plan.json`）、`write-global`（另带 `target`：`antigravity` / `codex` / `zcode` / `claude`）、`set-hidden-agents`（首页展示：另带 `agents`，取值为首页**不展示**的 Agent 名数组，只能是 `antigravity` / `codex` / `zcode` 的子集，整份替换，存在看板 `config.json` 的 `hiddenAgents`；全部隐藏、出现别的名字或不是数组都会被拒绝）、`write-projects`（另带 `projects` 路径数组与 `files`，取值为 `agents` 即 `AGENTS.md`、`claude` 即 `CLAUDE.md`）、`install-skills`（另带 `items` 技能包 id 数组与 `overwrite`）。返回每个文件的结果 |
 | `POST /api/restart` | 平滑重启，JSON 请求体 `{"nonce":"…"}`；返回 202 与运行方式 |
-| `POST /api/update/apply` | 下载并安装最新平台包，JSON 请求体 `{"nonce":"…","tag":"v…"}`；成功返回 202，随后自动替换并重启 |
+| `POST /api/update/apply` | 下载并安装最新平台包，JSON 请求体 `{"nonce":"…","tag":"v…"}`；成功返回 202，随后自动替换并重启。Windows 上替换便携目录时保留 `config.json` 和目录里新包没有的文件（例如自己放的启动器；目录不带），并沿用当前服务的 Node 和端口重启 |
 | `node server.mjs --dump` | 不启动服务，只打印一次快照 JSON（调试用） |
 | `node --test test/` | 模块自测（在临时主目录里运行，不触碰真实的 `~/.codex`、`~/.gemini`、`~/.claude`、`~/.ai-memory`） |
 
@@ -357,11 +357,12 @@ node server.mjs
   - Antigravity 日志里不带推理强度字段，面板上的强度取自模型名后缀（`-high`、`-medium` 等），并标注「取自模型名」；日志格式变了会取不到，届时只显示次数。
   - 可用模型的速度只在日志里带耗时时才有；没有任何速度数据时，分工按用得多不多排序。
   - 应用包查找：macOS 在 `/Applications`、`~/Applications` 下找应用包，Windows 在 `%LOCALAPPDATA%\Programs`、`%ProgramFiles%` 下找安装目录（ZCode 与 Antigravity 的内置模型清单也从安装目录里读）；「桌面应用」一栏只对 macOS 检测，Windows / Linux 显示「此系统不检测」。Linux 上派发技能包生成的是 bash 脚本，还没有验证过。
-  - **Windows 上的派发用 PowerShell 脚本**：技能包里带 bash（macOS / Linux）与 PowerShell（`codex-dispatch.ps1` / `zcode-dispatch.ps1`，仅 Windows 安装）两版派发脚本，子命令、参数与取值优先级相同，都不依赖 python3。Windows 版只用假的 `codex` / `node` 桩做过测试，**真实的 Antigravity → Codex / ZCode 派发还没有在 Windows 上跑过**。与 bash 版的几点差异：
+  - **Windows 上的派发用 PowerShell 脚本**：技能包里带 bash（macOS / Linux）与 PowerShell（`codex-dispatch.ps1` / `zcode-dispatch.ps1`，仅 Windows 安装）两版派发脚本，子命令、参数与取值优先级相同，都不依赖 python3。两个 PowerShell 派发脚本已经在真实环境里跑过（真实的 Codex CLI、真实的 ZCode 无头会话，含按分工路由指定模型的 `--task`），但**由 Antigravity 自己发起的派发还没有在 Windows 上跑过**。与 bash 版的几点差异：
     - 经 `powershell -NoProfile -ExecutionPolicy Bypass -File` 调用时不要传单独的 `-`（宿主不接受这个参数），省略提示词即从标准输入读取；提示词含中文时建议作为参数传入——Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码。
     - ZCode 派发不建软链接（Windows 上要管理员权限）：`zcode.cjs` 按入口文件的真实路径找不到内置提供方模板，脚本改为启动前设置 `ZCODE_BUILTIN_PROVIDER_CONFIG_FILE` 指向安装目录内置的模板；用户自己的提供方配置仍由 ZCode 自己读取，脚本不读也不传。
     - Codex 派发时任务说明（连同前言）不作为命令行参数，而是按 UTF-8 写进 Codex 的标准输入让它自己读。`CODEX_BIN` 是 npm 装出来的 `codex.cmd` 这类 `.cmd` / `.bat` 包装时，参数要经过 `cmd.exe` 重新解析：参数里的换行会被截断（多行的任务说明只剩下第一行）、`%变量%` 会被展开，而且命令行有约 32K 字符的上限；标准输入没有这些问题。
     - ZCode 的提示词只能经参数传给 `zcode.cjs`：Windows 命令行有约 32K 字符的上限，超过时脚本直接报错；`AGENT_BOARD_NODE` 指向 `.cmd` / `.bat` 包装的 Node（例如 ZCode 自己的 node-fallback）而任务说明又有多行时，同样会被 `cmd.exe` 在换行处截断，脚本直接报错而不是让任务悄悄丢掉——这时请把 `AGENT_BOARD_NODE` 指向 `node.exe`。
+    - ZCode 派发是在主 Agent 自己的 shell 里执行的，看不到看板进程的 PATH，而 `zcode.cjs` 要 Node 22.13 以上：所以 PowerShell 版依次找 `AGENT_BOARD_NODE` 指定的 → 安装技能包时看板自己所用的那份 Node（路径由看板写进脚本）→ ZCode 桌面版自带的运行时（`ZCode.exe` 以 `ELECTRON_RUN_AS_NODE` 方式运行，就是桌面版自己跑 `zcode.cjs` 的方式）→ `PATH` 上的 `node`。找到的 Node 太旧或启动不了时脚本直接报错并说明怎么办，不会等到 `zcode.cjs` 启动后报一句看不懂的错。bash 版不变，仍是 `AGENT_BOARD_NODE` → `~/.local/bin/node` → `PATH`。
     - Antigravity 在 Windows 上用 PowerShell 执行命令（依据是其程序文件里只有 `powershell.exe` / `pwsh.exe` / `COMSPEC` 的字符串、没有 bash；没有在真实派发中验证）。
     - 派发技能在 Windows 上能否被 Antigravity 读到插件目录 `~/.gemini/config/plugins`：这个目录是 Antigravity 自己在首次运行时创建的，与 macOS 相同，但没有验证它是否加载了其中的技能。
   - 三端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从 `~/.agents/skills/` 读取。共享记忆规则与同步技能只有 Antigravity 的版本，Codex 与 ZCode 靠各自的全局指令文件遵循共享记忆。Antigravity 没有命令行，只能当派发方。派发只允许一层（见「防循环派发」）。
