@@ -4,8 +4,10 @@
  * 反复核对：
  *  1. 只读：查询前后库文件的摘要不变、行数不变（看板不往索引里补行来「制造」可见）；
  *  2. 只读结构列：标题 / 正文 / meta_json 里放的标记文字不会出现在任何输出里；
- *  3. 按桌面端自己的过滤规则判断：本机 host、未标记缺失、来源在列表范围内、不隐藏、工作区一致（ZCode：未归档 / 未删除）；
- *  4. 库不存在 / 打不开 / 结构不对 / 没有 node:sqlite / ID 不合法 → unknown，不猜，SQLite 报错原文不外传；
+ *  3. 按桌面端自己的过滤规则判断：本机 host、未标记缺失、来源在列表范围内、不隐藏（chatgpt_hidden / ambient_suggestions /
+ *     pull_request_fix_automation 闭集）、工作区一致；Codex 还要到 ~/.codex/state_5.sqlite 的 threads 里核对同一 ID 未归档、不是子线程
+ *     （ZCode：未归档 / 未删除）；SQL 在库里就按本次 ID + 本机 host + 字面工作区限定，不取任意一行下结论；
+ *  4. 库不存在 / 打不开 / 结构不对 / 没有 node:sqlite / ID 不合法、状态库缺行或结构不支持 → unknown，不猜，SQLite 报错原文不外传；
  *  5. WAL 感知：别的连接写在 WAL 里还没合并进主文件时也读得到（不用 immutable）；confirm 的轮询有界、可被中止。
  */
 import { after, test } from 'node:test';
@@ -63,22 +65,48 @@ function makeCodexDb(file, rows, { withHosts = true, dropColumn = null } = {}) {
   return file;
 }
 
+/** Codex 的线程状态库（~/.codex/state_5.sqlite 的 threads，结构按 2026-12-01 只读 PRAGMA 核实的）：只建用到的结构列，标题列放标记证明不会被读。 */
+function codexStateRow(threadId, overrides = {}) {
+  return { id: threadId, cwd: WS, source: 'vscode', archived: 0, thread_source: 'user', history_mode: 'legacy', attached_thread_parent_id: null, title: MARKER, ...overrides };
+}
+function makeCodexStateDb(file, rows, { dropColumn = null } = {}) {
+  fresh(file);
+  const db = new DatabaseSync(file);
+  const columns = Object.keys(codexStateRow('x')).filter((name) => name !== dropColumn);
+  const types = { id: 'TEXT PRIMARY KEY', cwd: 'TEXT NOT NULL', source: 'TEXT NOT NULL', archived: 'INTEGER NOT NULL DEFAULT 0', thread_source: 'TEXT', history_mode: "TEXT NOT NULL DEFAULT 'legacy'", attached_thread_parent_id: 'TEXT', title: "TEXT NOT NULL DEFAULT ''" };
+  db.exec(`CREATE TABLE threads (${columns.map((name) => `${name} ${types[name]}`).join(', ')})`);
+  const insert = db.prepare(`INSERT INTO threads (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+  for (const row of rows) insert.run(...columns.map((name) => row[name] ?? null));
+  db.close();
+  return file;
+}
+
 const CODEX_FILE = path.join(HOME, '.codex', 'sqlite', 'codex.db');
+const STATE_FILE = path.join(HOME, '.codex', 'state_5.sqlite');
 const GOOD = '11111111-1111-4111-8111-111111111111';
+/** [目录表里的行, 期望 state, 期望 reason, 状态库里同一 ID 的行覆盖] */
 const VARIANTS = {
   'local / vscode / 未标记缺失 → confirmed': [codexRow(GOOD), 'confirmed', 'listed'],
   '来源是 cli 也算': [codexRow(GOOD, { source_kind: 'cli' }), 'confirmed', 'listed'],
   'thread_source 为空也算': [codexRow(GOOD, { thread_source: null }), 'confirmed', 'listed'],
-  '不在本机 host（远程）': [codexRow(GOOD, { host_id: 'ssh:box' }), 'absent', 'not_local_host'],
-  'hosts 表里没有这个 host': [codexRow(GOOD, { host_id: 'ghost' }), 'absent', 'not_local_host'],
+  '不在本机 host（远程）': [codexRow(GOOD, { host_id: 'ssh:box' }), 'absent', 'not_indexed'],
+  'hosts 表里没有这个 host': [codexRow(GOOD, { host_id: 'ghost' }), 'absent', 'not_indexed'],
   '被标记为可能已缺失': [codexRow(GOOD, { missing_candidate: 1 }), 'absent', 'marked_missing'],
   '来源是 exec（桌面端列表不列）': [codexRow(GOOD, { source_kind: 'exec' }), 'absent', 'source_not_listed'],
   '来源是 appServer（桌面端默认列表不列）': [codexRow(GOOD, { source_kind: 'appServer' }), 'absent', 'source_not_listed'],
   '来源是 chatgpt': [codexRow(GOOD, { source_kind: 'chatgpt' }), 'absent', 'source_not_listed'],
   '被标为隐藏': [codexRow(GOOD, { thread_source: 'chatgpt_hidden' }), 'absent', 'hidden_source'],
+  '后台建议来源（ambient_suggestions）不进列表': [codexRow(GOOD, { thread_source: 'ambient_suggestions' }), 'absent', 'hidden_source'],
+  '自动修复来源（pull_request_fix_automation）不进列表': [codexRow(GOOD, { thread_source: 'pull_request_fix_automation' }), 'absent', 'hidden_source'],
   '工作区不一致': [codexRow(GOOD, { cwd: path.join(HOME, 'other-ws') }), 'absent', 'workspace_mismatch'],
   '工作区字段为空': [codexRow(GOOD, { cwd: null }), 'absent', 'workspace_mismatch'],
+  '状态库里已归档': [codexRow(GOOD), 'absent', 'archived', { archived: 1 }],
+  '状态库里是子线程（有父线程）': [codexRow(GOOD), 'absent', 'parent_thread', { attached_thread_parent_id: '22222222-2222-4222-8222-222222222222' }],
+  '状态库里父线程字段是空串（不当作没有父线程）': [codexRow(GOOD), 'absent', 'parent_thread', { attached_thread_parent_id: '' }],
+  '状态库里的来源是后台建议（目录表没标）': [codexRow(GOOD), 'absent', 'hidden_source', { thread_source: 'ambient_suggestions' }],
+  '状态库里的工作区不一致': [codexRow(GOOD), 'absent', 'workspace_mismatch', { cwd: path.join(HOME, 'other-ws') }],
 };
+const removeCodexState = () => { for (const suffix of ['', '-wal', '-shm']) fs.rmSync(STATE_FILE + suffix, { force: true }); };
 
 test('Codex 桌面索引：来源标识与核心的 DESKTOP_SOURCES 一致，reason 都在闭集里', () => {
   const index = createCodexDesktopIndex({ home: HOME });
@@ -88,26 +116,28 @@ test('Codex 桌面索引：来源标识与核心的 DESKTOP_SOURCES 一致，rea
   assert.equal(desktopSourceFor('zcode'), ZCODE_DESKTOP_SOURCE);
   assert.equal(index.kind, 'thread');
   assert.equal(index.file, '~/.codex/sqlite/codex.db');
-  for (const reason of ['listed', 'not_indexed', 'not_local_host', 'marked_missing', 'source_not_listed', 'hidden_source', 'workspace_mismatch', 'archived', 'deleted', 'cli_deleted', 'sqlite_unavailable', 'desktop_index_unavailable', 'schema_unsupported', 'database_unreadable', 'invalid_id', 'cancelled']) assert.ok(LOOKUP_REASONS.includes(reason), reason);
+  for (const reason of ['listed', 'not_indexed', 'not_local_host', 'marked_missing', 'source_not_listed', 'hidden_source', 'workspace_mismatch', 'archived', 'parent_thread', 'deleted', 'cli_deleted', 'sqlite_unavailable', 'desktop_index_unavailable', 'schema_unsupported', 'database_unreadable', 'state_unavailable', 'state_missing', 'invalid_id', 'cancelled']) assert.ok(LOOKUP_REASONS.includes(reason), reason);
+  assert.equal(LOOKUP_REASONS.length, new Set(LOOKUP_REASONS).size, 'reason 不重复');
 });
 
-test('Codex 桌面索引：按桌面端自己的过滤规则逐条判断，只读结构列，库文件不变', { skip: SKIP_DB }, async () => {
-  const rows = Object.values(VARIANTS).map(([row], i) => codexRow(`${i}0000000-0000-4000-8000-000000000000`, { ...row, thread_id: `${i}0000000-0000-4000-8000-000000000000` }));
+test('Codex 桌面索引：按桌面端自己的过滤规则逐条判断（目录表 + 状态库），只读结构列，库文件不变', { skip: SKIP_DB }, async () => {
+  const idOf = (i) => `${i}0000000-0000-4000-8000-000000000000`;
+  const rows = Object.values(VARIANTS).map(([row], i) => codexRow(idOf(i), { ...row, thread_id: idOf(i) }));
   makeCodexDb(CODEX_FILE, rows);
-  const before = sha(CODEX_FILE);
+  makeCodexStateDb(STATE_FILE, Object.values(VARIANTS).map(([, , , stateRow = {}], i) => codexStateRow(idOf(i), stateRow)));
+  const before = [sha(CODEX_FILE), sha(STATE_FILE)];
   const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
   assert.deepEqual(await index.available(), { supported: true, reason: CODEX_DESKTOP_SOURCE });
   const outputs = [];
   for (const [i, [name, [, state, reason]]] of Object.entries(VARIANTS).entries()) {
-    const id = `${i}0000000-0000-4000-8000-000000000000`;
-    const found = await index.lookup(id, { workspace: WS });
+    const found = await index.lookup(idOf(i), { workspace: WS });
     assert.deepEqual({ state: found.state, reason: found.reason, source: found.source }, { state, reason, source: CODEX_DESKTOP_SOURCE }, name);
     assert.equal(typeof found.detail, 'string');
     outputs.push(JSON.stringify(found));
   }
   const missing = await index.lookup('99999999-9999-4999-8999-999999999999', { workspace: WS });
   assert.deepEqual([missing.state, missing.reason], ['absent', 'not_indexed']);
-  assert.equal(sha(CODEX_FILE), before, '查询前后库文件摘要必须一致（只读）');
+  assert.deepEqual([sha(CODEX_FILE), sha(STATE_FILE)], before, '查询前后两份库文件的摘要必须一致（只读）');
   assert.ok(!outputs.join('\n').includes(MARKER), '正文型字段的内容不能出现在查询结果里');
   // 不给工作区：只看在不在（工作区不一致的那一条也算收录）
   const anywhere = await index.lookup('10000000-0000-4000-8000-000000000000', {});
@@ -116,6 +146,7 @@ test('Codex 桌面索引：按桌面端自己的过滤规则逐条判断，只�
 
 test('Codex 桌面索引：工作区比较按解析后的路径与真实路径（尾斜杠、符号链接），不是字符串相等', { skip: SKIP_DB }, async () => {
   makeCodexDb(CODEX_FILE, [codexRow(GOOD)]);
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD)]);
   const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
   assert.equal((await index.lookup(GOOD, { workspace: `${WS}/` })).state, 'confirmed');
   assert.equal((await index.lookup(GOOD, { workspace: path.join(HOME, 'ws', '..', 'ws') })).state, 'confirmed');
@@ -130,6 +161,7 @@ test('Codex 桌面索引：工作区比较按解析后的路径与真实路径�
 
 test('Codex 桌面索引：参数化精确查询——像 SQL 的 ID 不会被当成语句，也确认不了别的行', { skip: SKIP_DB }, async () => {
   makeCodexDb(CODEX_FILE, [codexRow(GOOD)]);
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD)]);
   const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
   for (const id of ["x' OR '1'='1", `${GOOD}' --`, 'a b', `${GOOD}\n`, '']) {
     const found = await index.lookup(id, { workspace: WS });
@@ -155,9 +187,37 @@ test('Codex 桌面索引：库不存在 / 没有 node:sqlite / 库打不开 / �
   assert.equal((await noModule.available()).reason, 'sqlite_unavailable');
   assert.equal((await noModule.lookup(GOOD, { workspace: WS })).reason, 'sqlite_unavailable');
 
+  // 目录表在、状态库不存在：能力结论与查询都是 unknown，不拿「刚建的线程不会被归档」当证据
+  const catalogOnlyHome = path.join(HOME, 'catalog-only-home');
+  makeCodexDb(path.join(catalogOnlyHome, '.codex', 'sqlite', 'codex.db'), [codexRow(GOOD)]);
+  const catalogOnly = createCodexDesktopIndex({ home: catalogOnlyHome, pollAttempts: 1 });
+  const catalogOnlyAvailable = await catalogOnly.available();
+  assert.deepEqual([catalogOnlyAvailable.supported, catalogOnlyAvailable.reason, catalogOnlyAvailable.nextStep], [false, 'state_unavailable', '先打开 Codex 桌面端（让它建立线程状态库）后重试；或明确改用看板可见模式']);
+  assert.match(catalogOnlyAvailable.detail, /Codex：.*线程状态库不存在/);
+  assert.deepEqual([catalogOnlyAvailable.detail, catalogOnlyAvailable.nextStep].join(' '), catalogOnlyAvailable.detail + ' ' + catalogOnlyAvailable.nextStep);
+  assert.deepEqual([await catalogOnly.lookup(GOOD, { workspace: WS })].map((r) => [r.state, r.reason]), [['unknown', 'state_unavailable']]);
+  // 状态库在、结构不支持（缺 attached_thread_parent_id 列）：unknown，不猜
+  makeCodexStateDb(path.join(catalogOnlyHome, '.codex', 'state_5.sqlite'), [codexStateRow(GOOD)], { dropColumn: 'attached_thread_parent_id' });
+  const oldState = createCodexDesktopIndex({ home: catalogOnlyHome, pollAttempts: 1 });
+  assert.deepEqual([(await oldState.available()).reason, (await oldState.lookup(GOOD, { workspace: WS })).reason], ['schema_unsupported', 'schema_unsupported']);
+  // 状态库在、结构对、但没有这个 ID 的行：unknown（说不清它有没有归档、是不是子线程）
+  makeCodexStateDb(path.join(catalogOnlyHome, '.codex', 'state_5.sqlite'), [codexStateRow('33333333-3333-4333-8333-333333333333')]);
+  const stateMissing = createCodexDesktopIndex({ home: catalogOnlyHome, pollAttempts: 1 });
+  assert.deepEqual([(await stateMissing.available()).supported, (await stateMissing.lookup(GOOD, { workspace: WS })).reason], [true, 'state_missing']);
+  // 状态库坏了：unknown，报错原文不外传
+  fs.writeFileSync(path.join(catalogOnlyHome, '.codex', 'state_5.sqlite'), `this is not a database ${MARKER} SQLITE_STATE_SECRET`);
+  const corruptState = await createCodexDesktopIndex({ home: catalogOnlyHome, pollAttempts: 1 }).lookup(GOOD, { workspace: WS });
+  assert.deepEqual([corruptState.state, corruptState.reason], ['unknown', 'database_unreadable']);
+  assert.ok(!JSON.stringify(corruptState).includes('SQLITE_STATE_SECRET'));
+  // 目录表里没有这一条：不看状态库也足够下 absent 的结论
+  makeCodexStateDb(path.join(catalogOnlyHome, '.codex', 'state_5.sqlite'), []);
+  makeCodexDb(path.join(catalogOnlyHome, '.codex', 'sqlite', 'codex.db'), []);
+  assert.deepEqual([(await createCodexDesktopIndex({ home: catalogOnlyHome, pollAttempts: 1 }).lookup(GOOD, { workspace: WS })).reason], ['not_indexed']);
+
   // 库「打不开」：一个不是 SQLite 的文件，里面埋一段像报错的文字
   const corruptHome = path.join(HOME, 'corrupt-home');
   makeCodexDb(path.join(corruptHome, '.codex', 'sqlite', 'codex.db'), [codexRow(GOOD)]);
+  makeCodexStateDb(path.join(corruptHome, '.codex', 'state_5.sqlite'), [codexStateRow(GOOD)]);
   fs.writeFileSync(path.join(corruptHome, '.codex', 'sqlite', 'codex.db'), `this is not a database ${MARKER} SQLITE_SECRET_ERROR_TEXT`);
   const corrupt = createCodexDesktopIndex({ home: corruptHome, pollAttempts: 1 });
   const corruptAvailable = await corrupt.available();
@@ -171,6 +231,7 @@ test('Codex 桌面索引：库不存在 / 没有 node:sqlite / 库打不开 / �
   // 结构不对：缺了 missing_candidate 列（这一端升级了表）
   const oldHome = path.join(HOME, 'old-home');
   makeCodexDb(path.join(oldHome, '.codex', 'sqlite', 'codex.db'), [codexRow(GOOD)], { dropColumn: 'missing_candidate' });
+  makeCodexStateDb(path.join(oldHome, '.codex', 'state_5.sqlite'), [codexStateRow(GOOD)]);
   const old = createCodexDesktopIndex({ home: oldHome, pollAttempts: 1 });
   const oldAvailable = await old.available();
   assert.equal(oldAvailable.supported, false);
@@ -192,6 +253,7 @@ test('Codex 桌面索引：能力结论里的 detail / nextStep 只是闭集里�
 
 test('Codex 桌面索引：WAL 感知——别的连接写在 WAL 里还没合并进主文件，也读得到（不用 immutable）', { skip: SKIP_DB }, async () => {
   makeCodexDb(CODEX_FILE, []);
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD)]);
   const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
   assert.equal((await index.lookup(GOOD, { workspace: WS })).state, 'absent');
   // 写连接保持打开：新行留在 WAL 里，主文件还没有它
@@ -209,6 +271,7 @@ test('Codex 桌面索引：WAL 感知——别的连接写在 WAL 里还没合�
 
 test('Codex 桌面索引：confirm 有界轮询——没收录就查到次数用完为止，中途收录立刻返回，被中止如实说', { skip: SKIP_DB }, async () => {
   makeCodexDb(CODEX_FILE, []);
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD), codexStateRow('22222222-2222-4222-8222-222222222222')]);
   const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 4, pollIntervalMs: 5 });
   let found = await index.confirm(GOOD, { workspace: WS });
   assert.deepEqual([found.state, found.reason], ['absent', 'not_indexed']);
@@ -317,4 +380,84 @@ test('ZCode 桌面索引：库不存在 / 结构不对 / 没有 node:sqlite → 
   const corrupt = await createZcodeDesktopIndex({ home: HOME, pollAttempts: 1 }).lookup(SESS, { workspace: WS });
   assert.deepEqual([corrupt.state, corrupt.reason], ['unknown', 'database_unreadable']);
   assert.ok(!JSON.stringify(corrupt).includes(MARKER));
+});
+
+/** 记录 SQL 与绑定参数的假连接：只验证「查什么」，不碰真实库。PRAGMA 按表名回报核实过的列。 */
+function recordingSqlite(rowsByFile) {
+  const calls = [];
+  class FakeDB {
+    constructor(file, opts) { if (opts.readOnly !== true) throw new Error('not read only'); this.file = file; }
+    close() {}
+    prepare(sql) {
+      return { all: (...args) => {
+        calls.push({ file: this.file, sql, args });
+        if (sql.startsWith('PRAGMA')) {
+          const names = sql.includes('catalog_hosts') ? ['host_id', 'host_kind'] : sql.includes('threads') ? ['id', 'cwd', 'archived', 'thread_source', 'attached_thread_parent_id'] : sql.includes('local_thread_catalog') ? ['host_id', 'thread_id', 'cwd', 'source_kind', 'missing_candidate', 'thread_source'] : Object.keys(zcodeRow('x'));
+          return names.map((name) => ({ name }));
+        }
+        return rowsByFile(this.file, sql, args);
+      } };
+    }
+  }
+  FakeDB.calls = calls;
+  return FakeDB;
+}
+
+test('Codex 桌面索引：SQL 里就按本次 ID + 本机 host + 字面工作区限定，同 ID 的远端行遮不住本机行，不取任意一行下结论', { skip: SKIP_DB }, async () => {
+  // 远端行先插入：旧的「取 rows[0]」会先拿到它
+  makeCodexDb(CODEX_FILE, [codexRow(GOOD, { host_id: 'ssh:box', cwd: path.join(HOME, 'other-ws') }), codexRow(GOOD)]);
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD)]);
+  const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
+  const found = await index.lookup(GOOD, { workspace: WS });
+  assert.deepEqual([found.state, found.reason], ['confirmed', 'listed']);
+  // 只有远端行：按没收录处理（本机列表里没有它），不会被远端行确认
+  makeCodexDb(CODEX_FILE, [codexRow(GOOD, { host_id: 'ssh:box' })]);
+  assert.deepEqual([(await index.lookup(GOOD, { workspace: WS })).reason], ['not_indexed']);
+
+  const FakeDB = recordingSqlite((file, sql) => (sql.includes('local_thread_catalog') ? [{ host_id: 'local', host_kind: 'local', source_kind: 'vscode', thread_source: 'user', missing_candidate: 0, cwd: WS }] : [{ id: GOOD, cwd: WS, archived: 0, thread_source: 'user', attached_thread_parent_id: null }]));
+  const scoped = createCodexDesktopIndex({ home: HOME, loadSqlite: async () => FakeDB, pollAttempts: 1 });
+  assert.equal((await scoped.lookup(GOOD, { workspace: WS })).state, 'confirmed');
+  const catalog = FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA') && call.sql.includes('local_thread_catalog'));
+  assert.equal(catalog.length, 1, '字面工作区查到了就不再放宽查询');
+  assert.match(catalog[0].sql, /WHERE c\.thread_id = \? AND c\.host_id = 'local' AND c\.cwd = \?/);
+  assert.deepEqual(catalog[0].args, [GOOD, WS], 'ID 与工作区都是绑定参数，不拼进 SQL');
+  assert.ok(!/display_title|title|preview|first_user_message/.test(FakeDB.calls.map((call) => call.sql).join('\n')), '只查结构列');
+  const stateCalls = FakeDB.calls.filter((call) => call.file === STATE_FILE && !call.sql.startsWith('PRAGMA'));
+  assert.deepEqual(stateCalls.map((call) => [call.sql, call.args]), [['SELECT id, cwd, archived, thread_source, attached_thread_parent_id FROM threads WHERE id = ?', [GOOD]]]);
+});
+
+test('Codex 桌面索引：字面工作区查不到时只放宽到这一条 ID 的本机行，按真实路径比较（尾斜杠 / 符号链接），不读别的会话', { skip: SKIP_DB }, async () => {
+  const FakeDB = recordingSqlite((file, sql, args) => {
+    if (sql.includes('local_thread_catalog')) return args.length === 2 ? [] : [{ host_id: 'local', host_kind: 'local', source_kind: 'vscode', thread_source: 'user', missing_candidate: 0, cwd: WS }];
+    return [{ id: GOOD, cwd: WS, archived: 0, thread_source: 'user', attached_thread_parent_id: null }];
+  });
+  const index = createCodexDesktopIndex({ home: HOME, loadSqlite: async () => FakeDB, pollAttempts: 1 });
+  const link = path.join(HOME, 'ws-link-2');
+  try { fs.symlinkSync(WS, link); } catch { /* 已存在 */ }
+  assert.deepEqual([(await index.lookup(GOOD, { workspace: `${WS}/` })).reason], ['listed']);
+  const catalog = FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA') && call.sql.includes('local_thread_catalog'));
+  assert.equal(catalog.length, 2, '字面不等：先限定查一次，再放宽到这一条 ID 的本机行');
+  assert.deepEqual(catalog.map((call) => [call.sql.endsWith('AND c.cwd = ?'), call.args]), [[true, [GOOD, `${WS}/`]], [false, [GOOD]]]);
+  assert.ok(catalog.every((call) => call.sql.includes("c.host_id = 'local'")), '放宽后仍限定本机 host');
+  assert.deepEqual([(await index.lookup(GOOD, { workspace: WS })).reason], ['listed']);
+  // 不给工作区：只按本次 ID + 本机 host 查一次
+  FakeDB.calls.length = 0;
+  assert.equal((await index.lookup(GOOD)).state, 'confirmed');
+  assert.equal(FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA') && call.sql.includes('local_thread_catalog')).length, 1);
+});
+
+test('ZCode 桌面索引：SQL 里先按本次 task_id + 字面工作区限定；字面不等才放宽到这一条 task_id 自己的行', { skip: SKIP_DB }, async () => {
+  // 字面工作区是 WS 时限定查询就命中；带尾斜杠时限定查询查不到，只有放宽到这一条 task_id 的查询才命中
+  const FakeDB = recordingSqlite((file, sql, args) => (args.length === 1 || args[1] === WS ? [{ task_id: SESS, workspace_path: WS, host_id: 'local', archived: 0, deleted: 0, cli_deleted: null }] : []));
+  const index = createZcodeDesktopIndex({ home: HOME, loadSqlite: async () => FakeDB, pollAttempts: 1 });
+  assert.equal((await index.lookup(SESS, { workspace: `${WS}/` })).state, 'confirmed');
+  const queries = FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA'));
+  assert.deepEqual(queries.map((call) => [call.sql, call.args]), [
+    ['SELECT task_id, workspace_path, host_id, archived, deleted, cli_deleted FROM tasks WHERE task_id = ? AND workspace_path = ?', [SESS, `${WS}/`]],
+    ['SELECT task_id, workspace_path, host_id, archived, deleted, cli_deleted FROM tasks WHERE task_id = ?', [SESS]],
+  ]);
+  FakeDB.calls.length = 0;
+  assert.equal((await index.lookup(SESS, { workspace: WS })).state, 'confirmed');
+  assert.equal(FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA')).length, 1, '字面工作区查到了就不再放宽');
+  assert.ok(!/title|meta_json|searchable_text|cli_title/.test(queries.map((call) => call.sql).join('\n')), '只查结构列');
 });

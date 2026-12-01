@@ -13,7 +13,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { normalizeAgentKey } from './agent-registry.mjs';
+import { TASK_KEYS, normalizeAgentKey } from './agent-registry.mjs';
 
 /** 读文件失败时的错误码（只认大写字母与下划线，如 EACCES / EISDIR），只用来区分「不存在」和「读不出来」；原文不进结果。 */
 const errno = (err) => (typeof err?.code === 'string' && /^[A-Z_]{2,24}$/.test(err.code) ? err.code : '未知错误');
@@ -35,7 +35,9 @@ export function routingPlanPaths(home) {
  * 解析可信调用上下文，返回冻结的 { primaryAgent, dispatchedBy, dispatchDepth, dispatched, entryAgent, planPath, problem }。
  *  - primaryAgent：分工路由配置里的当前主 Agent（规范化后的键）；读不到 / 没选 / 不认识时为 null，原因写在 problem；
  *  - dispatchedBy / dispatchDepth：环境里的派发标记；dispatched 为 true 表示当前进程本身是被派发出来的会话（任一标记非空即算）；
- *  - entryAgent：调用入口自己固定的身份（MCP 注册时的 --primary、CLI 的同名参数），规范化后原样带回，由核心与配置比对；
+ *  - entryAgent：调用入口自己固定的身份（MCP 注册时的 --primary、CLI 的同名参数），规范化后原样带回，由核心与配置比对。
+ *    它不是从配置里读出来的：配置里的 primaryAgent 只是「当前路由给了谁」，入口身份得由调用方自己明确说出，两者一致核心才放行；
+ *  - effective / tasks：路由文件里的分工（四步实际分工 / 旧版任务分工），冻结后原样带回，入口按任务类型取模型与推理强度（见 routedTask）；
  *  - planPath：实际采用的那一份路由文件。
  */
 export async function loadDispatchTrust({
@@ -45,6 +47,7 @@ export async function loadDispatchTrust({
   let primaryAgent = null;
   let planPath = null;
   let problem = null;
+  let plan = null;
   for (const file of candidates) {
     let text;
     try {
@@ -54,10 +57,9 @@ export async function loadDispatchTrust({
       if (err?.code === 'ENOENT') continue;
       planPath = file;
       problem = `分工路由配置读不出来（${errno(err)}）：停在查找顺序里第一份存在的文件，不去读后面的镜像`;
-      return finish(planPath, null, problem, env, entryAgent);
+      return finish(planPath, null, problem, env, entryAgent, null);
     }
     planPath = file;
-    let plan = null;
     try { plan = JSON.parse(text); } catch { problem = '分工路由配置不是合法的 JSON'; break; }
     const raw = plan?.primaryAgent;
     if (raw == null || (typeof raw === 'string' && raw.trim() === '')) { problem = '分工路由配置里没有选定主 Agent'; break; }
@@ -66,15 +68,20 @@ export async function loadDispatchTrust({
     break;
   }
   if (!planPath && !problem) problem = '没有找到分工路由配置（dispatch-plan.json）：无法确认调用方是不是主 Agent';
-  return finish(planPath, primaryAgent, problem, env, entryAgent);
+  return finish(planPath, primaryAgent, problem, env, entryAgent, plan);
 }
 
+/** 路由文件里的一个对象字段（不是对象就算没有）。 */
+const objectField = (plan, key) => (plan && typeof plan === 'object' && !Array.isArray(plan) && plan[key] && typeof plan[key] === 'object' && !Array.isArray(plan[key]) ? Object.freeze({ ...plan[key] }) : null);
+
 /** 环境里的派发标记 + 路由结论 → 冻结的可信上下文。 */
-function finish(planPath, primaryAgent, problem, env, entryAgent) {
+function finish(planPath, primaryAgent, problem, env, entryAgent, plan) {
   const rawBy = typeof env?.[DISPATCHED_ENV] === 'string' ? env[DISPATCHED_ENV].trim() : '';
   const dispatchedBy = rawBy || null;
   const depth = Number.parseInt(typeof env?.[DEPTH_ENV] === 'string' ? env[DEPTH_ENV].trim() : '', 10);
   const dispatchDepth = Number.isFinite(depth) && depth > 0 ? depth : 0;
+  // 配置本身有问题（读不出 / 不是 JSON / 没选主 Agent）时分工也不采信：核心会阻断，入口也不会从中补模型
+  const usable = primaryAgent !== null && problem === null;
   return Object.freeze({
     primaryAgent,
     dispatchedBy,
@@ -83,5 +90,23 @@ function finish(planPath, primaryAgent, problem, env, entryAgent) {
     entryAgent: entryAgent == null ? null : normalizeAgentKey(entryAgent),
     planPath,
     problem,
+    effective: usable ? objectField(plan, 'effective') : null,
+    tasks: usable ? objectField(plan, 'tasks') : null,
   });
+}
+
+/**
+ * 分工路由里 taskType 这个任务派给 targetAgent 时要用的模型与推理强度：先看 effective（四步实际分工），没有再看旧版的 tasks。
+ * 只在路由的目标就是所选目标时才给——不跨目标照搬别的端的模型；没写模型 / 强度的项为 null。不是对象、不是派给这一端的，返回 null。
+ */
+export function routedTask(trust, taskType, targetAgent) {
+  const target = normalizeAgentKey(targetAgent);
+  // 只有能换执行 Agent 的三个任务（「理解需求与统筹」固定由主 Agent 自己做，不从这里取模型）
+  if (!TASK_KEYS.includes(taskType)) return null;
+  const row = trust?.effective?.[taskType] ?? trust?.tasks?.[taskType] ?? null;
+  if (!target || !row || typeof row !== 'object' || Array.isArray(row) || normalizeAgentKey(row.agent) !== target) return null;
+  const text = (value) => (typeof value === 'string' && value.trim() !== '' ? value.trim() : null);
+  const model = text(row.model);
+  const effort = text(row.effort);
+  return model === null && effort === null ? null : Object.freeze({ model, effort, customized: row.customized === true });
 }

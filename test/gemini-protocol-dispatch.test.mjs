@@ -35,7 +35,7 @@ const SECRET = 'PROMPT-SECRET-BODY-7f3a';
 const ACP_HELP = 'Usage: agy acp [flags]\n\nStart the Agent Client Protocol (ACP) stdio server\n  --stdio  Use stdio JSON-RPC transport';
 const PLAN_AUTO = Object.freeze({ currentModeId: 'plan', availableModes: [{ id: 'plan', name: 'Plan' }, { id: 'auto', name: 'Auto' }] });
 const PERMISSION = Object.freeze({ sessionId: SESSION, toolCall: { toolCallId: 'tc1', title: '写文件', kind: 'edit', status: 'pending' }, options: [{ optionId: 'a', name: '允许', kind: 'allow_once' }, { optionId: 'r', name: '拒绝', kind: 'reject_once' }] });
-const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: null, planPath: null, problem: null };
+const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: 'antigravity', planPath: null, problem: null };
 /** 测试里把所有等待都压短：收尾 / 强杀 / 等模式 / 等取消确认都是几十毫秒。 */
 const FAST = { closeTimeoutMs: 20, termTimeoutMs: 20, killTimeoutMs: 20, modeWaitMs: 60, modeConfirmMs: 40, cancelConfirmMs: 40 };
 
@@ -409,7 +409,10 @@ test('任务发出后的失败只报错不退回：这一轮出错（原文不�
   const exited = acpServer({ exitOnPrompt: true });
   const exitResult = await build({ acp: () => exited }).dispatch(visible());
   assert.deepEqual([exitResult.status, exitResult.errorCode, exitResult.errorStage, exitResult.taskSent], ['failed', 'dispatch_failed', '等待结果', true]);
-  assert.equal(exitResult.errorMessage, 'Gemini · 等待结果：任务发送或执行失败（Gemini 的 ACP 进程在任务完成前退出了（退出码 1））。下一步：打开目标客户端查看这一会话的错误后重试');
+  // 协议子进程退出不证明后端任务停止了：说明里如实写「可能还在跑」并指向客户端核对，taskSent 保持 true
+  assert.match(exitResult.errorMessage, /^Gemini · 等待结果：任务发送或执行失败（Gemini 的 ACP 进程在任务完成前退出了（退出码 1）：进程退出不证明这一轮已经停止，任务可能还在跑，请到 Gemini 客户端核对）。下一步：打开 Gemini 客户端查看会话 [0-9a-f-]+ 是否还在跑，需要的话在里面手动停止$/);
+  assert.equal(exitResult.taskSent, true);
+  assert.doesNotMatch(exitResult.errorMessage, /不可能还在跑/);
 
   const cancelled = acpServer({ stopReason: 'cancelled' });
   const cancelResult = await build({ acp: () => cancelled }).dispatch(visible());
@@ -463,12 +466,14 @@ test('超时 / 被调用方中止：先发 session/cancel，再只认明确的�
     assert.equal(JSON.stringify(result).includes(SECRET), false);
   }
 
-  // 取消之后进程退出：这一轮不可能还在跑，如实说明
+  // 取消之后协议子进程退出：不证明后端任务停止了，如实说可能还在跑（指向客户端核对）
   const dying = acpServer({ hangOnPrompt: true, confirmCancel: false });
   dying.child.stdin.end = () => {};
   dying.child.on('line', (line) => { if (JSON.parse(line).method === 'session/cancel') queueMicrotask(() => dying.child.exit(3, null)); });
   const diedResult = await build({ acp: () => dying }, { turnTimeoutMs: 15 }).dispatch(visible());
-  assert.match(diedResult.errorMessage, /已发出取消请求，ACP 进程已退出（退出码 3），这一轮不可能还在跑/);
+  assert.match(diedResult.errorMessage, /已发出取消请求，但 ACP 进程随即退出了（退出码 3）：进程退出不证明这一轮已经停止，它可能还在跑/);
+  assert.doesNotMatch(diedResult.errorMessage, /不可能还在跑/);
+  assert.equal(diedResult.taskSent, true);
 
   // 被调用方中止：同样先发 session/cancel 再核实
   for (const confirmCancel of [true, false]) {

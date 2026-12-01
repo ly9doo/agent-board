@@ -128,6 +128,16 @@ test('style.css：每一端都有标识色（深浅两套）、data-agent 规则
   assert.match(css, /\.splash__dot--gemini \{ background: #f9a8d4;/);
 });
 
+test('style.css：数据源行的「只读 / 读取失败」标签与用量面板的状态胶囊不被 flex 收缩成逐字竖排', () => {
+  // 中文可以在任意两个字之间换行：没有 nowrap 的 flex 子项被旁边的路径 / 错误文案挤窄时，会在字中间折行、竖成一列
+  assert.match(css, /\.col__source > span:not\(\.col__error\) \{ flex: none; white-space: nowrap; \}/);
+  assert.match(css, /\.col__source \.icon \{ flex: none; width: 14px; height: 14px; \}/);
+  assert.match(css, /\.col__error \{ min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; \}/, '错误文案自己省略，不挤标签');
+  // 用量面板的状态胶囊放不下时整颗换行（容器允许换行）
+  assert.match(css, /\.uagent__head \{ display: flex; flex-wrap: wrap;/);
+  assert.match(css, /\.uagent__head > \.chip \{ flex: none; white-space: nowrap; \}/);
+});
+
 test('服务端 server.mjs：首页每一列的数据根目录与采集器都覆盖注册表里的全部 Agent（与前端 AGENTS 对齐）', () => {
   const meta = /const AGENT_META = \{([\s\S]*?)\n\};/.exec(server)?.[1] ?? '';
   for (const key of AGENT_KEYS) assert.match(meta, new RegExp(`^  ${key}: \\{`, 'm'), `AGENT_META 缺 ${key}`);

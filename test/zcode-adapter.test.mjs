@@ -42,7 +42,7 @@ const SESSION = 'sess_11111111-1111-4111-8111-111111111111';
 const SECRET = 'PROMPT-SECRET-BODY-7f3a';
 const EVENT_SECRET = 'EVENT-SECRET-2b91';
 const TITLE_SECRET = 'TITLE-SECRET-5c1d';
-const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: null, planPath: null, problem: null };
+const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: 'antigravity', planPath: null, problem: null };
 /** 测试里把所有等待都压短：收尾 / 强杀 / 中断确认 / 轮询都是几十毫秒。 */
 const FAST = { closeTimeoutMs: 20, termTimeoutMs: 20, killTimeoutMs: 20, interruptConfirmMs: 40, callTimeoutMs: 300, turnTimeoutMs: 400 };
 const MODELS = Object.freeze([
@@ -81,6 +81,7 @@ function appServer({
   sendResult = { accepted: true }, sendError = null, sendGate = null, hangSend = false, exitOnSend = false, sendBeforeEvents = true,
   reply = 'FAKE-REPLY', toolCallCount = 0, turnOutcome = 'turn.completed', turnError = null, turnDelay = 5, completionBeforeReply = false, legacyEnvelope = false,
   extraEvents = true, otherSessionEvents = false, closedBeforeTurn = false, exitOnTurn = false, exitCode = 1,
+  preSendTerminal = null, preSendSession = 'self', noCompletion = false, omitEventSessionId = false,
   stopResult = { stopped: true }, stopError = null, stopOutcome = null, exitOnStop = false,
   closeResult = { closed: true }, stderrText = null, ignoreStdinEnd = false, ignoreKill = false,
 } = {}) {
@@ -88,8 +89,8 @@ function appServer({
   const server = { child, methods: [], received: [], answers: [], send: null, stopHandled: false, closed: false, timers: [] };
   const send = (obj) => { if (!child.exited) child.stdout.emit('data', `${JSON.stringify(obj)}\n`); };
   server.send = send;
-  const event = (payload, { sessionId: id = sessionId, legacy = false } = {}) => {
-    const body = { sessionId: id, eventId: `ev-${Math.random().toString(36).slice(2)}`, seq: 1, timestamp: 1, payload: { ...payload, debug: EVENT_SECRET } };
+  const event = (payload, { sessionId: id = sessionId, legacy = false, omitSession = false } = {}) => {
+    const body = { ...(omitSession ? {} : { sessionId: id }), eventId: `ev-${Math.random().toString(36).slice(2)}`, seq: 1, timestamp: 1, payload: { ...payload, debug: EVENT_SECRET } };
     // 旧写法：类型直接放在 params.type，没有 payload
     send({ jsonrpc: '2.0', method: 'session/event', params: legacy ? { ...body, type: payload.type, extra: EVENT_SECRET } : body });
   };
@@ -113,6 +114,8 @@ function appServer({
         } });
         // 服务端反过来发的请求（运行偏好）：适配器必须回「不支持」，不能挂住
         if (serverRequest) send({ jsonrpc: '2.0', id: 'srv-req-1', method: 'session/requestRuntimePreferences', params: {} });
+        // 建会话之前 / 之时就到达的终态（别的会话的、或回放的）：都不是这一轮的
+        if (preSendTerminal === 'onCreate') event({ type: 'turn.completed', response: 'STALE-REPLY' }, { sessionId: preSendSession === 'other' ? 'sess_other' : sessionId });
       };
       if (createGate) createGate.then(replyCreate, replyCreate); else queueMicrotask(replyCreate);
     } else if (msg.method === 'session/resume') {
@@ -123,7 +126,12 @@ function appServer({
       queueMicrotask(() => { if (setModelError) send({ jsonrpc: '2.0', id: msg.id, error: setModelError }); else send({ jsonrpc: '2.0', id: msg.id, result: { model: msg.params.model } }); });
     } else if (msg.method === 'session/subscribe') {
       server.received.push(msg);
-      queueMicrotask(() => { if (subscribeError) send({ jsonrpc: '2.0', id: msg.id, error: subscribeError }); else send({ jsonrpc: '2.0', id: msg.id, result: { subscribed: true } }); });
+      queueMicrotask(() => {
+        if (subscribeError) { send({ jsonrpc: '2.0', id: msg.id, error: subscribeError }); return; }
+        send({ jsonrpc: '2.0', id: msg.id, result: { subscribed: true } });
+        // 订阅之后服务端回放这个会话之前的终态（发送之前到达）
+        if (preSendTerminal === 'onSubscribe') event({ type: 'turn.completed', response: 'STALE-REPLY' }, { sessionId: preSendSession === 'other' ? 'sess_other' : sessionId });
+      });
     } else if (msg.method === 'session/send') {
       server.received.push(msg);
       const events = () => {
@@ -134,12 +142,14 @@ function appServer({
         if (sendError) { send({ jsonrpc: '2.0', id: msg.id, error: sendError }); return; }
         send({ jsonrpc: '2.0', id: msg.id, result: sendResult });
       };
+      if (omitEventSessionId) event({ type: 'turn.completed', response: 'UNBOUND-REPLY' }, { omitSession: true });
       if (hangSend) { server.pendingSend = msg; events(); return; }
       if (exitOnSend) { queueMicrotask(() => child.exit(exitCode, null)); return; }
       // 事件可能早于 session/send 的应答到达
       if (completionBeforeReply) { events(); settle(); queueMicrotask(replySend); return; }
       if (sendBeforeEvents) { queueMicrotask(replySend); queueMicrotask(events); } else { events(); queueMicrotask(replySend); }
       if (exitOnTurn) { queueMicrotask(() => child.exit(exitCode, null)); return; }
+      if (noCompletion) return;
       server.timers.push(setTimeout(settle, turnDelay)); fakeTimers.push(...server.timers.slice(-1));
     } else if (msg.method === 'session/stop') {
       server.received.push(msg);
@@ -426,8 +436,14 @@ test('续跑已有会话（resumeSessionId）：只在看板可见模式下走 s
   assert.equal(refused.errorCode, 'request_invalid');
   assert.equal(refused.taskSent, false);
   assert.deepEqual(spawn.calls, []);
-  // 看板可见：session/resume → setModel → subscribe → send → close；不核对模式（会话沿用自己的）
-  const server = appServer({ sessionId: 'sess_old_1', sessionMode: 'build' });
+  // 看板可见：续跑的会话自己也得是 plan——只读任务不能在 build / yolo 会话里发出，模式不符不发（连 setModel / subscribe 都不做）
+  const buildServer = appServer({ sessionId: 'sess_old_1', sessionMode: 'build' });
+  const refusedMode = await createZcodeAdapter({ zcode: ZCODE, node: NODE, spawnImpl: fakeSpawn({ server: () => buildServer }), env: {}, log: () => {}, desktopIndex: index(), resumeSessionId: 'sess_old_1', ...FAST }).dispatch(request({ visibility: BOARD_VISIBLE, model: 'GLM-5.4' }));
+  assert.deepEqual([refusedMode.status, refusedMode.errorCode, refusedMode.taskSent, resendSafe(refusedMode)], ['blocked', 'protocol_unsupported', false, true], text(refusedMode));
+  assert.deepEqual(buildServer.methods, ['session/resume'], buildServer.methods.join(','));
+  assert.match(refusedMode.errorMessage, /只读任务要求会话明确是 plan 模式，但续跑的会话的模式是 build：只读任务不能在 build 模式下发出/);
+  // 模式对上：session/resume → setModel → subscribe → send → close
+  const server = appServer({ sessionId: 'sess_old_1', sessionMode: 'plan' });
   const adapter = createZcodeAdapter({ zcode: ZCODE, node: NODE, spawnImpl: fakeSpawn({ server: () => server }), env: {}, log: () => {}, desktopIndex: index(), resumeSessionId: 'sess_old_1', ...FAST });
   const result = await adapter.dispatch(request({ visibility: BOARD_VISIBLE, model: 'GLM-5.4' }));
   assert.equal(result.status, 'completed', text(result));
@@ -510,11 +526,18 @@ test('会话建不出来 / 协议不对 / 模式不符 → 阻断在发送前，
   // 模式不一致的说明里只放闭集里的模式名
   const server = appServer({ sessionMode: 'mystery-mode' });
   const result = await build({ server: () => server }).dispatch(request());
-  assert.match(result.errorMessage, /要求 plan，ZCode 建的是不认识的/);
-  // 应答里不带模式（老版本）：不拦
+  assert.match(result.errorMessage, /只读任务要求会话明确是 plan 模式，但ZCode 建的会话的模式是不认识的/);
+  assert.equal(JSON.stringify(result).includes('mystery-mode'), false, '不认识的模式名不外传');
+  // 应答里不带模式：说不清会话跑在什么模式下——只读路径必须明确是 plan 才发，缺字段同样阻断（可写任务也一样要明确是 yolo）
   makeIndex(listed());
-  const plain = appServer({ sessionMode: null });
-  assert.equal((await build({ server: () => plain }).dispatch(request())).status, 'completed');
+  for (const [extra, expected] of [[{}, /只读任务要求会话明确是 plan 模式/], [{ access: 'write' }, /可写任务要求会话明确是 yolo 模式/]]) {
+    const plain = appServer({ sessionMode: null });
+    const missing = await build({ server: () => plain }).dispatch(request({ visibility: BOARD_VISIBLE, ...extra }));
+    assert.deepEqual([missing.status, missing.errorCode, missing.taskSent, resendSafe(missing)], ['blocked', 'protocol_unsupported', false, true], text(missing));
+    assert.match(missing.errorMessage, expected);
+    assert.match(missing.errorMessage, /模式是（没有回报）/);
+    assert.equal(plain.methods.includes('session/send'), false, plain.methods.join(','));
+  }
 });
 
 test('session/send 被明确的「发送前拒绝」错误码应答 → 阻断、taskSent=false、可重发；别的错误 / 超时 / 进程退出 → 按可能已发出处理，不自动重发', { skip: !DatabaseSync }, async () => {
@@ -531,25 +554,35 @@ test('session/send 被明确的「发送前拒绝」错误码应答 → 阻断�
     assert.ok(!result.errorMessage.includes('SECRET'));
     assert.ok(!server.received.some((msg) => msg.method === 'session/stop'), '没执行就不用停');
   }
-  let server = appServer({ sendError: { code: 500, message: 'SECRET' } });
-  let result = await build({ server: () => server }).dispatch(request());
-  assert.equal(result.status, 'failed', text(result));
-  assert.equal(result.errorCode, 'dispatch_failed');
-  assert.equal(result.taskSent, true);
-  assert.equal(resendSafe(result), false);
-  assert.match(result.errorMessage, /说不清任务有没有发出/);
-  assert.ok(!result.errorMessage.includes('SECRET'));
-  server = appServer({ hangSend: true });
+  // 普通错误（含内部错误 -32603）与应答超时：说不清有没有发出——按可能已发出处理，而且必须真实发 session/stop 再等终态确认
+  let server = null;
+  let result = null;
+  for (const options of [{ sendError: { code: 500, message: 'SECRET' } }, { sendError: { code: -32603, message: 'internal error SECRET' } }, { hangSend: true }]) {
+    // 假服务端拒绝 / 不应答之后不给任何终态：停止请求发出去了，也只能如实说「可能还在跑」
+    server = appServer({ ...options, noCompletion: true });
+    result = await build({ server: () => server }).dispatch(request());
+    assert.equal(result.status, 'failed', text(result));
+    assert.equal(result.errorCode, options.hangSend ? 'timeout' : 'dispatch_failed');
+    assert.equal(result.taskSent, true);
+    assert.equal(resendSafe(result), false);
+    assert.match(result.errorMessage, /说不清任务有没有发出/);
+    assert.equal(server.received.filter((msg) => msg.method === 'session/stop').length, 1, '发送结果不明：先真实发一次 session/stop');
+    assert.match(result.errorMessage, /已发出停止请求/);
+    assert.match(result.errorMessage, /可能还在跑/);
+    assert.match(result.nextStep, /打开 ZCode 客户端查看会话/);
+    assert.ok(!result.errorMessage.includes('SECRET'));
+  }
+  server = appServer({ hangSend: true, stopOutcome: 'turn.failed' });
   result = await build({ server: () => server }).dispatch(request());
-  assert.equal(result.errorCode, 'timeout', text(result));
-  assert.equal(result.status, 'failed');
-  assert.match(result.errorMessage, /说不清任务有没有发出/);
-  assert.equal(resendSafe(result), false);
+  assert.match(result.errorMessage, /已发出停止请求，ZCode 给出了这一轮的终态（turn\.failed）/);
   server = appServer({ exitOnSend: true });
   result = await build({ server: () => server }).dispatch(request());
   assert.equal(result.status, 'failed', text(result));
   assert.equal(result.errorCode, 'dispatch_failed');
+  assert.equal(result.taskSent, true);
+  assert.equal(resendSafe(result), false);
   assert.match(result.errorMessage, /进程在任务完成前退出了（退出码 1）/);
+  assert.match(result.errorMessage, /进程退出不证明这一轮已经停止，任务可能还在跑/);
 });
 
 test('这一轮的终态：只认 turn.completed；turn.failed / session.closed / 进程退出都算失败，报错原文不外传', { skip: !DatabaseSync }, async () => {
@@ -578,7 +611,9 @@ test('这一轮的终态：只认 turn.completed；turn.failed / session.closed 
   server = appServer({ exitOnTurn: true, exitCode: 3 });
   result = await build({ server: () => server }).dispatch(request());
   assert.equal(result.status, 'failed', text(result));
-  assert.match(result.errorMessage, /进程在任务完成前退出了（退出码 3）/);
+  assert.equal(result.taskSent, true);
+  assert.match(result.errorMessage, /进程在任务完成前退出了（退出码 3）：进程退出不证明这一轮已经停止，任务可能还在跑/);
+  assert.doesNotMatch(result.errorMessage, /不可能还在跑/);
   // 别的会话的事件、旧写法的信封：别的不认；旧写法的终态也认（类型在 params.type）
   server = appServer({ otherSessionEvents: true });
   result = await build({ server: () => server }).dispatch(request());
@@ -590,6 +625,37 @@ test('这一轮的终态：只认 turn.completed；turn.failed / session.closed 
   server = appServer({ completionBeforeReply: true });
   result = await build({ server: () => server }).dispatch(request());
   assert.equal(result.status, 'completed', text(result));
+});
+
+test('事件绑定：只认 sessionId 精确等于本次会话、且在 session/send 发出之后到达的终态——缺 ID / 别的会话 / 发送之前的回放都不算这一轮的', { skip: !DatabaseSync }, async () => {
+  makeIndex(listed());
+  const stops = (server) => server.received.filter((msg) => msg.method === 'session/stop').length;
+  // 发送之后到达、但没带 sessionId 的终态：不能当成本轮完成（之后超时 → 真实发 stop）
+  let server = appServer({ omitEventSessionId: true, noCompletion: true });
+  let result = await build({ server: () => server }).dispatch(request());
+  assert.deepEqual([result.status, result.errorCode, result.taskSent, stops(server)], ['failed', 'timeout', true, 1], text(result));
+  assert.match(result.errorMessage, /可能还在跑/);
+  assert.ok(!text(result).includes('UNBOUND-REPLY'));
+  // 发送之后别的会话的终态：同样不算
+  server = appServer({ otherSessionEvents: true, noCompletion: true });
+  result = await build({ server: () => server }).dispatch(request());
+  assert.deepEqual([result.status, result.errorCode], ['failed', 'timeout'], text(result));
+  // 建会话之时别的会话的终态 / 订阅之后回放的本会话旧终态：发送之前到达的都不是这一轮的
+  for (const options of [{ preSendTerminal: 'onCreate', preSendSession: 'other' }, { preSendTerminal: 'onCreate' }, { preSendTerminal: 'onSubscribe', preSendSession: 'other' }, { preSendTerminal: 'onSubscribe' }]) {
+    server = appServer({ ...options, noCompletion: true });
+    result = await build({ server: () => server }).dispatch(request());
+    assert.deepEqual([result.status, result.errorCode, stops(server)], ['failed', 'timeout', 1], `${JSON.stringify(options)}: ${text(result)}`);
+    assert.match(result.errorMessage, /可能还在跑/);
+    // 正常完成时，结果只能来自发送之后真正的那一条，不是回放的旧终态
+    server = appServer(options);
+    result = await build({ server: () => server }).dispatch(request());
+    assert.deepEqual([result.status, result.detail], ['completed', '最后一条回复（全文）：FAKE-REPLY'], `${JSON.stringify(options)}: ${text(result)}`);
+    assert.ok(!text(result).includes('STALE-REPLY'));
+  }
+  // 发送之后到达的本会话终态早于 session/send 的应答：照样算（通知可能先于应答到达）
+  server = appServer({ completionBeforeReply: true });
+  result = await build({ server: () => server }).dispatch(request());
+  assert.deepEqual([result.status, stops(server)], ['completed', 0]);
 });
 
 test('超时 / 取消：先发 session/stop（真实发送），再只认明确的终态——确认了才说停了，没确认如实说可能还在跑', { skip: !DatabaseSync }, async () => {
@@ -610,9 +676,17 @@ test('超时 / 取消：先发 session/stop（真实发送），再只认明确�
   assert.match(result.errorMessage, /已发出停止请求，ZCode 给出了这一轮的终态（turn\.completed）/);
   assert.ok(!text(result).includes('STOPPED-REPLY'), '超时后不把停下来的回复当结果');
   // 超时，stop 之后进程退出
+  // stop 之后进程退出：协议子进程退出不证明后端任务停止了——不算确认，只能说可能还在跑；taskSent 保持 true
   server = appServer({ turnDelay: 10_000, exitOnStop: true });
   result = await build({ server: () => server }).dispatch(request());
-  assert.match(result.errorMessage, /已发出停止请求，app-server 进程已退出（退出码 0），这一轮不可能还在跑/);
+  assert.equal(result.taskSent, true);
+  assert.match(result.errorMessage, /已发出停止请求，但 app-server 进程随即退出了（退出码 0）：进程退出不证明这一轮已经停止，它可能还在跑/);
+  assert.doesNotMatch(result.errorMessage, /不可能还在跑/);
+  // stop 被拒 / 没有终态：同样如实说
+  server = appServer({ turnDelay: 10_000, stopError: { code: 500, message: 'SECRET' } });
+  result = await build({ server: () => server }).dispatch(request());
+  assert.match(result.errorMessage, /停止请求被拒绝或没有应答（500），ZCode 没有给出这一轮的终态，它可能还在跑/);
+  assert.ok(!text(result).includes('SECRET'));
   // 等待期间被调用方中止
   const controller = new AbortController();
   server = appServer({ turnDelay: 10_000 });

@@ -8,7 +8,9 @@
  *     这条请求会被当成响应吞掉。
  *  2. 标准输入写不进去（EPIPE 等）必须收敛：所有等着的请求有界失败，进程不能因为没人监听 stdin 的 error 事件而崩溃。
  *  3. 进程退出、起不来：所有等着的请求立即失败；每次调用都有自己的等待上限。
- *  4. 服务端发来的东西一律不外传：诊断回调只给预定义的类别（请求 / 通知 / 响应 / 不是 JSON …）与方法标签，方法名只有在
+ *  4. 请求先登记再写、响应 id 严格按类型与值匹配：对端在 write 返回前就同步回包、或同步写失败（回调 / error 事件 / 抛错），
+ *     都当场结算并保留 transport 标记；字符串 "1" 不结算数字 1 的请求。
+ *  5. 服务端发来的东西一律不外传：诊断回调只给预定义的类别（请求 / 通知 / 响应 / 不是 JSON …）与方法标签，方法名只有在
  *     调用方声明的已知方法列表里才原样给出，否则只说「未知请求 / 未知通知」。报错正文、参数、会话内容都不进日志与结果。
  *
  * 这是纯底座：不知道任何一端的方法名与结果形状，那些在各端适配器里。
@@ -124,7 +126,8 @@ export function createJsonRpcClient(child, {
         diagnostic('notification', methodLabel(message.method));
         try { onNotification(message); } catch { diagnostic('ignored', 'handler'); }
       } else if (hasId) {
-        const settle = pending.get(message.id) ?? pending.get(Number(message.id));
+        // 响应 id 与我们发出去的 id 按类型与值严格相等才算同一条请求：不做 Number()/String() 转换，字符串 "1" 不结算数字 1
+        const settle = pending.get(message.id);
         if (settle) { pending.delete(message.id); diagnostic('response'); settle(message); }
         else diagnostic('unmatched_response');
       } else {
@@ -149,8 +152,11 @@ export function createJsonRpcClient(child, {
     call(method, params, timeoutMs = defaultTimeoutMs) {
       const id = nextId;
       nextId += 1;
+      let settled = false;
       const reply = new Promise((resolve, reject) => {
         const settle = (message) => {
+          if (settled) return;
+          settled = true;
           // 本地产生的传输层错误原样抛出（保留 timedOut / transport 标记）；服务端的错误只取码与我们自己的方法名
           if (message.error instanceof Error) { reject(message.error); return; }
           if (message.error) {
@@ -158,11 +164,14 @@ export function createJsonRpcClient(child, {
             reject(protocolError(detail.code, typeof detail.message === 'string' ? detail.message : `协议错误：${method}`, { method }));
           } else resolve(message.result);
         };
-        if (closed || !write({ jsonrpc: JSON_RPC_VERSION, id, method, params })) {
-          reject(protocolError(TRANSPORT_ERROR, `${peerName}的进程已经关闭`, { method, transport: 'closed' }));
-          return;
-        }
+        const closedError = () => protocolError(TRANSPORT_ERROR, `${peerName}的进程已经关闭`, { method, transport: 'closed' });
+        if (closed) { settle({ error: closedError() }); return; }
+        // 先登记再写：对端可能在 write 返回之前就同步回包（内存管道），写不进去的同步结算（回调 / error 事件 / 抛错）也要立刻找得到这条请求
         pending.set(id, settle);
+        if (!write({ jsonrpc: JSON_RPC_VERSION, id, method, params })) {
+          pending.delete(id);
+          settle({ error: closedError() });
+        }
       });
       const timeoutError = () => protocolError(TRANSPORT_ERROR, `等待 ${method} 的响应超过 ${Math.round(timeoutMs / 1000)} 秒`, { method, timedOut: true });
       let timer;

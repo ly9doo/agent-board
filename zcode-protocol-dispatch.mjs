@@ -10,12 +10,16 @@
  * 任务说明只走 --prompt-file 或标准输入，绝不进命令行参数；缺省模式下位置参数直接拒绝。
  * 协议是 ZCode 内部接口，没有公开文档，ZCode 升级后可能变化：任务一旦发出就只能成功或失败（退出码 0 / 1），绝不重复执行。
  *
+ * 入口身份（--primary，必填）：同一个技能包会被不同的主 Agent 调用，调用方必须用 --primary 明确说出自己是谁（codex / zcode / gemini / antigravity），
+ * 助手再与分工路由配置核对，不一致就阻断（退出码 6）；缺失 / 不在注册表里是参数错误（退出码 2）。这是本机的编排约定（防循环、防身份错位），
+ * 不是操作系统级鉴权：身份只来自调用方传入的参数，不从路由配置里读来充当调用方，也不从任务说明里来。统一入口 native-dispatch-cli.mjs 同此规则。
+ *
  * 退出码：0 成功；1 任务已发出但失败；2 参数错误；3 模型不可用（未发出）；4 协议不可用或会话没建起来（未发出）；
  *         5 没有要指定的模型（未发出，仅看板可见模式：脚本按无头方式走）；6 阻断——client-required 下确认不了、或调用方不是主 Agent（未发出，不回退）；
  *         130 被中断。
  *
  * 由 zcode-dispatch.sh / zcode-dispatch.ps1 调用，也可以直接运行：
- *   node zcode-dispatch.mjs exec --zcode <zcode.cjs> [--cwd DIR] [--mode plan|yolo] [--task implement|debug|review]
+ *   node zcode-dispatch.mjs exec --primary <codex|zcode|gemini|antigravity> --zcode <zcode.cjs> [--cwd DIR] [--mode plan|yolo] [--task implement|debug|review]
  *        [--plan-file dispatch-plan.json] [--model 模型名] [--effort 档位] [--prompt-file FILE] [--visibility client-required|board-visible] [--json] [--title 标题]
  */
 import fs from 'node:fs';
@@ -34,10 +38,12 @@ const NATIVE_MODES = new Set(['plan', 'yolo']);
 export const DISPATCH_TASKS = new Set(['implement', 'debug', 'review']);
 
 const note = (text) => process.stderr.write(`[zcode-dispatch] ${text}\n`);
+/** 单独拷走的副本缺统一核心模块时的提示：--help 能用，真正派发必须整包安装。 */
+const MISSING_MODULES = '缺少统一核心模块（dispatch-trust.mjs、native-dispatch.mjs、zcode-adapter.mjs、desktop-index.mjs 等）：技能包必须整包安装，不能只拷这一个文件';
 
 /** 解析命令行：--key value 与 --key=value 都认；第一个不以 -- 开头的是子命令，第二个是任务说明（- 表示从标准输入读；缺省模式下拒绝）。 */
 export function parseArgs(argv) {
-  const out = { subcmd: null, zcode: null, cwd: process.cwd(), mode: 'plan', task: null, planFile: null, model: null, effort: null, session: null, promptFile: null, prompt: null, visibility: null, json: false, title: null, home: null };
+  const out = { subcmd: null, primary: null, zcode: null, cwd: process.cwd(), mode: 'plan', task: null, planFile: null, model: null, effort: null, session: null, promptFile: null, prompt: null, visibility: null, json: false, title: null, home: null };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const eq = arg.startsWith('--') ? arg.indexOf('=') : -1;
@@ -62,6 +68,7 @@ export function parseArgs(argv) {
     else if (key === '--visibility') out.visibility = take();
     else if (key === '--title') out.title = take();
     else if (key === '--home') out.home = path.resolve(take());
+    else if (key === '--primary') out.primary = take();
     else if (key === '--json') out.json = true;
     else if (key === '-h' || key === '--help') out.help = true;
     else if (key.startsWith('--')) throw new Error(`未知参数：${key}`);
@@ -111,8 +118,9 @@ export function exitCodeFor(result, visibility = CLIENT_REQUIRED) {
 }
 
 /**
- * 派发一次：解析调用方身份（dispatch-trust.mjs）→ 组统一派发请求 → 核心调度 ZCode 原生适配器 → 打印精简结果。返回退出码。
- * 核心模块按需动态 import：单独拷走这个文件时 --help 仍能用，真正派发时才要求同目录里有那几个模块。
+ * 派发一次：解析调用方身份（dispatch-trust.mjs：路由配置 + 环境里的防循环标记 + 入口 --primary）→ 组统一派发请求 → 核心调度 ZCode 原生适配器
+ * → 打印精简结果。返回退出码。核心模块按需动态 import：单独拷走这个文件时 --help 仍能用，真正派发时才要求同目录里有那几个模块。
+ * 入口身份 --primary 必填：缺失在读任务说明（可能等标准输入）之前就按参数错误退出，不从路由配置里读一个来充数。
  */
 export async function run(options, { spawnImpl = null, log = note, stdout = process.stdout, env = process.env } = {}) {
   const usage = (text) => Object.assign(new Error(text), { exit: EXIT.USAGE });
@@ -130,6 +138,12 @@ export async function run(options, { spawnImpl = null, log = note, stdout = proc
     if (!LEGACY_MODES.has(options.mode)) throw usage(`不支持的 --mode：${options.mode}（可选 ${[...LEGACY_MODES].join(' | ')}）`);
     if (options.subcmd === 'resume' && !options.session) throw usage('resume 需要 --session ID');
   }
+  // 入口身份只能由调用方给出：缺 --primary / 不在注册表里都是参数错误（还没读任务说明、更没起任何进程），不拿路由配置里的主 Agent 来充当调用方。
+  // 注册表是纯静态元数据，先单独加载它（单独拷走的副本到这里就会提示必须整包安装）
+  let registry;
+  try { registry = await import('./agent-registry.mjs'); } catch { throw usage(MISSING_MODULES); }
+  if (options.primary == null || String(options.primary).trim() === '') throw usage(`缺少 --primary：入口必须由调用方明确给出自己的身份（可用：${registry.AGENT_KEYS.join(' | ')}），再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权`);
+  if (!registry.isKnownAgent(options.primary)) throw usage(`--primary 必须是注册表里的 Agent（可用：${registry.AGENT_KEYS.join(' | ')}）`);
   let prompt = options.prompt ?? null;
   if (options.promptFile) {
     try { prompt = fs.readFileSync(options.promptFile, 'utf8'); } catch (err) { throw usage(`读不到任务说明文件：${err.message}`); }
@@ -156,15 +170,15 @@ export async function run(options, { spawnImpl = null, log = note, stdout = proc
 
   let modules;
   try {
-    modules = await Promise.all([import('./dispatch-trust.mjs'), import('./native-dispatch.mjs'), import('./zcode-adapter.mjs'), import('./desktop-index.mjs'), import('./protocol-client.mjs'), import('./agent-registry.mjs')]);
+    modules = await Promise.all([import('./dispatch-trust.mjs'), import('./native-dispatch.mjs'), import('./zcode-adapter.mjs'), import('./desktop-index.mjs'), import('./protocol-client.mjs')]);
   } catch {
     // 单独拷走的副本：--help 能用，真正派发必须整包安装（统一核心、适配器、桌面索引、协议客户端都在同目录）
-    throw usage('缺少统一核心模块（dispatch-trust.mjs、native-dispatch.mjs、zcode-adapter.mjs、desktop-index.mjs 等）：技能包必须整包安装，不能只拷这一个文件');
+    throw usage(MISSING_MODULES);
   }
   const [trust, core, adapterModule, indexModule] = modules;
   const home = options.home ? path.resolve(options.home) : null;
-  // 调用方身份不由这里自报：从分工路由配置（脚本给的 --plan-file）与环境里的防循环标记解析；被派发出来的会话一律拒绝再派发
-  const context = await trust.loadDispatchTrust({ env, ...(home ? { home } : {}), paths: options.planFile ? [options.planFile] : null });
+  // 当前主 Agent 从分工路由配置（脚本给的 --plan-file）与环境里的防循环标记解析，不由请求自报；入口身份 --primary 由核心与配置比对，被派发出来的会话一律拒绝再派发
+  const context = await trust.loadDispatchTrust({ env, ...(home ? { home } : {}), paths: options.planFile ? [options.planFile] : null, entryAgent: options.primary });
   if (!context.primaryAgent) {
     log(`阻断：${context.problem ?? '分工路由配置里没有当前主 Agent'}；任务没有发出`);
     return EXIT.BLOCKED;
@@ -212,11 +226,13 @@ export async function run(options, { spawnImpl = null, log = note, stdout = proc
 }
 
 const HELP = `Usage:
-  node zcode-dispatch.mjs <exec|resume> --zcode <zcode.cjs> [--cwd DIR] [--mode plan|yolo] [--task implement|debug|review]
-        [--plan-file dispatch-plan.json] [--model 模型名] [--effort 档位] [--prompt-file FILE]
+  node zcode-dispatch.mjs <exec|resume> --primary <codex|zcode|gemini|antigravity> --zcode <zcode.cjs> [--cwd DIR] [--mode plan|yolo]
+        [--task implement|debug|review] [--plan-file dispatch-plan.json] [--model 模型名] [--effort 档位] [--prompt-file FILE]
         [--visibility client-required|board-visible] [--json] [--title 标题] [PROMPT|-]
 
 走 ZCode 自带的 app-server 协议建原生会话，按分工路由指定模型，把任务发过去，等这一轮结束，打印精简结果（任务说明只走 --prompt-file 或标准输入）。
+--primary（必填）是调用方自己固定的身份：由调用方明确传入，再与分工路由配置核对，不一致 / 缺失都在发送之前阻断；这是本机的编排约定（防循环、
+防身份错位），不是操作系统级鉴权。当前主 Agent 从分工路由配置与环境里的防循环标记解析，不接受请求自报。
 缺省 client-required：发任务之前先在 ZCode 桌面端自己的任务索引里确认会话已收录，确认不了就阻断（退出码 6），不回退。
 退出码：0 成功 · 1 任务已发出但失败 · 2 参数错误 · 3 模型不可用（未发出）· 4 协议不可用（未发出）· 5 没有要指定的模型（仅看板可见模式）· 6 阻断（未发出，不回退）· 130 被中断`;
 

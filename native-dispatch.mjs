@@ -45,7 +45,8 @@ export const DISPATCH_STAGES = Object.freeze(['能力探测', '调用方校验',
 
 /**
  * 目标端受控的桌面侧会话来源（client-required 下 confirmed 的唯一证据类型），键是目标 Agent：
- *  - codex：Codex 桌面端自己的会话目录表 ~/.codex/sqlite/codex.db 的 local_thread_catalog（只读、按本次 ID 精确查）；
+ *  - codex：Codex 桌面端自己的会话目录表 ~/.codex/sqlite/codex.db 的 local_thread_catalog + 线程状态库 ~/.codex/state_5.sqlite 的
+ *    threads（只读、按本次 ID 精确查；目录表判收录后还要在状态库核对未归档、无父线程，查不了就不算确认）；
  *  - zcode：ZCode 桌面端自己的任务索引 ~/.zcode/v2/tasks-index.sqlite 的 tasks（只读、按本次 ID 精确查）；
  *  - gemini / antigravity：没有可信的桌面侧来源（null），client-required 一律阻断。
  * 各端自己的 CLI / app-server 会话列表（agy conversations list、thread/list、session/list）不在这里，永远不能当证据。
@@ -291,12 +292,25 @@ export function createDispatchResult(input) {
   return Object.freeze(result);
 }
 
-/** 错误说明的统一格式：目标 · 阶段：原因（细节）。下一步：… 细节与下一步都只能是适配器自己组织的文字，且经过脱敏。 */
+/** 错误说明的统一格式：目标 · 阶段：原因（细节）。下一步：… 细节与下一步都只能是适配器自己组织的文字，且经过脱敏。
+ *  composeError 是「下一步」文案的唯一出处：它输出过的文案登记在 CONTROLLED_NEXT_STEPS 里，结果里别处冒出来的下一步
+ *  （适配器原始返回值、协议负载里夹带的文字）一律不采信，换回原因码对应的默认提示。 */
+const CONTROLLED_NEXT_STEPS = new Set(Object.values(DEFAULT_NEXT_STEPS));
+const CONTROLLED_STEPS_MAX = 512;
+
 export function composeError(targetAgent, stage, code, { detail = null, nextStep = null } = {}) {
   const safeCode = Object.hasOwn(ERROR_CODES, code) ? code : 'adapter_error';
   const rawDetail = typeof detail === 'string' ? detail.trim() : '';
   const detail_ = rawDetail ? redactSecrets(rawDetail.slice(0, 1500)) : '';
   const step = typeof nextStep === 'string' && nextStep.trim() !== '' ? redactSecrets(nextStep.trim().slice(0, 400)) : DEFAULT_NEXT_STEPS[safeCode];
+  CONTROLLED_NEXT_STEPS.add(step);
+  if (CONTROLLED_NEXT_STEPS.size > CONTROLLED_STEPS_MAX) {
+    // 登记表只留最近的一批：文案带会话 ID 时每次都不同，不能无限增长
+    const keep = [...CONTROLLED_NEXT_STEPS].slice(-Math.floor(CONTROLLED_STEPS_MAX / 2));
+    CONTROLLED_NEXT_STEPS.clear();
+    for (const text of keep) CONTROLLED_NEXT_STEPS.add(text);
+    for (const text of Object.values(DEFAULT_NEXT_STEPS)) CONTROLLED_NEXT_STEPS.add(text);
+  }
   return {
     errorCode: safeCode,
     errorStage: stage,
@@ -304,6 +318,9 @@ export function composeError(targetAgent, stage, code, { detail = null, nextStep
     nextStep: step,
   };
 }
+
+/** 结果里的「下一步」是不是本模块 composeError 组织出来的文案；不是就换回原因码对应的默认提示。 */
+const controlledStep = (step, code) => (typeof step === 'string' && CONTROLLED_NEXT_STEPS.has(step) ? step : DEFAULT_NEXT_STEPS[Object.hasOwn(ERROR_CODES, code) ? code : 'adapter_error']);
 
 /** 直接构造一条阻断结果（适配器探测到不可用时用）：任务没有发出、没有原生会话。 */
 export function blockedResult(request, code, { stage = '能力探测', detail = null, nextStep = null, dispatched = false, taskSent = false } = {}) {
@@ -410,8 +427,10 @@ export function selfExecuted(request) {
 /**
  * 校验可信调用上下文（由 dispatch-trust.mjs 从分工路由配置与环境变量解析，不由请求自报）：
  *  - 当前进程本身是被派发出来的会话（dispatchedBy / dispatchDepth > 0）→ 拒绝，只派一层；
+ *  - 调用入口必须固定自己的身份（entryAgent，由 CLI / MCP / 生成脚本的入口参数给出，不能从路由配置或任务请求里反推）：
+ *    缺了就阻断，不从分工路由配置里拿主 Agent 来补；
  *  - 分工路由配置里必须有当前主 Agent，且与调用入口固定的身份、请求里自报的 primaryAgent 三者一致。
- * 返回 { ok: true } 或 { ok: false, detail }。
+ * 这是本机的编排契约与防循环约束，不是操作系统级的鉴权。返回 { ok: true } 或 { ok: false, detail }。
  */
 export function checkDispatchTrust(request, trust) {
   const fail = (detail) => ({ ok: false, detail });
@@ -424,15 +443,18 @@ export function checkDispatchTrust(request, trust) {
     const who = SAFE_ENV_VALUE.test(dispatchedBy) ? dispatchedBy : '来源不明';
     return fail(`当前会话本身是被派发来的执行者（AGENT_BOARD_DISPATCHED=${who}），不允许再派发——这是为了防止 Agent 之间循环派发；请自己完成这个任务`);
   }
-  const entry = trust.entryAgent == null ? null : normalizeAgentKey(trust.entryAgent);
-  if (trust.entryAgent != null && !entry) return fail('调用入口固定的主 Agent 不在注册表里');
+  if (trust.entryAgent == null || (typeof trust.entryAgent === 'string' && trust.entryAgent.trim() === '')) {
+    return fail('调用入口没有固定主 Agent 身份：派发入口必须由调用方明确给出自己的身份（如 --primary codex），不能从路由配置或任务请求里推断；补上入口身份后重试');
+  }
+  const entry = normalizeAgentKey(trust.entryAgent);
+  if (!entry) return fail('调用入口固定的主 Agent 不在注册表里');
   // 路由配置读不出来 / 不是 JSON / 没选主 Agent：即使 primaryAgent 另有来源（比如后一份旧镜像）也不放行——配置本身有问题就不猜
   const problem = typeof trust.problem === 'string' ? trust.problem.trim() : '';
   if (problem) return fail(problem);
   const routing = trust.primaryAgent == null ? null : normalizeAgentKey(trust.primaryAgent);
   if (trust.primaryAgent == null) return fail('分工路由配置里没有当前主 Agent（或读不到配置）');
   if (!routing) return fail('分工路由配置里的主 Agent 不在注册表里');
-  if (entry && entry !== routing) return fail(`调用入口固定的主 Agent（${AGENT_LABELS[entry]}）与分工路由配置里的（${AGENT_LABELS[routing]}）不一致`);
+  if (entry !== routing) return fail(`调用入口固定的主 Agent（${AGENT_LABELS[entry]}）与分工路由配置里的（${AGENT_LABELS[routing]}）不一致`);
   if (request.primaryAgent !== routing) {
     return fail(`请求里自报的主 Agent（${AGENT_LABELS[request.primaryAgent]}）与分工路由配置里的（${AGENT_LABELS[routing]}）不一致：以配置为准，只有当前主 Agent 可以发起派发`);
   }
@@ -477,20 +499,38 @@ function leaksPrompt(result, prompt) {
   return { texts: TEXT_FIELDS.some((field) => hits(result[field], 12)), session: hits(result.nativeSessionId, 24) };
 }
 
+/** 阻断 / 失败里阶段名不合法时的兜底：阻断发生在发出之前，失败发生在执行之中。 */
+const FAILED_STAGE_FALLBACK = Object.freeze({ blocked: '发送前校验', failed: '执行派发' });
+
 /**
- * 把适配器给的（或进度里的）一条记录收敛成统一结果：身份绑定原请求；阻断 / 失败里 taskSent 不是明确的布尔值就按发过算；
- * 文字里夹带任务说明的，换成静态文字（状态与是否发出不变）。「已确认」却说不清依据哪一个是受控的桌面侧来源的：
- * client-required 下按同一道闸门改写成 blocked（说明里保留「依据不受控」这个原因），看板可见模式下不拦但「已确认」的说法不保留。
+ * 把适配器给的（或进度里的）一条记录收敛成统一结果：
+ *  - 身份与模型 / 强度绑定原请求（适配器报的 model / effort 一律不用，包括空值）；
+ *  - 阶段名只认闭集（DISPATCH_STAGES），其它状态（created / running / completed）不带 errorStage / nextStep；
+ *  - 「下一步」只采信本模块 composeError 组织出来的文案，否则换回原因码对应的默认提示，错误说明里的「下一步」同步换掉；
+ *  - 阻断 / 失败里 taskSent 不是明确的布尔值就按发过算；
+ *  - 文字里夹带任务说明的，换成静态文字（状态与是否发出不变）。「已确认」却说不清依据哪一个是受控的桌面侧来源的：
+ *    client-required 下按同一道闸门改写成 blocked（说明里保留「依据不受控」这个原因），看板可见模式下不拦但「已确认」的说法不保留。
  * 记录本身不合法时返回 null，由调用方决定怎么处理。
  */
-function normalizeResult(request, raw, visibility = CLIENT_REQUIRED) {
+function normalizeResult(request, raw, visibility = CLIENT_REQUIRED, { leakStage = '结果校验' } = {}) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-  const base = { dispatchId: request.dispatchId, targetAgent: request.targetAgent, workspace: request.workspace };
-  const taskSent = FAILED_STATUS.has(raw.status) && typeof raw.taskSent !== 'boolean' ? true : raw.taskSent;
+  const base = { dispatchId: request.dispatchId, targetAgent: request.targetAgent, workspace: request.workspace, model: request.model ?? null, effort: request.effort ?? null };
+  const failed = FAILED_STATUS.has(raw.status);
+  const taskSent = failed && typeof raw.taskSent !== 'boolean' ? true : raw.taskSent;
   const unproven = raw.clientVisibility === 'confirmed' && raw.visibilitySource !== desktopSourceFor(request.targetAgent);
+  // 阶段与下一步：只有阻断 / 失败才带；阶段要在闭集里；下一步要是不受控的，先按原因码换成默认提示再进入错误说明
+  const stage = failed ? safeStage(raw.errorStage, FAILED_STAGE_FALLBACK[raw.status]) : null;
+  const rawStep = failed && typeof raw.nextStep === 'string' ? raw.nextStep.trim() : '';
+  const step = failed ? controlledStep(rawStep, raw.errorCode) : null;
+  const errorMessage = failed && step !== rawStep && typeof raw.errorMessage === 'string' && rawStep && raw.errorMessage.trim().endsWith(`。下一步：${rawStep}`)
+    ? `${raw.errorMessage.trim().slice(0, -`。下一步：${rawStep}`.length)}。下一步：${step}`
+    : raw.errorMessage;
   let result;
   try {
-    result = createDispatchResult({ ...raw, ...base, taskSent, ...(unproven ? { clientVisibility: 'unconfirmed', visibilitySource: null } : {}) });
+    result = createDispatchResult({
+      ...raw, ...base, taskSent, errorStage: stage, nextStep: step, errorMessage,
+      ...(unproven ? { clientVisibility: 'unconfirmed', visibilitySource: null } : {}),
+    });
   } catch {
     return null;
   }
@@ -502,7 +542,7 @@ function normalizeResult(request, raw, visibility = CLIENT_REQUIRED) {
         ...result, ...base,
         detail: null, nativeTurnId: null, protocol: null,
         ...(leak.session ? { nativeSessionId: null, nativeSessionKind: null, clientVisibility: null, visibilitySource: null } : {}),
-        ...(code ? composeError(request.targetAgent, '结果校验', code, { detail: '适配器返回的说明文字里夹带了任务说明的内容，已换成这句静态说明' }) : {}),
+        ...(code ? composeError(request.targetAgent, leakStage, code, { detail: '适配器返回的说明文字里夹带了任务说明的内容，已换成这句静态说明' }) : {}),
       });
     } catch {
       return null;
@@ -524,6 +564,8 @@ const textOr = (value, fallback) => (typeof value === 'string' && value.trim() ?
  * → 绑定原请求并收敛为统一结果 → 过闸门。
  * adapters：{ [agentKey]: { capabilities?(): { available, errorCode?, errorStage?, detail?, nextStep?, clientRequired?: { supported, reason?, detail?, nextStep? } } | null,
  *                                  dispatch(request, { onProgress, signal }): 结果 } }。
+ * 能力探测的提前返回与适配器的返回值走同一套规范化（normalizeResult）：模型 / 强度绑定请求、阶段闭集、下一步受控、
+ * 夹带任务说明的文字换成静态说明。
  * options.trust：可信调用上下文（见 dispatch-trust.mjs），缺了就不派发；options.visibility：按次收紧（只能更严，不能放宽）。
  * options.onProgress：进度消费者，拿到的每一条都是按结果契约重建过的（身份 = 这次请求，字段只有白名单里的，疑似凭据已隐去，
  * 夹带任务说明的文字已换掉，可见性按同一道闸门校验）——适配器给什么对象都不会原样传出去；消费者自己抛错不影响派发。
@@ -541,36 +583,37 @@ export async function dispatchWithAdapter(input, adapters = {}, { visibility = n
 
   const adapter = adapters && typeof adapters === 'object' ? adapters[request.targetAgent] : null;
   if (!adapter || typeof adapter.dispatch !== 'function') {
-    return blockedResult(request, 'adapter_missing', { stage: '能力探测', detail: `没有 ${AGENT_LABELS[request.targetAgent]} 的适配器，什么都没有执行` });
+    return normalizeResult(request, blockedResult(request, 'adapter_missing', { stage: '能力探测', detail: `没有 ${AGENT_LABELS[request.targetAgent]} 的适配器，什么都没有执行` }), mode);
   }
   let caps = null;
   try {
     caps = typeof adapter.capabilities === 'function' ? await adapter.capabilities() : null;
   } catch (err) {
-    return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: `能力探测时出错（${errorName(err)}）` });
+    return normalizeResult(request, blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: `能力探测时出错（${errorName(err)}）` }), mode);
   }
-  // 能力结果只认几个受控字段：原因码要在闭集里，阶段名要在闭集里，细节 / 下一步只能是字符串；available 必须明确是 true
+  // 能力结果只认几个受控字段：原因码要在闭集里，阶段名要在闭集里，细节 / 下一步只能是字符串；available 必须明确是 true。
+  // 提前返回同样过 normalizeResult：模型 / 强度绑定请求，文字夹带任务说明的换成静态说明，阶段与下一步受控
   if (caps !== null && caps !== undefined && (typeof caps !== 'object' || Array.isArray(caps))) {
-    return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（不是一个对象），什么都没有执行' });
+    return normalizeResult(request, blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（不是一个对象），什么都没有执行' }), mode, { leakStage: '能力探测' });
   }
   const known = caps && typeof caps === 'object' ? caps : null;
   if (known && known.available !== true) {
     if (known.available === false) {
-      return blockedResult(request, Object.hasOwn(ERROR_CODES, known.errorCode) ? known.errorCode : 'protocol_unsupported', {
+      return normalizeResult(request, blockedResult(request, Object.hasOwn(ERROR_CODES, known.errorCode) ? known.errorCode : 'protocol_unsupported', {
         stage: safeStage(known.errorStage, '能力探测'), detail: textOr(known.detail, null), nextStep: textOr(known.nextStep, null),
-      });
+      }), mode, { leakStage: '能力探测' });
     }
-    return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（没有明确说可用），什么都没有执行' });
+    return normalizeResult(request, blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（没有明确说可用），什么都没有执行' }), mode, { leakStage: '能力探测' });
   }
   // client-required 但目标端没有可信的桌面侧会话列表：建会话之前就阻断，不调用 dispatch
   const desktop = known?.clientRequired;
   if (mode === CLIENT_REQUIRED && desktop && typeof desktop === 'object' && desktop.supported === false) {
     const label = AGENT_LABELS[request.targetAgent];
-    return blockedResult(request, 'client_visibility_unconfirmed', {
+    return normalizeResult(request, blockedResult(request, 'client_visibility_unconfirmed', {
       stage: '能力探测',
       detail: textOr(desktop.detail, `${label} 没有可信的桌面侧会话列表，无法在发送前确认会话可见`),
       nextStep: textOr(desktop.nextStep, `打开 ${label} 客户端确认会话是否在列表里；确认前不报告为成功，也不要改用普通 CLI 代替`),
-    });
+    }), mode, { leakStage: '能力探测' });
   }
 
   // 进度回调：适配器拿到的不是调用方给的函数，而是这里的包装——每一条都按结果契约重建、绑定这次请求、过同一道可见性闸门

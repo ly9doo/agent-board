@@ -219,7 +219,7 @@ test('skills-installer: 生成的派发脚本按偏好文件设默认模型（�
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
-    const installer = createSkillsInstaller({ home, dispatchModels: () => ({ codex: ['gpt-6.1-sol', 'gpt-5.6-sol'] }) });
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'antigravity', dispatchModels: () => ({ codex: ['gpt-6.1-sol', 'gpt-5.6-sol'] }) });
     installer.install({ items: ['delegate-to-codex'], memoryDir });
     const script = path.join(installer.pluginDir(), 'skills/delegate-to-codex/scripts/codex-dispatch.sh');
     const syntax = spawnSync('bash', ['-n', script], { encoding: 'utf8' });
@@ -238,19 +238,19 @@ test('skills-installer: 生成的派发脚本按偏好文件设默认模型（�
       return at < 0 ? null : args[at + 1];
     };
 
-    assert.equal(modelOf(run(['exec', '--board-visible', 'hello'])), 'gpt-6.1-sol', '不加 --model：用偏好里的第一个');
-    assert.equal(modelOf(run(['exec', '--board-visible', '--model', 'gpt-other', 'hello'])), 'gpt-other', '--model 临时换模型');
-    assert.equal(modelOf(run(['exec', '--board-visible', 'hello'], { CODEX_DISPATCH_MODEL: 'env-model' })), 'env-model', '环境变量也可以临时换');
-    assert.equal(modelOf(run(['resume', '--board-visible', '--last', 'hello'])), 'gpt-6.1-sol', '续跑旧会话同样生效');
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'])), 'gpt-6.1-sol', '不加 --model：用偏好里的第一个');
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--model', 'gpt-other', 'hello'])), 'gpt-other', '--model 临时换模型');
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'], { CODEX_DISPATCH_MODEL: 'env-model' })), 'env-model', '环境变量也可以临时换');
+    assert.equal(modelOf(run(['resume', '--primary', 'antigravity', '--board-visible', '--last', 'hello'])), 'gpt-6.1-sol', '续跑旧会话同样生效');
 
     // 偏好文件坏了、清单为空、文件不存在：都不传 -m，用 Codex 自己的默认模型
     const pref = path.join(installer.pluginDir(), PREF_REL.codex);
     fs.writeFileSync(pref, '{ not json');
-    assert.equal(modelOf(run(['exec', '--board-visible', 'hello'])), null);
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'])), null);
     fs.writeFileSync(pref, dispatchPreferenceJson('codex', []));
-    assert.equal(modelOf(run(['exec', '--board-visible', 'hello'])), null);
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'])), null);
     fs.rmSync(pref);
-    assert.equal(modelOf(run(['exec', '--board-visible', 'hello'])), null);
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'])), null);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -339,20 +339,54 @@ test('skills-installer: 派发脚本按插件根 dispatch-plan.json 的任务路
       },
     }, null, 2));
 
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--task', 'implement', 'hello'])), effortOf(run(['exec', '--board-visible', '--task', 'implement', 'hello']))], ['gpt-plan', 'high'], '--task implement 取路由的模型与推理强度');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--task', 'review', 'hello'])), effortOf(run(['exec', '--board-visible', '--task', 'review', 'hello']))], [null, 'xhigh'], '路由里 model 为空串 = 不指定模型，只带强度');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--task', 'debug', 'hello'])), effortOf(run(['exec', '--board-visible', '--task', 'debug', 'hello']))], ['gpt-6.1-sol', null], '任务派给 zcode 时不取它的路由，回落旧版偏好');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', 'hello'])), effortOf(run(['exec', '--board-visible', 'hello']))], ['gpt-6.1-sol', null], '不带 --task 只用旧版偏好');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--task', 'implement', '--model', 'gpt-cli', 'hello'])), effortOf(run(['exec', '--board-visible', '--task', 'implement', '--model', 'gpt-cli', 'hello']))], ['gpt-cli', 'high'], '--model 优先于路由（强度仍取路由）');
-    assert.equal(effortOf(run(['exec', '--board-visible', '--task', 'implement', '--effort', 'low', 'hello'])), 'low', '--effort 优先于路由');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--task', 'implement', 'hello'], { CODEX_DISPATCH_MODEL: 'env-m' })), effortOf(run(['exec', '--board-visible', '--task', 'implement', 'hello'], { CODEX_DISPATCH_EFFORT: 'env-e' }))], ['env-m', 'env-e'], '环境变量优先于路由');
-    assert.deepEqual([modelOf(run(['resume', '--board-visible', '--last', '--task', 'implement', 'hi'])), effortOf(run(['resume', '--board-visible', '--last', '--task', 'implement', 'hi']))], ['gpt-plan', 'high'], 'resume 同样生效');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello']))], ['gpt-plan', 'high'], '--task implement 取路由的模型与推理强度');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'review', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'review', 'hello']))], [null, 'xhigh'], '路由里 model 为空串 = 不指定模型，只带强度');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'debug', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'debug', 'hello']))], ['gpt-6.1-sol', null], '任务派给 zcode 时不取它的路由，回落旧版偏好');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', 'hello']))], ['gpt-6.1-sol', null], '不带 --task 只用旧版偏好');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', '--model', 'gpt-cli', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', '--model', 'gpt-cli', 'hello']))], ['gpt-cli', 'high'], '--model 优先于路由（强度仍取路由）');
+    assert.equal(effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', '--effort', 'low', 'hello'])), 'low', '--effort 优先于路由');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello'], { CODEX_DISPATCH_MODEL: 'env-m' })), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello'], { CODEX_DISPATCH_EFFORT: 'env-e' }))], ['env-m', 'env-e'], '环境变量优先于路由');
+    assert.deepEqual([modelOf(run(['resume', '--primary', 'antigravity', '--board-visible', '--last', '--task', 'implement', 'hi'])), effortOf(run(['resume', '--primary', 'antigravity', '--board-visible', '--last', '--task', 'implement', 'hi']))], ['gpt-plan', 'high'], 'resume 同样生效');
 
-    // 路由文件坏了 / 不存在：回落旧版偏好，不报错
+    // 路由文件坏了 / 不存在：显式 --board-visible 的旧方式核对不了入口身份与路由 → 阻断（退出码 6），不启动 codex，也不再回落旧版偏好
+    const raw = (args) => spawnSync('bash', [script, ...args], { cwd: home, encoding: 'utf8', env: { ...process.env, CODEX_BIN: stub } });
     fs.writeFileSync(planFile, '{ not json');
-    assert.equal(modelOf(run(['exec', '--board-visible', '--task', 'implement', 'hello'])), 'gpt-6.1-sol');
+    const brokenRoute = raw(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello']);
+    assert.deepEqual([brokenRoute.status, brokenRoute.stdout, /入口身份 --primary antigravity 与分工路由里的主 Agent（unknown）不一致/.test(brokenRoute.stderr), /不是操作系统级鉴权/.test(brokenRoute.stderr)], [6, '', true, true], brokenRoute.stderr);
     fs.rmSync(planFile);
-    assert.equal(modelOf(run(['exec', '--board-visible', '--task', 'implement', 'hello'])), 'gpt-6.1-sol');
+    const noRoute = raw(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello']);
+    assert.deepEqual([noRoute.status, noRoute.stdout], [6, ''], noRoute.stderr);
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('skills-installer: 生成的 bash 派发脚本里，变量后面紧跟多字节字符时一律带花括号（macOS 自带的 bash 3.2 在 UTF-8 locale 下会把紧跟 $VAR 的多字节字符的第一个字节并进变量名，报 unbound variable）；显式 --board-visible 与路由里的主 Agent 不一致时在 UTF-8 locale 下也是阻断并说明原因', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'antigravity' });
+    installer.install({ items: ['delegate-to-codex', 'delegate-to-zcode'], memoryDir });
+    const scripts = ['delegate-to-codex/scripts/codex-dispatch.sh', 'delegate-to-zcode/scripts/zcode-dispatch.sh'].map((rel) => path.join(installer.pluginDir(), 'skills', rel));
+    // 静态检查：非注释行里没有 $VAR 直接挨着非 ASCII 字符的写法（注释与单引号 heredoc 里的内容 bash 不展开，不算）
+    for (const script of scripts) {
+      const offenders = fs.readFileSync(script, 'utf8').split('\n')
+        .filter((line) => !/^\s*#/.test(line))
+        .filter((line) => /\$[A-Za-z_][A-Za-z0-9_]*[^\u0000-\u007f]/.test(line));
+      assert.deepEqual(offenders, [], path.basename(script));
+    }
+    // 实跑：显式 --board-visible 且与路由里的主 Agent 不一致 → 退出码 6 并说明原因（不是 unbound variable 的退出码 1）；什么都不启动。
+    // 假的 codex 必须存在且可执行——脚本找不到它会回落到真实的 Codex
+    const stub = path.join(home, 'fake-codex.sh');
+    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
+    fs.chmodSync(stub, 0o755);
+    assert.equal((fs.statSync(stub).mode & 0o111) !== 0, true, '假的 codex 可执行');
+    for (const locale of ['C.UTF-8', 'en_US.UTF-8']) {
+      for (const script of scripts) {
+        const res = spawnSync('bash', [script, 'exec', '--primary', 'zcode', '--board-visible', 'hello'], { cwd: home, encoding: 'utf8', env: { ...CLEAN_ENV, HOME: home, CODEX_BIN: stub, AGENT_BOARD_NODE: process.execPath, LANG: locale, LC_ALL: locale } });
+        assert.deepEqual([res.status, res.stdout, /unbound variable/.test(res.stderr), /入口身份 --primary zcode 与分工路由里的主 Agent（antigravity）不一致/.test(res.stderr), /不是操作系统级鉴权/.test(res.stderr)], [6, '', false, true, true], `${path.basename(script)} @ ${locale}: ${res.stderr}`);
+      }
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -425,7 +459,7 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
     assert.deepEqual([text.charCodeAt(0), text.includes('\r'), usesPython(text), fs.existsSync(path.join(scripts, 'codex-dispatch.sh'))], [0xFEFF, false, false, true], '以 UTF-8 BOM 开头、LF 换行、不依赖 python3；bash 版也一起装');
     assert.match(fs.readFileSync(path.join(installer.pluginDir(), 'skills/delegate-to-codex/SKILL.md'), 'utf8'), /codex-dispatch\.ps1/, '技能说明里给出 Windows 的调用方式');
 
-    const stub = writeStub(home, 'fake-codex', ['CODEX_DISPATCH_MODEL'], 7);
+    const stub = writeStub(home, 'fake-codex', ['CODEX_DISPATCH_MODEL', 'AGENT_BOARD_DISPATCHED'], 7);
     const outFile = path.join(home, 'stub-out.json');
     const baseEnv = { ...process.env, CODEX_BIN: stub, CODEX_DISPATCH_MODEL: '', CODEX_DISPATCH_EFFORT: '', STUB_OUT: outFile };
     /** 运行一次：退出码必须是桩的 7（验证透传），返回桩实际收到的参数与标准输入。 */
@@ -463,52 +497,69 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
     }, null, 2));
 
     // 路由：implement 派给 codex（带模型与强度）；debug 派给 zcode（不取）；review 派给 codex（只有强度）
-    const routed = run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello']);
+    const routed = run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello']);
     assert.deepEqual([modelOf(routed), effortOf(routed)], ['gpt-plan', 'high'], '--task implement 取路由的模型与推理强度');
     assert.deepEqual(routed.argv, [...head, '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', ...tail, '-'], '参数与 bash 版一致，-m 与 -c model_reasoning_effort=… 按路由传');
     assert.equal(promptOf(routed), psWithPreamble('hello'), '任务说明经标准输入传入，前带前言');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'review', 'hello'])), effortOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'review', 'hello']))], [null, 'xhigh'], '路由里 model 为空串 = 不指定模型，只带强度');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'debug', 'hello'])), effortOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'debug', 'hello']))], ['gpt-6.1-sol', null], '任务派给 zcode 时不取它的路由，回落旧版偏好');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--cwd', home, 'hello'])), effortOf(run(['exec', '--board-visible', '--cwd', home, 'hello']))], ['gpt-6.1-sol', null], '不带 --task 只用旧版偏好');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', '--model', 'gpt-cli', 'hello'])), effortOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', '--model', 'gpt-cli', 'hello']))], ['gpt-cli', 'high'], '--model 优先于路由（强度仍取路由）');
-    assert.equal(effortOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', '--effort', 'low', 'hello'])), 'low', '--effort 优先于路由');
-    assert.deepEqual([modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_MODEL: 'env-m' })), effortOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_EFFORT: 'env-e' }))], ['env-m', 'env-e'], '环境变量优先于路由');
-    const resumed = run(['resume', '--board-visible', '--last', '--task', 'implement', 'hi']);
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'review', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'review', 'hello']))], [null, 'xhigh'], '路由里 model 为空串 = 不指定模型，只带强度');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'debug', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'debug', 'hello']))], ['gpt-6.1-sol', null], '任务派给 zcode 时不取它的路由，回落旧版偏好');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hello']))], ['gpt-6.1-sol', null], '不带 --task 只用旧版偏好');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', '--model', 'gpt-cli', 'hello'])), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', '--model', 'gpt-cli', 'hello']))], ['gpt-cli', 'high'], '--model 优先于路由（强度仍取路由）');
+    assert.equal(effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', '--effort', 'low', 'hello'])), 'low', '--effort 优先于路由');
+    assert.deepEqual([modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_MODEL: 'env-m' })), effortOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { CODEX_DISPATCH_EFFORT: 'env-e' }))], ['env-m', 'env-e'], '环境变量优先于路由');
+    const resumed = run(['resume', '--primary', 'antigravity', '--board-visible', '--last', '--task', 'implement', 'hi']);
     assert.deepEqual([modelOf(resumed), effortOf(resumed)], ['gpt-plan', 'high'], 'resume 同样生效');
     assert.deepEqual(resumed.argv, ['exec', 'resume', '--all', '-m', 'gpt-plan', '-c', 'model_reasoning_effort=high', '--last', '-'], 'resume 的参数顺序与 bash 版一致');
     assert.equal(promptOf(resumed), psWithPreamble('hi'), 'resume 同样带前言');
 
-    // 没有路由也没有旧版偏好：不带 -m（删掉两个文件）
-    fs.rmSync(planFile);
+    // 没有任务路由也没有旧版偏好：不带 -m（路由文件里只留主 Agent——显式 --board-visible 的旧方式要靠它核对入口身份；删掉偏好文件）
+    fs.writeFileSync(planFile, JSON.stringify({ maintainedBy: 'agent-board', primaryAgent: 'antigravity' }));
     fs.rmSync(prefFile);
-    assert.equal(modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'])), null, '没有路由、没有偏好文件时不带 -m');
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'])), null, '没有任务路由、没有偏好文件时不带 -m');
     // 偏好文件坏了：不报错，也不带 -m
     fs.writeFileSync(prefFile, '{ not json');
-    assert.equal(modelOf(run(['exec', '--board-visible', '--cwd', home, 'hello'])), null);
-    // 路由文件坏了：回落旧版偏好，不报错
+    assert.equal(modelOf(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hello'])), null);
+    // 路由文件坏了 / 没了：核对不了入口身份 → 阻断（退出码 6），不启动 codex，也不再回落旧版偏好
     fs.writeFileSync(prefFile, dispatchPreferenceJson('codex', ['gpt-6.1-sol', 'gpt-5.6-sol']));
-    fs.writeFileSync(planFile, '{ not json');
-    assert.equal(modelOf(run(['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'])), 'gpt-6.1-sol');
+    for (const [label, plan] of [['坏了', '{ not json'], ['不存在', null]]) {
+      if (plan) fs.writeFileSync(planFile, plan); else fs.rmSync(planFile);
+      fs.rmSync(outFile, { force: true });
+      const blocked = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { cwd: home, env: baseEnv });
+      assert.deepEqual([blocked.status, fs.existsSync(outFile), /入口身份 --primary antigravity 与分工路由里的主 Agent（unknown）不一致/.test(blocked.stderr), /不是操作系统级鉴权/.test(blocked.stderr)], [6, false, true, true], `路由文件${label}`);
+    }
+    // 只留主 Agent 的路由：后面不带 --task 的用例回落到上面恢复的旧版偏好
+    fs.writeFileSync(planFile, JSON.stringify({ maintainedBy: 'agent-board', primaryAgent: 'antigravity' }));
 
     // 提示词省略：脚本按 UTF-8 读进标准输入，加上前言后经标准输入传给 codex（含中文与换行）。
     // 假的 codex 是 .cmd 包装（npm 全局安装的 codex.cmd 就是）：说明要是走参数，cmd.exe 会在第一个换行处把它截断，任务就丢了
-    const piped = run(['exec', '--board-visible', '--cwd', home], {}, '第一行\nsecond line\n');
+    const piped = run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home], {}, '第一行\nsecond line\n');
     assert.deepEqual([piped.argv.at(-1), promptOf(piped)], ['-', psWithPreamble('第一行\nsecond line\n').trimEnd()], '多行的任务说明完整到达');
     // 可选项：--write 切到 workspace-write 并挂载共享记忆目录；--worktree / --ephemeral / --out 原样传递。
-    // 此时路由文件是坏的，所以模型回落到上面恢复的旧版偏好
-    const written = run(['exec', '--board-visible', '--cwd', home, '--write', '--worktree', '--ephemeral', '--out', path.join(home, 'last-message.md')]);
+    // 此时路由里没有任务路由，所以模型回落到上面恢复的旧版偏好
+    const written = run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--write', '--worktree', '--ephemeral', '--out', path.join(home, 'last-message.md')]);
     assert.deepEqual(written.argv, ['exec', '-C', home, '-s', 'workspace-write', '--add-dir', memoryDir, '--worktree', '--ephemeral', '-m', 'gpt-6.1-sol', '-o', path.join(home, 'last-message.md'), ...tail, '-']);
     // review 子命令：切到 --cwd 再调用 codex review；带提示词时同样经标准输入传入（不加前言）
-    assert.deepEqual(run(['review', '--board-visible', '--cwd', home, '--uncommitted']).argv, ['review', '--uncommitted', '-']);
-    const reviewed = run(['review', '--board-visible', '--cwd', home, 'check this']);
+    assert.deepEqual(run(['review', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--uncommitted']).argv, ['review', '--uncommitted', '-']);
+    const reviewed = run(['review', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'check this']);
     assert.deepEqual([reviewed.argv, promptOf(reviewed)], [['review', '-'], 'check this']);
 
     // 找不到 codex：显式 --board-visible 的旧方式明确报错并以 1 退出（PATH 只留系统目录，常见安装位置也指到不存在的目录）
-    const missing = runPowerShell(script, ['exec', '--board-visible'], { cwd: home, env: { ...baseEnv, CODEX_BIN: path.join(home, 'nope', 'codex.exe'), PATH: SYSTEM_PATH, APPDATA: path.join(home, 'no-roaming'), LOCALAPPDATA: path.join(home, 'no-local') } });
+    const missing = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible'], { cwd: home, env: { ...baseEnv, CODEX_BIN: path.join(home, 'nope', 'codex.exe'), PATH: SYSTEM_PATH, APPDATA: path.join(home, 'no-roaming'), LOCALAPPDATA: path.join(home, 'no-local') } });
     assert.deepEqual([missing.status, /Codex CLI not found/.test(missing.stderr)], [1, true]);
     // 用法与未知子命令
     const usage = runPowerShell(script, ['bogus'], { cwd: home, env: baseEnv });
     assert.deepEqual([usage.status, /unknown subcommand/.test(usage.stderr), /codex-dispatch\.ps1 exec/.test(usage.stdout)], [1, true, true]);
+    // 入口身份：缺失 / 不合法 → 参数错误（退出码 2），不启动 codex（桩没有写出结果文件）；与路由里的主 Agent 不一致 → 阻断（退出码 6）
+    for (const args of [['exec', 'hello'], ['exec', '--primary', 'claude', 'hello'], ['resume', '--last', 'hi'], ['review', '--uncommitted']]) {
+      fs.rmSync(outFile, { force: true });
+      const refused = runPowerShell(script, args, { cwd: home, env: baseEnv });
+      assert.deepEqual([refused.status, fs.existsSync(outFile), /缺少 --primary/.test(refused.stderr), /不是操作系统级鉴权/.test(refused.stderr)], [2, false, true, true], args.join(' '));
+    }
+    fs.rmSync(outFile, { force: true });
+    const mismatch = runPowerShell(script, ['exec', '--primary', 'zcode', '--board-visible', 'hello'], { cwd: home, env: baseEnv });
+    assert.deepEqual([mismatch.status, fs.existsSync(outFile), /与分工路由里的主 Agent（antigravity）不一致/.test(mismatch.stderr)], [6, false, true], mismatch.stderr);
+    // 大小写与首尾空白：规范化后与路由一致，子进程拿到的标记是规范化后的身份
+    assert.equal(run(['exec', '--primary', ' Antigravity ', '--board-visible', '--cwd', home, 'hello']).env.AGENT_BOARD_DISPATCHED, 'antigravity');
 
     // list-threads：读 ~/.codex/session_index.jsonl，每个线程取最新的一行，坏行跳过，可按关键字过滤
     fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
@@ -528,11 +579,11 @@ test('skills-installer: codex-dispatch.ps1 按插件根 dispatch-plan.json 的�
   }
 });
 
-test('skills-installer: zcode-dispatch.ps1 用 Node 运行安装目录里的 zcode.cjs，并把 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE 指向内置提供方模板；沙箱里用假的 node 验证', { skip: needsPowerShell }, () => {
+test('skills-installer: zcode-dispatch.ps1 用 Node 运行安装目录里的 zcode.cjs，并把 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE 指向内置提供方模板（显式 --board-visible 的无头方式；缺省的协议路径与 bash 版走同一个派发助手，见 bash 版用例）；沙箱里用假的 node 验证', { skip: needsPowerShell }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
-    const installer = createSkillsInstaller({ home });
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'antigravity' });
     installer.install({ items: ['delegate-to-zcode'], memoryDir });
     const script = path.join(installer.pluginDir(), 'skills/delegate-to-zcode/scripts/zcode-dispatch.ps1');
     const text = fs.readFileSync(script, 'utf8');
@@ -558,48 +609,58 @@ test('skills-installer: zcode-dispatch.ps1 用 Node 运行安装目录里的 zco
     };
     const common = ['--cwd', home, '--mode', 'plan', '--locale', 'zh-CN', '--no-color'];
 
-    // 默认只读（--mode plan）；提示词作为参数传给 zcode.cjs（--cwd 显式传入：PowerShell 会把临时目录的 8.3 短路径名还原成长名）。
+    // 入口身份：缺失 / 不合法 → 参数错误（退出码 2），什么都不启动（桩没有写出结果文件）；与路由里的主 Agent 不一致 → 阻断（退出码 6）
+    for (const args of [['exec', 'hi'], ['exec', '--primary', 'claude', 'hi'], ['resume', '--last', 'hi']]) {
+      fs.rmSync(outFile, { force: true });
+      const refused = runPowerShell(script, args, { cwd: home, env: baseEnv });
+      assert.deepEqual([refused.status, fs.existsSync(outFile), /缺少 --primary/.test(refused.stderr), /不是操作系统级鉴权/.test(refused.stderr)], [2, false, true, true], args.join(' '));
+    }
+    fs.rmSync(outFile, { force: true });
+    const mismatch = runPowerShell(script, ['exec', '--primary', 'zcode', '--board-visible', 'hi'], { cwd: home, env: baseEnv });
+    assert.deepEqual([mismatch.status, fs.existsSync(outFile), /与分工路由里的主 Agent（antigravity）不一致/.test(mismatch.stderr)], [6, false, true], mismatch.stderr);
+
+    // 无头方式（显式 --board-visible）默认只读（--mode plan）；提示词作为参数传给 zcode.cjs（--cwd 显式传入：PowerShell 会把临时目录的 8.3 短路径名还原成长名）。
     // 入口脚本就是被 node 运行的那一个：桩用 __filename 报告
-    const plain = run(['exec', '--cwd', home, 'hello world']);
+    const plain = run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hello world']);
     assert.deepEqual([plain.script, plain.argv], [entry, [...common, '--prompt', psWithPreamble('hello world')]]);
     assert.equal(plain.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, providerFile, '不建软链接：用环境变量把应用包内置模板的位置告诉 zcode.cjs');
     // --write 切到 --mode yolo；--max-turns 原样传递
-    assert.deepEqual(run(['exec', '--cwd', home, '--write', '--max-turns', '3', 'do it']).argv, ['--cwd', home, '--mode', 'yolo', '--locale', 'zh-CN', '--no-color', '--max-turns', '3', '--prompt', psWithPreamble('do it')]);
+    assert.deepEqual(run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--write', '--max-turns', '3', 'do it']).argv, ['--cwd', home, '--mode', 'yolo', '--locale', 'zh-CN', '--no-color', '--max-turns', '3', '--prompt', psWithPreamble('do it')]);
     // 续跑：--last → --continue；--session → --resume（都排在 --prompt 前面）
-    assert.deepEqual(run(['resume', '--cwd', home, '--last', 'continue']).argv, [...common, '--continue', '--prompt', psWithPreamble('continue')]);
-    assert.deepEqual(run(['resume', '--cwd', home, '--session', 'sess_abc', 'continue']).argv, [...common, '--resume', 'sess_abc', '--prompt', psWithPreamble('continue')]);
+    assert.deepEqual(run(['resume', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--last', 'continue']).argv, [...common, '--continue', '--prompt', psWithPreamble('continue')]);
+    assert.deepEqual(run(['resume', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--session', 'sess_abc', 'continue']).argv, [...common, '--resume', 'sess_abc', '--prompt', psWithPreamble('continue')]);
     // 提示词省略：从标准输入读全部内容，按 UTF-8 解码后作为 --prompt 传入（含中文与换行）
-    const piped = run(['exec'], {}, '请先阅读 MEMORY.md\n第二行\n');
+    const piped = run(['exec', '--primary', 'antigravity', '--board-visible'], {}, '请先阅读 MEMORY.md\n第二行\n');
     assert.deepEqual(piped.argv.slice(-2), ['--prompt', psWithPreamble('请先阅读 MEMORY.md\n第二行\n')]);
     // --out：标准输出既打印又写进文件（UTF-8，无 BOM），退出码仍是假 node 的
     const savedFile = path.join(home, 'out', 'last-message.md');
-    const saved = runPowerShell(script, ['exec', '--out', savedFile, 'hi'], { cwd: home, env: baseEnv });
+    const saved = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', '--out', savedFile, 'hi'], { cwd: home, env: baseEnv });
     assert.equal(saved.status, 5, saved.stderr);
     assert.deepEqual([fs.readFileSync(savedFile, 'utf8'), fs.readFileSync(savedFile).subarray(0, 3).toString('hex')], ['stub output line\n中文输出：来自假 Agent\n', '737475'], '文件内容是假 node 的标准输出，没有 BOM');
     assert.match(saved.stdout, /stub output line/, '同时照常打印到标准输出');
     // 已经设置过 ZCODE_BUILTIN_PROVIDER_CONFIG_FILE 时不覆盖
-    assert.equal(run(['exec', 'hi'], { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: path.join(home, 'custom', 'builtin.json') }).env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, path.join(home, 'custom', 'builtin.json'));
+    assert.equal(run(['exec', '--primary', 'antigravity', '--board-visible', 'hi'], { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: path.join(home, 'custom', 'builtin.json') }).env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE, path.join(home, 'custom', 'builtin.json'));
     // 没给 AGENT_BOARD_ZCODE_APP：在 %LOCALAPPDATA%\Programs\ZCode 下找安装目录
     const localApp = path.join(home, 'Local', 'Programs', 'ZCode');
     fs.cpSync(app, localApp, { recursive: true });
-    const found = run(['exec', '--cwd', home, 'hi'], { AGENT_BOARD_ZCODE_APP: '', LOCALAPPDATA: path.join(home, 'Local') });
+    const found = run(['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hi'], { AGENT_BOARD_ZCODE_APP: '', LOCALAPPDATA: path.join(home, 'Local') });
     assert.deepEqual([found.script, found.env.ZCODE_BUILTIN_PROVIDER_CONFIG_FILE], [path.join(localApp, 'resources', 'glm', 'zcode.cjs'), path.join(localApp, 'resources', 'config', 'provider', 'zcode-builtin.json')]);
     // 找不到 ZCode：明确报错并以 1 退出
-    const noApp = runPowerShell(script, ['exec', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_ZCODE_APP: path.join(home, 'nope'), LOCALAPPDATA: path.join(home, 'no-local'), ProgramFiles: path.join(home, 'no-pf') } });
+    const noApp = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_ZCODE_APP: path.join(home, 'nope'), LOCALAPPDATA: path.join(home, 'no-local'), ProgramFiles: path.join(home, 'no-pf') } });
     assert.deepEqual([noApp.status, /ZCode desktop app not found/.test(noApp.stderr)], [1, true]);
     // 找不到 Node：明确报错并以 1 退出
-    const noNode = runPowerShell(script, ['exec', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: path.join(home, 'nope', 'node.exe'), PATH: SYSTEM_PATH } });
+    const noNode = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: path.join(home, 'nope', 'node.exe'), PATH: SYSTEM_PATH } });
     assert.deepEqual([noNode.status, /Node binary not found/.test(noNode.stderr)], [1, true]);
     // resume 必须带 --session 或 --last；过长的提示词在 Windows 上放不进命令行
-    assert.deepEqual([runPowerShell(script, ['resume', 'hi'], { cwd: home, env: baseEnv }).status, /resume requires/.test(runPowerShell(script, ['resume', 'hi'], { cwd: home, env: baseEnv }).stderr)], [1, true]);
-    const tooLong = runPowerShell(script, ['exec', 'a'.repeat(31000)], { cwd: home, env: baseEnv });
+    assert.deepEqual([runPowerShell(script, ['resume', '--primary', 'antigravity', '--board-visible', 'hi'], { cwd: home, env: baseEnv }).status, /resume requires/.test(runPowerShell(script, ['resume', '--primary', 'antigravity', '--board-visible', 'hi'], { cwd: home, env: baseEnv }).stderr)], [1, true]);
+    const tooLong = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', 'a'.repeat(31000)], { cwd: home, env: baseEnv });
     assert.deepEqual([tooLong.status, /too long/.test(tooLong.stderr)], [1, true]);
     // Node 是 .cmd 包装（比如 ZCode 自己的 node-fallback）时：多行的任务说明会被 cmd.exe 在换行处截断，脚本直接报错；单行的照常可用
     const nodeShim = path.join(home, 'node-shim.cmd');
     fs.writeFileSync(nodeShim, `@echo off\r\n"${process.execPath}" %*\r\n`);
-    const multiLine = runPowerShell(script, ['exec', '--cwd', home, 'line one\nline two'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: nodeShim } });
+    const multiLine = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'line one\nline two'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: nodeShim } });
     assert.deepEqual([multiLine.status, /multi-line prompt cannot be passed/.test(multiLine.stderr)], [1, true]);
-    const singleLine = runPowerShell(script, ['exec', '--cwd', home, 'one line'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: nodeShim } });
+    const singleLine = runPowerShell(script, ['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'one line'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: nodeShim } });
     assert.equal(singleLine.status, 5, singleLine.stderr || singleLine.stdout);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -794,6 +855,16 @@ test('skills-installer: 两个派发技能的说明都写着「什么时候该�
         assert.match(md, new RegExp('`effective` 里路由给 ' + label + ' 的任务类型（`implement` 开发实现、`debug` 排查问题与解 bug、`review` 代码评审），用户没有另说时直接用本技能派给 ' + label));
         assert.match(md, /用户当面指定了谁来做的（“你自己做”“让 .* 干”），听用户的/);
         assert.match(md, /主 Agent 是 Agent Board「记忆配置 → 2\. 选择主 Agent」里选定的那一端（分工路由 `dispatch-plan\.json` 的 `primaryAgent`）/);
+        // 入口身份：调用方按当前客户端固定填写 --primary，缺失 / 不合法阻断，与路由核对；说明里写明这是本机的编排约定、不是操作系统级鉴权
+        assert.match(md, /\*\*调用派发脚本必须带 `--primary <你的身份>`\*\*（bash 与 PowerShell 脚本一样，两个派发技能一样）/);
+        assert.match(md, /从 Codex 里调用填 `codex`，从 ZCode 里填 `zcode`，从 Gemini 里填 `gemini`，从 Antigravity 里填 `antigravity`/);
+        assert.match(md, /缺失或不合法 → 参数错误（退出码 2），什么都不启动；与路由里的主 Agent 不一致 → 阻断（退出码 6），任务不发出/);
+        assert.match(md, /身份不从路由文件里读、不由任务说明自报——同一个技能包可以由不同的主 Agent 读取.*这是本机的编排约定，不是操作系统级鉴权/);
+        // 调用示例：派给 Codex 的技能从 ZCode 里调用、派给 ZCode 的技能从 Codex 里调用（主 Agent 不会派给自己），bash 与 PowerShell 两个示例都带 --primary
+        const caller = agent === 'codex' ? 'zcode' : 'codex';
+        assert.match(md, new RegExp(`从 ${agent === 'codex' ? 'ZCode' : 'Codex'} 里调用」写成（\`--primary ${caller}\`）`));
+        assert.ok(md.includes(`exec \\\n  --primary ${caller} \\\n  --task `), `${base} delegate-to-${agent} 的 bash 示例`);
+        assert.ok(md.includes(`exec \`\n  --primary ${caller} \`\n  --task `), `${base} delegate-to-${agent} 的 PowerShell 示例`);
       }
     }
     const rule = fs.readFileSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'rules', 'shared-memory.md'), 'utf8');
@@ -827,8 +898,9 @@ test('skills-installer: 防循环派发——被派发出来的会话里再调�
       assert.match(refused.stderr, /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=antigravity）.*循环派发/);
     }
 
-    // 正常派发（显式 --board-visible 的旧方式）：子进程拿到 AGENT_BOARD_DISPATCHED = 路由里记的主 Agent，层数 +1；任务说明前带前言；模型取自技能目录里脚本同目录的分工路由
-    const ok = run(['exec', '--board-visible', '--task', 'implement', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
+    // 正常派发（显式 --board-visible 的旧方式）：子进程拿到 AGENT_BOARD_DISPATCHED = 调用方经 --primary 声明、并已与路由核对过的入口身份，层数 +1；
+    // 任务说明前带前言；模型取自技能目录里脚本同目录的分工路由
+    const ok = run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
     assert.equal(ok.status, 0, ok.stderr);
     assert.match(ok.stdout, /\nENV:antigravity:1\n/, ok.stdout);
     assert.match(ok.stdout, new RegExp(`ARG<<${PREAMBLE_HEAD}[^\\n]*\\n\\nhello>>\\n`), '参数传入的任务说明前加了前言');
@@ -836,7 +908,7 @@ test('skills-installer: 防循环派发——被派发出来的会话里再调�
 
     // 标准输入传入任务说明：同样加前言
     // 不带任务说明参数、从标准输入传入（技能说明里的用法）：同样加前言
-    const viaStdin = run(['exec', '--board-visible'], {}, 'read-only task');
+    const viaStdin = run(['exec', '--primary', 'antigravity', '--board-visible'], {}, 'read-only task');
     assert.equal(viaStdin.status, 0, viaStdin.stderr);
     assert.match(viaStdin.stdout, new RegExp(`STDIN<<${PREAMBLE_HEAD}[^\\n]*\\n\\nread-only task>>\\n`));
     assert.match(viaStdin.stdout, /\nENV:antigravity:1\n/);
@@ -871,33 +943,46 @@ test('skills-installer: ZCode 派发脚本同样拒绝从被派发的会话里�
     assert.equal(refused.status, 1);
     assert.match(refused.stderr, /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=codex）.*循环派发/);
 
+    // 入口身份缺失 / 不合法：参数错误（退出码 2），不调助手、不起无头入口，也不往 ~/.zcode 写任何东西（入口软链接在身份校验之后才建）
+    for (const args of [['exec', 'hello'], ['exec', '--primary', 'claude', 'hello'], ['exec', '--primary', '', 'hello'], ['resume', '--last', 'hello'], ['exec', '--board-visible', 'hello']]) {
+      const noIdentity = run(args);
+      assert.deepEqual([noIdentity.status, noIdentity.stdout.includes('ARG<<'), /缺少 --primary/.test(noIdentity.stderr), /不是操作系统级鉴权/.test(noIdentity.stderr), fs.existsSync(path.join(home, '.zcode'))], [2, false, true, true, false], args.join(' '));
+    }
+    // 与路由里的主 Agent 不一致：显式 --board-visible 的无头路径在脚本里核对 → 阻断（退出码 6），什么都不起；缺省方式则透传给助手，由助手核对
+    const mismatch = run(['exec', '--primary', 'zcode', '--board-visible', 'hello']);
+    assert.deepEqual([mismatch.status, mismatch.stdout.includes('ARG<<'), /与分工路由里的主 Agent（codex）不一致/.test(mismatch.stderr)], [6, false, true], mismatch.stderr);
+    const helperMismatch = run(['exec', '--primary', 'zcode', '--cwd', home, 'hello']);
+    assert.match(argvOf(helperMismatch), /zcode-dispatch\.mjs exec --primary zcode --zcode /, '缺省方式把身份原样透传给助手');
+
     // 缺省：不指定模型也整条路走派发助手（client-required）；任务说明只经临时文件；助手的环境里没有防循环标记（它要据此核对调用方是主 Agent）
-    const viaHelper = run(['exec', '--cwd', home, 'hello']);
+    const viaHelper = run(['exec', '--primary', 'codex', '--cwd', home, 'hello']);
     assert.equal(viaHelper.status, 0, viaHelper.stderr);
     const helperArgv = argvOf(viaHelper);
-    assert.match(helperArgv, /\/delegate-to-zcode\/scripts\/zcode-dispatch\.mjs exec --zcode \S+ --cwd \S+ --mode plan --plan-file \S+ --prompt-file \S+ --visibility client-required$/);
+    assert.match(helperArgv, /\/delegate-to-zcode\/scripts\/zcode-dispatch\.mjs exec --primary codex --zcode \S+ --cwd \S+ --mode plan --plan-file \S+ --prompt-file \S+ --visibility client-required$/);
     assert.deepEqual([/--prompt( |$)/.test(helperArgv), helperArgv.includes(PREAMBLE_HEAD), helperArgv.includes('hello'), viaHelper.stdout.includes('\nENV::\n')], [false, false, false, true], helperArgv);
+    // 大小写与首尾空白：规范化后透传
+    assert.match(argvOf(run(['exec', '--primary', ' Codex ', '--cwd', home, 'hello'])), /zcode-dispatch\.mjs exec --primary codex --zcode /);
     // --write / --task / --model / --effort 原样转给助手
-    const withModel = run(['exec', '--write', '--task', 'debug', '--model', 'glm-5.4', '--effort', 'high', 'hello']);
+    const withModel = run(['exec', '--primary', 'codex', '--write', '--task', 'debug', '--model', 'glm-5.4', '--effort', 'high', 'hello']);
     assert.equal(withModel.status, 0, withModel.stderr);
     assert.match(argvOf(withModel), /--mode yolo --plan-file \S+ --prompt-file \S+ --visibility client-required --task debug --model glm-5\.4 --effort high$/);
     // 续跑与 --max-turns 只在显式 --board-visible 下支持：说明原因、不起任何进程
-    const resume = run(['resume', '--session', 'sess_1', 'hello']);
+    const resume = run(['resume', '--primary', 'codex', '--session', 'sess_1', 'hello']);
     assert.deepEqual([resume.status, /续跑旧会话（resume）只在显式 --board-visible/.test(resume.stderr), resume.stdout.includes('ARG<<')], [1, true, false], resume.stderr);
-    const turns = run(['exec', '--max-turns', '3', 'hello']);
+    const turns = run(['exec', '--primary', 'codex', '--max-turns', '3', 'hello']);
     assert.deepEqual([turns.status, /--max-turns 只在显式 --board-visible/.test(turns.stderr), turns.stdout.includes('ARG<<')], [1, true, false], turns.stderr);
     // --help 说明缺省方式与退出码
     const help = run(['--help']);
     assert.deepEqual([help.status, /缺省（client-required）/.test(help.stdout), /退出码：0 成功 · 1 .*· 6 阻断/.test(help.stdout)], [0, true, true], help.stdout);
 
     // 显式 --board-visible：旧的无头方式，子进程拿到环境标记（层数 +1）与任务前言
-    const legacy = run(['exec', '--board-visible', 'hello']);
+    const legacy = run(['exec', '--primary', 'codex', '--board-visible', 'hello']);
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.match(legacy.stdout, new RegExp(`ARG<<${PREAMBLE_HEAD}[^\\n]*\\n\\nhello>>\\n`));
     assert.match(legacy.stdout, /\nENV:codex:1\n/);
-    const deeper = run(['exec', '--board-visible', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
+    const deeper = run(['exec', '--primary', 'codex', '--board-visible', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
     assert.match(deeper.stdout, /\nENV:codex:1\n/);
-    const last = run(['resume', '--last', '--board-visible', 'hi']);
+    const last = run(['resume', '--primary', 'codex', '--last', '--board-visible', 'hi']);
     assert.deepEqual([last.status, last.stdout.includes('--continue')], [0, true], last.stderr);
     // 脚本在 $HOME/.zcode/cli 下建的入口软链接落在沙箱里，不碰真实主目录
     assert.equal(fs.lstatSync(path.join(home, '.zcode', 'cli', 'zcode-entry.cjs')).isSymbolicLink(), true);
@@ -924,9 +1009,15 @@ test('skills-installer: 两个 .ps1 派发脚本同样拒绝从被派发的会�
       const refused = runPowerShell(codexScript, args, { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCHED: 'antigravity' } });
       assert.deepEqual([refused.status, fs.existsSync(outCodex), /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=antigravity）.*循环派发/.test(refused.stderr)], [1, false, true], `${args[0]} 被拒绝`);
     }
-    // 正常派发（显式 --board-visible 的旧方式）：子进程拿到 AGENT_BOARD_DISPATCHED = 路由里记的主 Agent，层数 +1；任务说明前带前言
+    // 入口身份缺失：参数错误（退出码 2），两个脚本都不启动任何进程（桩没有写出结果文件）
+    for (const [ps, outFile, env] of [[codexScript, outCodex, envCodex], [zcodeScript, outZcode, envZcode]]) {
+      fs.rmSync(outFile, { force: true });
+      const noIdentity = runPowerShell(ps, ['exec', 'hello'], { cwd: home, env });
+      assert.deepEqual([noIdentity.status, fs.existsSync(outFile), /缺少 --primary/.test(noIdentity.stderr), /不是操作系统级鉴权/.test(noIdentity.stderr)], [2, false, true, true], path.basename(ps));
+    }
+    // 正常派发（显式 --board-visible 的旧方式）：子进程拿到 AGENT_BOARD_DISPATCHED = 调用方经 --primary 声明、并已与路由核对过的入口身份，层数 +1；任务说明前带前言
     fs.rmSync(outCodex, { force: true });
-    const normal = runPowerShell(codexScript, ['exec', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCH_DEPTH: '0' } });
+    const normal = runPowerShell(codexScript, ['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, '--task', 'implement', 'hello'], { cwd: home, env: { ...envCodex, AGENT_BOARD_DISPATCH_DEPTH: '0' } });
     assert.equal(normal.status, 7, normal.stderr || normal.stdout);
     const seen = JSON.parse(fs.readFileSync(outCodex, 'utf8'));
     assert.deepEqual([seen.env.AGENT_BOARD_DISPATCHED, seen.env.AGENT_BOARD_DISPATCH_DEPTH, seen.argv.at(-1), seen.stdin.trimEnd()], ['antigravity', '1', '-', psWithPreamble('hello')], '子进程拿到环境标记，任务说明经标准输入传入且带前言');
@@ -947,7 +1038,7 @@ test('skills-installer: 两个 .ps1 派发脚本同样拒绝从被派发的会�
     const refusedZ = runPowerShell(zcodeScript, ['exec', 'hello'], { cwd: home, env: { ...envZcode, AGENT_BOARD_DISPATCHED: 'codex' } });
     assert.deepEqual([refusedZ.status, fs.existsSync(outZcode), /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=codex）/.test(refusedZ.stderr)], [1, false, true]);
     // 缺省方式要查 ZCode 桌面索引（真实 HOME），这里验证的是显式 --board-visible 的无头方式
-    const okZ = runPowerShell(zcodeScript, ['exec', '--board-visible', '--cwd', home, 'hello'], { cwd: home, env: envZcode });
+    const okZ = runPowerShell(zcodeScript, ['exec', '--primary', 'antigravity', '--board-visible', '--cwd', home, 'hello'], { cwd: home, env: envZcode });
     assert.equal(okZ.status, 5, okZ.stderr || okZ.stdout);
     const seenZ = JSON.parse(fs.readFileSync(outZcode, 'utf8'));
     assert.deepEqual([seenZ.env.AGENT_BOARD_DISPATCHED, seenZ.env.AGENT_BOARD_DISPATCH_DEPTH, seenZ.argv.slice(-2)], ['antigravity', '1', ['--prompt', psWithPreamble('hello')]]);
@@ -970,7 +1061,7 @@ test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链�
     fs.chmodSync(stub, 0o755);
     return stub;
   };
-  const run = (script, home, app) => spawnSync('bash', [script, 'exec', 'hello'], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stubFor(home) } });
+  const run = (script, home, app) => spawnSync('bash', [script, 'exec', '--primary', 'antigravity', 'hello'], { cwd: home, encoding: 'utf8', env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stubFor(home) } });
 
   // 已经指向应用包里的 zcode.cjs：原样不动（inode 不变）
   const linked = makeTempHome();
@@ -1061,18 +1152,18 @@ test('skills-installer: macOS 派发向协议助手和无头入口传入内置�
         cwd: home, encoding: 'utf8', timeout: 20_000,
         env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stub, AGENT_BOARD_DISPATCHED: '', ZCODE_DISPATCH_MODEL: '', ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '', ...extra },
       });
-      for (const args of [['exec', 'hello'], ['exec', '--model', 'glm-5.4', 'hello']]) {
+      for (const args of [['exec', '--primary', 'codex', 'hello'], ['exec', '--primary', 'codex', '--model', 'glm-5.4', 'hello']]) {
         const result = run(args);
         assert.equal(result.status, 0, result.stderr);
         assert.ok(result.stdout.includes(`CONFIG<<${provider}>>`), result.stdout);
       }
-      const fallback = run(['exec', '--board-visible', '--model', 'glm-5.4', 'hello'], { FAKE_HELPER_CODE: '4' });
+      const fallback = run(['exec', '--primary', 'codex', '--board-visible', '--model', 'glm-5.4', 'hello'], { FAKE_HELPER_CODE: '4' });
       assert.equal(fallback.status, 0, fallback.stderr);
       assert.equal(fallback.stdout.split(`CONFIG<<${provider}>>`).length - 1, 2, '看板可见模式下助手失败回退时两个入口都继承配置');
-      const noFallback = run(['exec', '--model', 'glm-5.4', 'hello'], { FAKE_HELPER_CODE: '4' });
+      const noFallback = run(['exec', '--primary', 'codex', '--model', 'glm-5.4', 'hello'], { FAKE_HELPER_CODE: '4' });
       assert.deepEqual([noFallback.status, noFallback.stdout.split(`CONFIG<<${provider}>>`).length - 1], [4, 1], '缺省方式下助手失败不回退：只有助手这一个入口');
       const custom = path.join(home, 'explicit builtin.json');
-      const overridden = run(['exec', 'hello'], { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: custom });
+      const overridden = run(['exec', '--primary', 'codex', 'hello'], { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: custom });
       assert.equal(overridden.status, 0, overridden.stderr);
       assert.ok(overridden.stdout.includes(`CONFIG<<${custom}>>`));
     }
@@ -1098,26 +1189,26 @@ test('skills-installer: ZCode 派发脚本缺省（client-required）整条路�
     const helperArgs = (result) => result.stdout.split('\n').filter((line) => line.startsWith('HELPER<<')).map((line) => line.slice('HELPER<<'.length, -2)).join(' ');
 
     // 1) 缺省：带 --task debug 时调用助手（client-required），助手成功 → 直接结束，不再走无头方式
-    const ok = run(['exec', '--task', 'debug', '--cwd', home, '只读分析']);
+    const ok = run(['exec', '--primary', 'codex', '--task', 'debug', '--cwd', home, '只读分析']);
     assert.equal(ok.status, 0, ok.stderr);
     const args1 = helperArgs(ok);
-    assert.ok(args1.includes('/delegate-to-zcode/scripts/zcode-dispatch.mjs exec --zcode '), args1);
+    assert.ok(args1.includes('/delegate-to-zcode/scripts/zcode-dispatch.mjs exec --primary codex --zcode '), args1);
     for (const part of ['--mode plan', '--task debug', `--cwd ${home}`, '--plan-file ', '--prompt-file ', '--visibility client-required']) assert.ok(args1.includes(part), `${part} 缺失：${args1}`);
     assert.equal(ok.stdout.includes('ARG<<'), false, '助手成功后没有再走无头方式');
     assert.equal(fs.readdirSync(path.join(home, '.zcode', 'cli')).some((name) => name === 'zcode-entry.cjs'), true, '入口软链接照建');
     const promptFile = /--prompt-file (\S+)/.exec(args1)?.[1];
     assert.deepEqual([Boolean(promptFile), promptFile ? fs.existsSync(promptFile) : null], [true, false], '临时任务说明文件已清理');
     // 2) 缺省：不带 --task、没有 --model、没有环境变量也走助手（模型由助手自己解析，都没有就用 ZCode 默认模型）
-    const plain = run(['exec', '--cwd', home, '只读分析']);
+    const plain = run(['exec', '--primary', 'codex', '--cwd', home, '只读分析']);
     assert.deepEqual([plain.status, plain.stdout.includes('ARG<<'), /--visibility client-required/.test(helperArgs(plain))], [0, false, true], plain.stderr);
     // 3) 缺省：助手的退出码原样往外传——阻断 6 / 参数错误 2 / 发出后失败 1 / 被中断 130，都不回退到无头方式
     for (const code of ['6', '2', '1', '130']) {
-      const res = run(['exec', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: code });
+      const res = run(['exec', '--primary', 'codex', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: code });
       assert.deepEqual([res.status, res.stdout.includes('ARG<<'), res.stdout.includes('HELPER<<')], [Number(code), false, true], `退出码 ${code}`);
     }
     // 4) 显式 --board-visible：助手说模型不可用（3）/ 协议不可用（4）/ 没有要指定的模型（5）→ 说明原因后退回无头方式（ZCode 默认模型）
     for (const code of ['3', '4', '5']) {
-      const res = run(['exec', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: code });
+      const res = run(['exec', '--primary', 'codex', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析'], { FAKE_HELPER_CODE: code });
       assert.equal(res.status, 0, res.stderr);
       assert.ok(/--visibility board-visible/.test(helperArgs(res)), '助手按看板可见模式调用');
       assert.ok(res.stdout.includes('HELPER<<'), '先调了助手');
@@ -1126,22 +1217,22 @@ test('skills-installer: ZCode 派发脚本缺省（client-required）整条路�
       assert.match(res.stderr, /没能按分工路由指定模型/);
     }
     // 5) 任务发出后失败（退出码 1）：两种模式都如实失败，不退回（避免同一个任务跑两遍）
-    for (const args of [['exec', '--task', 'debug', '--cwd', home, '只读分析'], ['exec', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析']]) {
+    for (const args of [['exec', '--primary', 'codex', '--task', 'debug', '--cwd', home, '只读分析'], ['exec', '--primary', 'codex', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析']]) {
       const failed = run(args, { FAKE_HELPER_CODE: '1' });
       assert.deepEqual([failed.status, failed.stdout.includes('ARG<<')], [1, false]);
     }
     // 6) --board-visible 不带 --task、没有 --model、没有环境变量：不调助手，照旧无头；--model 在两种模式下都会调助手
-    const legacy = run(['exec', '--board-visible', '--cwd', home, '只读分析']);
+    const legacy = run(['exec', '--primary', 'codex', '--board-visible', '--cwd', home, '只读分析']);
     assert.deepEqual([legacy.status, legacy.stdout.includes('HELPER<<'), legacy.stdout.includes('ARG<<')], [0, false, true], legacy.stderr);
-    for (const args of [['exec', '--board-visible', '--model', 'glm-5.3', '--cwd', home, '只读分析'], ['exec', '--model', 'glm-5.3', '--cwd', home, '只读分析']]) {
+    for (const args of [['exec', '--primary', 'codex', '--board-visible', '--model', 'glm-5.3', '--cwd', home, '只读分析'], ['exec', '--primary', 'codex', '--model', 'glm-5.3', '--cwd', home, '只读分析']]) {
       const override = run(args);
       assert.ok(override.stdout.includes('HELPER<<--model>>') && override.stdout.includes('HELPER<<glm-5.3>>'), override.stdout);
     }
     // 7) 技能包里没有助手（旧版）：缺省方式阻断（退出码 6，不回退）；--board-visible 提示后照旧无头
     fs.rmSync(path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'skills', 'delegate-to-zcode', 'scripts', 'zcode-dispatch.mjs'));
-    const blocked = run(['exec', '--task', 'debug', '--cwd', home, '只读分析']);
+    const blocked = run(['exec', '--primary', 'codex', '--task', 'debug', '--cwd', home, '只读分析']);
     assert.deepEqual([blocked.status, blocked.stdout.includes('ARG<<'), /没找到派发助手/.test(blocked.stderr), /阻断，不回退/.test(blocked.stderr)], [6, false, true, true], blocked.stderr);
-    const legacyNoHelper = run(['exec', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析']);
+    const legacyNoHelper = run(['exec', '--primary', 'codex', '--board-visible', '--task', 'debug', '--cwd', home, '只读分析']);
     assert.equal(legacyNoHelper.status, 0, legacyNoHelper.stderr);
     assert.match(legacyNoHelper.stderr, /没找到派发助手/);
     assert.ok(legacyNoHelper.stdout.includes('ARG<<'));
@@ -1177,7 +1268,7 @@ test('skills-installer: ZCode 技能包整包安装后，在独立的安装目�
     assert.deepEqual([help.status, /缺省 client-required/.test(help.stdout)], [0, true], help.stderr);
 
     // 缺省方式：脚本 → 包内助手 → 假 app-server；按路由选模型，发送前在假索引里确认，返回精简摘要
-    const res = run(['exec', '--task', 'debug', '只读分析']);
+    const res = run(['exec', '--primary', 'codex', '--task', 'debug', '只读分析']);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.stdout, '这一轮调用了 2 次工具。最后一条回复（全文）：FAKE-REPLY\n');
     assert.match(res.stderr, /模型：new-provider\/glm-5\.4（推理 high）· 来源：分工路由里的 debug/);
@@ -1190,8 +1281,17 @@ test('skills-installer: ZCode 技能包整包安装后，在独立的安装目�
     // 假索引里没有这个会话 → 退出码 6 阻断，session/send 一次都不发
     makeZcodeIndex(home, work, [{ task_id: 'sess_other' }]);
     fs.rmSync(logFile, { force: true });
-    const blocked = run(['exec', '--task', 'debug', '只读分析']);
+    const blocked = run(['exec', '--primary', 'codex', '--task', 'debug', '只读分析']);
     assert.deepEqual([blocked.status, blocked.stdout.trim(), /阻断（conversation_not_persisted）/.test(blocked.stderr), requests().some((row) => row.method === 'session/send')], [6, '', true, false], blocked.stderr);
+    // 入口身份：缺失 / 不合法 → 脚本就拦下（退出码 2），助手与 app-server 一次都不启动；与路由里的主 Agent 不一致 → 助手阻断（退出码 6），任务不发出
+    makeZcodeIndex(home, work, [{}]);
+    fs.rmSync(logFile, { force: true });
+    for (const args of [['exec', '--task', 'debug', '只读分析'], ['exec', '--primary', 'claude', '--task', 'debug', '只读分析']]) {
+      const noIdentity = run(args);
+      assert.deepEqual([noIdentity.status, noIdentity.stdout, /缺少 --primary/.test(noIdentity.stderr), requests().length], [2, '', true, 0], args.join(' '));
+    }
+    const mismatch = run(['exec', '--primary', 'zcode', '--task', 'debug', '只读分析']);
+    assert.deepEqual([mismatch.status, mismatch.stdout.trim(), /not_primary_agent|调用方校验/.test(mismatch.stderr), requests().some((row) => row.method === 'session/send')], [6, '', true, false], mismatch.stderr);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -1201,7 +1301,7 @@ test('skills-installer: ZCode 技能包整包安装后，在独立的安装目�
 // 其它调用照旧回显参数与环境标记
 const entryAwareStub = '#!/bin/sh\ncase "$1" in *native-dispatch-cli.mjs)\n  printf \'ENTRY<<%s>>\\n\' "$@"\n  while [ $# -gt 0 ]; do if [ "$1" = "--prompt-file" ]; then printf \'PROMPT<<%s>>\\n\' "$(cat "$2")"; fi; shift; done\n  echo "entry-stderr-line" >&2\n  exit "${FAKE_ENTRY_CODE:-0}";; esac\n' + echoStub;
 
-test('skills-installer: Codex 派发脚本缺省（client-required）整条路走同目录的统一派发入口（任务说明经临时文件、主 Agent 由入口从同一个路由文件读、不回退）；显式 --board-visible 才是旧的 codex exec 并带环境标记与任务前言（假 node / 假 codex 只回显参数，HOME 指向沙箱）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: Codex 派发脚本缺省（client-required）整条路走同目录的统一派发入口（任务说明经临时文件、主 Agent 由入口从同一个路由文件读、不回退）；入口身份 --primary 由调用方给出并透传（缺失 / 不合法 → 参数错误，什么都不启动）；显式 --board-visible 才是旧的 codex exec 并带环境标记与任务前言（假 node / 假 codex 只回显参数，HOME 指向沙箱）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
@@ -1220,15 +1320,16 @@ test('skills-installer: Codex 派发脚本缺省（client-required）整条路�
     const promptOf = (result) => /PROMPT<<([\s\S]*)>>\n/.exec(result.stdout)?.[1] ?? null;
 
     // 1) 缺省：入口收到 dispatch --target codex --task … --workspace … --plan-file <同目录路由> --prompt-file <临时文件> --visibility client-required，模型与强度按路由解析后交给入口；
-    //    任务说明（带前言）只在临时文件里、用完即删；不起 codex exec；脚本自己不往入口的环境里塞防循环标记、不自报主 Agent
-    const ok = run(['exec', '--task', 'implement', '只读分析']);
+    //    任务说明（带前言）只在临时文件里、用完即删；不起 codex exec；脚本自己不往入口的环境里塞防循环标记。
+    //    入口身份不是脚本从路由里读出来自报的，而是调用方经 --primary 给出的固定身份：脚本原样透传（--primary antigravity），入口再与路由核对
+    const ok = run(['exec', '--primary', 'antigravity', '--task', 'implement', '只读分析']);
     assert.equal(ok.status, 0, ok.stderr);
     const args = entryArgs(ok);
-    assert.ok(args.startsWith(`${scripts}/native-dispatch-cli.mjs dispatch --target codex --task implement `), args);
+    assert.ok(args.startsWith(`${scripts}/native-dispatch-cli.mjs dispatch --target codex --primary antigravity --task implement `), args);
     // 插件目录里的那一份：路由在插件根（scripts → delegate-to-codex → skills 再上一级），不在脚本同目录
     for (const part of [`--workspace ${fs.realpathSync.native(home)}`, `--plan-file ${path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'dispatch-plan.json')}`, '--prompt-file ', '--visibility client-required', '--model gpt-plan', '--effort high']) assert.ok(args.includes(part), `${part} 缺失：${args}`);
     assert.equal(args.includes('--write'), false);
-    assert.equal(args.includes('--primary'), false, '主 Agent 不由脚本自报：入口自己从路由文件读');
+    assert.equal(args.includes('--primary antigravity'), true, '入口身份经 --primary 透传给入口（不从路由里读、不由任务说明自报）');
     assert.equal(promptOf(ok), `${PS_PREAMBLE}\n\n只读分析`, '任务说明（带执行者前言）经临时文件传给入口');
     assert.equal(ok.stdout.includes('ARG<<'), false, '缺省方式不起 codex exec');
     assert.equal(ok.stdout.includes('ENV:'), false);
@@ -1236,53 +1337,72 @@ test('skills-installer: Codex 派发脚本缺省（client-required）整条路�
     assert.deepEqual([Boolean(promptFile), promptFile ? fs.existsSync(promptFile) : null], [true, false], '临时任务说明文件已清理');
     assert.equal(ok.stdout.includes('entry-stderr-line'), false, '入口的标准错误不进标准输出');
     // 2) 不带 --task、没有模型：同样走入口（缺省 implement，不指定模型）；从标准输入传入任务说明也经临时文件
-    const plain = run(['exec'], {}, 'read-only task');
+    const plain = run(['exec', '--primary', 'antigravity'], {}, 'read-only task');
     assert.deepEqual([plain.status, /--task implement /.test(entryArgs(plain)), entryArgs(plain).includes('--model'), plain.stdout.includes('ARG<<'), promptOf(plain)], [0, true, false, false, `${PS_PREAMBLE}\n\nread-only task`], plain.stderr);
     // 3) --write：入口带 --write，标准输入提示只开放工作区
-    const written = run(['exec', '--write', '--cwd', home, '可写任务']);
+    const written = run(['exec', '--primary', 'antigravity', '--write', '--cwd', home, '可写任务']);
     assert.deepEqual([written.status, entryArgs(written).includes('--write'), /Notice: 缺省方式的可写线程只开放工作区这一个目录/.test(written.stderr)], [0, true, true], written.stderr);
     // 4) 入口的退出码原样往外传：阻断 6 / 参数错误 2 / 发出后失败 1 / 被中断 130，都不回退到 codex exec
     for (const code of ['6', '2', '1', '130']) {
-      const res = run(['exec', '只读分析'], { FAKE_ENTRY_CODE: code });
+      const res = run(['exec', '--primary', 'antigravity', '只读分析'], { FAKE_ENTRY_CODE: code });
       assert.deepEqual([res.status, res.stdout.includes('ARG<<'), res.stdout.includes('ENTRY<<')], [Number(code), false, true], `退出码 ${code}`);
     }
     // 5) --out：入口的标准输出既打印又写进文件，退出码取入口的
     const outFile = path.join(home, 'nested', 'last-message.md');
-    const teed = run(['exec', '--out', outFile, '只读分析'], { FAKE_ENTRY_CODE: '6' });
+    const teed = run(['exec', '--primary', 'antigravity', '--out', outFile, '只读分析'], { FAKE_ENTRY_CODE: '6' });
     assert.deepEqual([teed.status, fs.existsSync(outFile), fs.readFileSync(outFile, 'utf8').includes('ENTRY<<'), fs.readFileSync(outFile, 'utf8').includes('entry-stderr-line')], [6, true, true, false]);
     // 6) 找不到 Node：缺省方式阻断（6，不回退）
-    const noNode = run(['exec', '只读分析'], { AGENT_BOARD_NODE: path.join(home, 'nope', 'node'), PATH: '/usr/bin:/bin' });
+    const noNode = run(['exec', '--primary', 'antigravity', '只读分析'], { AGENT_BOARD_NODE: path.join(home, 'nope', 'node'), PATH: '/usr/bin:/bin' });
     assert.deepEqual([noNode.status, noNode.stdout, /Node binary not found/.test(noNode.stderr), /阻断，不回退/.test(noNode.stderr)], [6, '', true, true], noNode.stderr);
     // 7) 只在 --board-visible 下支持的：resume / review / --worktree / --ephemeral / 自定义 --sandbox → 说明原因并以 1 退出，什么都不起
     for (const [argv, why] of [
-      [['resume', '--last', 'hi'], /续跑旧会话（resume） 只在显式 --board-visible/],
-      [['review', '--uncommitted'], /codex review 只在显式 --board-visible/],
-      [['exec', '--worktree', 'hi'], /--worktree 只在显式 --board-visible/],
-      [['exec', '--ephemeral', 'hi'], /--ephemeral 只在显式 --board-visible/],
-      [['exec', '--sandbox', 'danger-full-access', 'hi'], /自定义 --sandbox 只在显式 --board-visible/],
+      [['resume', '--primary', 'antigravity', '--last', 'hi'], /续跑旧会话（resume） 只在显式 --board-visible/],
+      [['review', '--primary', 'antigravity', '--uncommitted'], /codex review 只在显式 --board-visible/],
+      [['exec', '--primary', 'antigravity', '--worktree', 'hi'], /--worktree 只在显式 --board-visible/],
+      [['exec', '--primary', 'antigravity', '--ephemeral', 'hi'], /--ephemeral 只在显式 --board-visible/],
+      [['exec', '--primary', 'antigravity', '--sandbox', 'danger-full-access', 'hi'], /自定义 --sandbox 只在显式 --board-visible/],
     ]) {
       const res = run(argv);
       assert.deepEqual([res.status, res.stdout, why.test(res.stderr)], [1, '', true], argv.join(' '));
     }
-    // 8) 显式 --board-visible：旧的 codex exec——子进程拿到 AGENT_BOARD_DISPATCHED = 路由里记的主 Agent、层数 +1；任务说明带前言；不调入口
-    const legacy = run(['exec', '--board-visible', '--task', 'implement', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
+    // 8) 显式 --board-visible：旧的 codex exec——子进程拿到 AGENT_BOARD_DISPATCHED = 调用方经 --primary 声明并与路由核对过的入口身份、层数 +1；任务说明带前言；不调入口
+    const legacy = run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello'], { AGENT_BOARD_DISPATCH_DEPTH: '0' });
     assert.equal(legacy.status, 0, legacy.stderr);
     assert.match(legacy.stdout, /ARG<<exec>>\n/);
     assert.match(legacy.stdout, /ARG<<-m>>\nARG<<gpt-plan>>\n/, '模型仍按路由解析');
-    assert.match(legacy.stdout, /\nENV:antigravity:1\n/);
+    assert.match(legacy.stdout, /\nENV:antigravity:1\n/, '环境标记 = 调用方声明并与路由核对过的入口身份');
     assert.match(legacy.stdout, new RegExp(`ARG<<${PREAMBLE_HEAD}[^\\n]*\\n\\nhello>>\\n`), '任务说明前加了前言');
     assert.equal(legacy.stdout.includes('ENTRY<<'), false);
+    // review 不带模式参数：macOS 自带的 bash 3.2 在 set -u 下把空数组当未定义变量，展开要写成 ${MODE_ARGS[@]+"${MODE_ARGS[@]}"} 才不会在这里报错
+    const reviewed = run(['review', '--primary', 'antigravity', '--board-visible', '--cwd', home], {}, 'check this');
+    assert.deepEqual([reviewed.status, reviewed.stdout.includes('ARG<<review>>'), reviewed.stdout.includes('ARG<<->>')], [0, true, true], reviewed.stderr);
+    // 8b) 入口身份：缺失 / 不合法 / 没有值 → 参数错误（退出码 2），不进入口、不起 codex exec（exec / resume / review 一样）；
+    //     大小写与首尾空白规范化后透传；路由读不到时缺省方式照旧交给入口判断（脚本不抢着拦），旧方式则在脚本里核对并阻断
+    for (const argv of [['exec', 'hi'], ['exec', '--primary', 'claude', 'hi'], ['exec', '--primary', '', 'hi'], ['exec', '--primary', '   ', 'hi'], ['exec', '--primary'], ['resume', '--last', '--board-visible', 'hi'], ['review', '--board-visible', '--cwd', home], ['exec', '--board-visible', 'hi']]) {
+      const res = run(argv);
+      assert.deepEqual([res.status, res.stdout, /缺少 --primary/.test(res.stderr), /不是操作系统级鉴权/.test(res.stderr)], [2, '', true, true], argv.join(' '));
+    }
+    assert.equal(entryArgs(run(['exec', '--primary', ' Antigravity ', '--task', 'implement', 'hi'])).includes('--primary antigravity'), true, '规范化后透传');
+    const mismatch = run(['exec', '--primary', 'zcode', '--board-visible', 'hi']);
+    assert.deepEqual([mismatch.status, mismatch.stdout, /与分工路由里的主 Agent（antigravity）不一致/.test(mismatch.stderr)], [6, '', true], mismatch.stderr);
+    const planFile = path.join(home, '.gemini', 'config', 'plugins', 'shared-memory', 'dispatch-plan.json');
+    const planText = fs.readFileSync(planFile, 'utf8');
+    fs.rmSync(planFile);
+    assert.deepEqual([run(['exec', '--primary', 'antigravity', 'hi']).status, entryArgs(run(['exec', '--primary', 'antigravity', 'hi'])).includes('dispatch --target codex --primary antigravity ')], [0, true], '路由读不到：缺省方式照旧透传给入口');
+    const noRoute = run(['exec', '--primary', 'antigravity', '--board-visible', 'hi']);
+    assert.deepEqual([noRoute.status, noRoute.stdout, /主 Agent（unknown）不一致/.test(noRoute.stderr)], [6, '', true], noRoute.stderr);
+    fs.writeFileSync(planFile, planText);
     // 9) 技能包里没有入口（旧版装出来的）：缺省方式阻断（退出码 6，不回退）；--board-visible 照旧 codex exec
     fs.rmSync(path.join(scripts, 'native-dispatch-cli.mjs'));
-    const blocked = run(['exec', '--task', 'implement', '只读分析']);
+    const blocked = run(['exec', '--primary', 'antigravity', '--task', 'implement', '只读分析']);
     assert.deepEqual([blocked.status, blocked.stdout, /没找到统一派发入口/.test(blocked.stderr), /阻断，不回退/.test(blocked.stderr)], [6, '', true, true], blocked.stderr);
-    const legacyNoEntry = run(['exec', '--board-visible', '--task', 'implement', 'hello']);
+    const legacyNoEntry = run(['exec', '--primary', 'antigravity', '--board-visible', '--task', 'implement', 'hello']);
     assert.deepEqual([legacyNoEntry.status, legacyNoEntry.stdout.includes('ARG<<exec>>')], [0, true], legacyNoEntry.stderr);
     // 10) 被派发出来的会话里：缺省方式同样被拒绝（不进入口）
-    const refused = run(['exec', '只读分析'], { AGENT_BOARD_DISPATCHED: 'antigravity' });
+    const refused = run(['exec', '--primary', 'antigravity', '只读分析'], { AGENT_BOARD_DISPATCHED: 'antigravity' });
     assert.deepEqual([refused.status, refused.stdout, /本身就是被派发来的执行者（AGENT_BOARD_DISPATCHED=antigravity）/.test(refused.stderr)], [1, '', true]);
     // 11) 用法与未知子命令
-    assert.deepEqual([run(['--help']).status, run(['bogus']).status, /codex-dispatch.sh exec --board-visible/.test(run(['--help']).stdout)], [0, 1, true]);
+    assert.deepEqual([run(['--help']).status, run(['bogus']).status, /codex-dispatch\.sh exec --primary <codex\|zcode\|gemini\|antigravity> --board-visible/.test(run(['--help']).stdout)], [0, 1, true]);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -1313,6 +1433,7 @@ test('skills-installer: Codex 派发技能包带上统一派发入口 native-dis
       assert.match(md, /确认不了就阻断\*\*（退出码 6）/);
       assert.match(md, /显式兼容模式 `--board-visible`/);
       assert.match(md, /native-dispatch-cli\.mjs/);
+      assert.match(md, /调用派发脚本必须带 `--primary <你的身份>`/, '技能说明写明入口身份');
     }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
@@ -1343,7 +1464,7 @@ test('skills-installer: Codex 技能包整包安装后，在独立的安装目�
     assert.deepEqual([help.status, /client-required/.test(help.stdout)], [0, true], help.stderr);
 
     // 缺省方式：脚本 → 包内入口 → 假 codex app-server；按路由选模型与强度，发送前在假目录里确认，返回精简摘要
-    const res = run(['exec', '--task', 'implement', '只读分析']);
+    const res = run(['exec', '--primary', 'antigravity', '--task', 'implement', '只读分析']);
     assert.equal(res.status, 0, res.stderr);
     assert.equal(res.stdout, '这一轮：1 条回复、1 次命令执行。最后一条回复（全文）：FAKE-REPLY\n');
     assert.match(res.stderr, /会话：11111111-1111-4111-8111-111111111111 · 已在目标客户端的列表里确认/);
@@ -1359,8 +1480,15 @@ test('skills-installer: Codex 技能包整包安装后，在独立的安装目�
     // 假目录里没有这个线程 → 退出码 6 阻断，turn/start 一次都不发
     makeCodexIndex(home, work, [{ thread_id: '22222222-2222-4222-8222-222222222222' }]);
     fs.rmSync(logFile, { force: true });
-    const blocked = run(['exec', '--task', 'implement', '只读分析']);
+    const blocked = run(['exec', '--primary', 'antigravity', '--task', 'implement', '只读分析']);
     assert.deepEqual([blocked.status, blocked.stdout.trim(), /阻断（conversation_not_persisted）/.test(blocked.stderr), requests().some((row) => row.method === 'turn/start')], [6, '', true, false], blocked.stderr);
+    // 入口身份：缺失 → 脚本就拦下（退出码 2），入口与 app-server 一次都不启动；与路由里的主 Agent 不一致 → 入口阻断（退出码 6），不起 app-server、不发 turn/start
+    makeCodexIndex(home, work, [{}]);
+    fs.rmSync(logFile, { force: true });
+    const noIdentity = run(['exec', '--task', 'implement', '只读分析']);
+    assert.deepEqual([noIdentity.status, noIdentity.stdout, /缺少 --primary/.test(noIdentity.stderr), fs.existsSync(logFile)], [2, '', true, false], noIdentity.stderr);
+    const mismatch = run(['exec', '--primary', 'zcode', '--task', 'implement', '只读分析']);
+    assert.deepEqual([mismatch.status, mismatch.stdout.trim(), /not_primary_agent|调用方校验/.test(mismatch.stderr), fs.existsSync(logFile)], [6, '', true, false], mismatch.stderr);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }

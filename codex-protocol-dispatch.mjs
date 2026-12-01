@@ -19,15 +19,17 @@
  * 精简摘要（截断，再经核心脱敏与任务说明核对）。
  *
  * 终止结果只认 TurnStatus 里的终态（completed / interrupted / failed）：拿不到终态按失败处理，不算完成，也不自动重发。
- * 超时 / 取消先发 turn/interrupt，再等 Codex 明确给这一轮的终态（turn/completed，或进程退出）——确认了才说「已停止」，没确认就
- * 如实说「可能还在跑」。turn/start 被 JSON-RPC 错误应答拒绝时任务没有执行（taskSent=false）；等待应答超时、传输断开、进程退出
- * 这类说不清的情况一律按「可能已经发出」处理。进程收尾有界：关 stdin → SIGTERM → SIGKILL。
+ * 超时 / 取消先发 turn/interrupt，再等 Codex 明确给这一轮的终态（turn/completed）——确认了才说「已停止」；协议子进程退出不证明
+ * 后端任务停止了，没拿到终态（含进程退出）就如实说「可能还在跑」。turn/start 发出之后，只有 JSON-RPC 规定的「方法不存在」
+ * （-32601）且没见到任何一轮开始才算没有执行（taskSent=false）；其它错误应答、等待超时、传输断开、进程退出这类说不清的情况
+ * 一律按「可能已经发出」处理。进程收尾有界：关 stdin → SIGTERM → SIGKILL。
  * 被派发的会话的环境里带上 AGENT_BOARD_DISPATCHED / AGENT_BOARD_DISPATCH_DEPTH（深度 +1），统一核心据此拒绝再派发。
  *
  * 已核实的边界（2026-12-01，只读生成的 schema 与 README，codex-cli 0.171）：方法名、参数与应答形状以 schema 为准；turn/start 是
  * 立即返回 inProgress 还是等一轮跑完才应答，README 没写明，两种都处理。
  * 未验证（需要人工在真实 Codex 上验收）：app-server 建出来的线程会不会被桌面端收录进 local_thread_catalog（桌面端默认只列
- * cli / vscode 来源）——收录不了就一直是发送前阻断，这是安全的结果，不是成功；归档状态查不到（目录表没有这一列）。
+ * cli / vscode 来源）——收录不了就一直是发送前阻断，这是安全的结果，不是成功。归档 / 父线程在 ~/.codex/state_5.sqlite 的 threads
+ * 里按同一 ID 只读核对（desktop-index.mjs），查不了就阻断，不拿「刚建的线程不会被归档」当证据。
  */
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -388,21 +390,20 @@ export function createCodexAdapter({
     };
 
     /**
-     * 超时 / 取消之后：先发 turn/interrupt，再有界等 Codex 明确给这一轮的终态——确认了才说「已停止 / 已结束」，否则如实说「可能还在跑」。
-     * 返回给用户看的说明（不含服务端原文）。
+     * 超时 / 取消之后：先发 turn/interrupt，再有界等 Codex 明确给这一轮的终态——只有明确的终态才算「已停止 / 已结束」；
+     * 协议子进程退出不证明后端任务（以及它已经触发的工具调用）停止了，一律如实说「可能还在跑」。返回给用户看的说明（不含服务端原文）。
      */
     async function interruptAndConfirm(threadId) {
       if (!state.turnId) return '拿不到这一轮的 ID，无法发中断：这一轮可能还在跑';
       client.call('turn/interrupt', { threadId, turnId: state.turnId }, interruptConfirmMs).catch(() => {});
       const settled = await waitTerminal(threadId, state.turnId, interruptConfirmMs);
-      const stopped = settled?.type === 'exit'
-        ? `app-server 进程已退出（${exitText()}），这一轮不可能还在跑`
-        : settled?.type === 'turn'
-          ? `Codex 给出了这一轮的终态（${terminalStatus(settled.turn) ?? '未知状态'}）`
-          : null;
-      return stopped ? `已发出中断请求，${stopped}` : `已发出中断请求，但 Codex 在 ${humanMs(interruptConfirmMs)}内没有给出这一轮的终态，它可能还在跑`;
+      const stopped = settled?.type === 'turn' ? `Codex 给出了这一轮的终态（${terminalStatus(settled.turn) ?? '未知状态'}）` : null;
+      return stopped ? `已发出中断请求，${stopped}`
+        : settled?.type === 'exit'
+          ? `已发出中断请求，但 app-server 进程随即退出了（${exitText()}）：进程退出不证明这一轮已经停止，它可能还在跑，请到 Codex 客户端核对`
+          : `已发出中断请求，但 Codex 在 ${humanMs(interruptConfirmMs)}内没有给出这一轮的终态，它可能还在跑`;
     }
-    const exitDetail = () => `${PEER}进程在任务完成前退出了（${exitText()}）`;
+    const exitDetail = () => `${PEER}进程在任务完成前退出了（${exitText()}）：进程退出不证明这一轮已经停止，任务可能还在跑，请到 Codex 客户端核对`;
 
     async function run() {
       state.stage = '能力探测';
@@ -501,11 +502,19 @@ export function createCodexAdapter({
       if (outcome.type === 'error') {
         const err = outcome.error;
         if (err?.transport === 'exit') return stop('failed', 'dispatch_failed', { detail: exitDetail(), nextStep: checkStep() });
-        // turn/start 被明确的 JSON-RPC 错误应答拒绝、而且没见到任何一轮开始：任务没有执行；超时 / 传输断开说不清，按「可能已经发出」
-        const refused = err?.transport == null && err?.timedOut !== true && !running.has(threadId) && !terminal.has(threadId);
-        if (refused) {
+        // turn/start 已经发出去了。错误应答不证明任务没有执行：服务端可能已经执行了部分操作（甚至开始跑）才返回内部错误，
+        // 所以除了有文档保证「方法没被调用」的拒绝码之外，一律按「可能已经发出」处理，不建议直接重发。
+        // 唯一的例外：JSON-RPC 2.0 规定的 -32601「Method not found」——协议文档明确这一方法不存在 / 不可用，再加上没见到任何一轮开始的通知。
+        const notStarted = !running.has(threadId) && !terminal.has(threadId);
+        if (err?.transport == null && err?.timedOut !== true && err?.code === METHOD_NOT_FOUND && notStarted) {
           state.sent = false;
-          return stop('blocked', classifyError(err), { detail: `Codex 拒绝了这一轮（turn/start 返回错误，错误码 ${rpcCode(err)}），任务没有执行`, nextStep: err?.code === METHOD_NOT_FOUND ? null : '打开 Codex 客户端查看这个线程的错误后重试' });
+          return stop('blocked', 'protocol_unsupported', { detail: `Codex 的 app-server 没有 turn/start 这个方法（-32601），任务没有执行` });
+        }
+        if (err?.transport == null && err?.timedOut !== true) {
+          return stop('failed', 'dispatch_failed', {
+            detail: `turn/start 返回了错误应答（错误码 ${rpcCode(err)}）${notStarted ? '，而且没有见到这一轮开始的任何通知' : ''}：服务端可能在返回错误前已经执行了部分操作，说不清任务有没有发出`,
+            nextStep: checkStep(),
+          });
         }
         return stop('failed', classifyError(err) === 'timeout' ? 'timeout' : 'dispatch_failed', { detail: protocolDetail(err, '这一轮'), nextStep: checkStep() });
       }

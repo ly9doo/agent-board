@@ -31,7 +31,8 @@ function handle(msg) {
       if (process.env.FAKE_CREATE_ERROR) return fail(-32603, 'boom: provider registry unavailable');
       return reply({ session: { sessionId: process.env.FAKE_SESSION_ID ?? 'sess_fake_1', mode: msg.params.mode }, settings: { model: { available, current: model } } });
     }
-    case 'session/resume': return reply({ session: { sessionId: msg.params.sessionId, mode: 'build' }, settings: { model: { available, current: model } } });
+    // 续跑的会话自己是什么模式由测试指定（缺省仍是旧的 build）：适配器要求回报的模式与这次任务的访问级别一致
+    case 'session/resume': return reply({ session: { sessionId: msg.params.sessionId, mode: process.env.FAKE_RESUME_MODE ?? 'build' }, settings: { model: { available, current: model } } });
     case 'session/setModel': {
       const hit = available.find((a) => !a.disabledReason && a.ref.providerId === msg.params.model.providerId && a.ref.modelId === msg.params.model.modelId);
       if (!hit) return fail(-32602, 'Model is not available: ' + msg.params.model.providerId + '/' + msg.params.model.modelId);

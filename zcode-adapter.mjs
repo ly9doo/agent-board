@@ -9,13 +9,15 @@
  *     注意：外部独立起的 app-server 与桌面端不是同一个进程。只读核查里，由它建出来的会话在桌面索引里计数为 0——
  *     这条路径在真机上能不能确认收录尚未验证；确认不了就是阻断（安全结果），不是成功，也不改走普通命令行。
  *  2. 只读任务（缺省）用 plan 模式；只有请求明确 access: 'write' 才用 yolo 模式（协议派发里没有交互式权限客户端，
- *     build 档会被写确认拦住）。会话回报的模式与要求的不一致就不发任务。
+ *     build 档会被写确认拦住）。新建与续跑的会话都必须明确回报恰好是这个模式：缺模式、或续跑的会话自己是别的模式，都不发任务。
  *  3. 模型只认请求里给的（由入口按分工路由解析，这里不读用户的 provider 配置）：在 ZCode 报告的可选模型里精确匹配，
  *     不跨提供方猜；找不到就在建会话之后、发送之前阻断。推理强度对不上档位时用这个模型的默认档位（ZCode 要求必须带档位）。
  *  4. 任务说明只走协议（stdin），绝不进命令行；服务端反过来发的请求（运行偏好、权限确认、凭据加密）一律回「不支持」；
  *     标准错误 ignore；协议报错原文、事件里的别的内容都不进结果，只留状态、会话 ID 与最后一条回复的开头。
- *  5. 发送之前每次等待后都能被中止；发送之后取消 / 超时先发 session/stop（真实发送），再只认明确的终态——
- *     确认了才说停了，没确认如实说可能还在跑。未知发送状态不自动重试：同一任务至多执行一次。
+ *  5. 只认本次会话、且在 session/send 发出之后到达的事件（sessionId 精确相等；subscribe 回放的旧终态、别的会话的事件、
+ *     缺 ID 的事件都不算这一轮的）。发送之前每次等待后都能被中止；发送之后取消 / 超时 / 发送结果不明都先真实发 session/stop，
+ *     再只认明确的终态——确认了才说停了；协议子进程退出不证明后端任务停止了，没确认如实说可能还在跑。未知发送状态不自动重试：
+ *     同一任务至多执行一次。
  *  6. 进程收尾有界：session/close → 关 stdin → SIGTERM → SIGKILL；仍不退就在结果里如实说。
  */
 import { spawn } from 'node:child_process';
@@ -31,6 +33,8 @@ export const ZCODE_METHODS = Object.freeze([
 ]);
 /** 统一派发用得到的会话模式：plan = 只读；yolo = 可写（无确认）。 */
 export const MODES = Object.freeze(['plan', 'yolo']);
+/** 说明里允许原样写出的模式名：MODES 加上协议里另一个已知档位 build（带写确认，协议派发用不了，但续跑的会话可能是它）。 */
+const MODE_NAMES = Object.freeze([...MODES, 'build']);
 /** ZCode 在发送前拒绝任务时用的错误码（已有任务在跑、会话需要恢复等）：这时什么都没执行。 */
 export const REJECTED_BEFORE_RUN = Object.freeze([-32010, -32031]);
 /** 结果里最后一条回复最多带多少字。 */
@@ -208,7 +212,8 @@ export function createZcodeAdapter({
   async function dispatch(request, { onProgress = null, signal = null } = {}) {
     const target = request.targetAgent;
     // 只读任务（缺省）用 plan；只有请求明确授权写入才用 yolo：协议派发里没有交互式权限客户端，build 档会被写确认拦住
-    const mode = request.access === 'write' ? 'yolo' : 'plan';
+    const readOnly = request.access !== 'write';
+    const mode = readOnly ? 'plan' : 'yolo';
     // 失败即安全：只有明确写了 board-visible 才不等桌面侧确认；缺省或其它值都按 client-required 对待
     const needDesktopList = request.visibility !== BOARD_VISIBLE;
     /** 会话相关的状态：会话 ID 一旦拿到就留在每一条结果里，方便人工到客户端核对。 */
@@ -226,7 +231,8 @@ export function createZcodeAdapter({
       });
     };
     const progress = (status) => { if (onProgress) { try { onProgress(build(status, { dispatched: true, taskSent: state.sent, final: false })); } catch { /* 进度回调出错不影响派发 */ } } };
-    const stop = (status, code, { detail = null, nextStep = null } = {}) => ({ status, code, detail, nextStep });
+    /** after: 'stop' 表示这条结果之前要先真实发 session/stop 并等终态确认（发送之后的超时 / 未知错误都走它） */
+    const stop = (status, code, { detail = null, nextStep = null, after = null } = {}) => ({ status, code, detail, nextStep, after });
     const checkStep = () => `打开 ZCode 客户端查看会话 ${state.sessionId ?? '（没有拿到 ID）'} 是否还在跑，需要的话在里面续跑或手动停止`;
     const ABSENT_NEXT = '外部 app-server 建的会话可能不进 ZCode 客户端的任务列表：可在 ZCode 客户端里手动新建任务后重试；或明确改用看板可见模式（任务会发出，但会话不保证出现在客户端列表里）';
     const UNCONFIRMED_NEXT = '打开 ZCode 客户端确认会话是否在列表里；确认前不报告为成功，也不要改用普通 CLI 代替';
@@ -291,8 +297,10 @@ export function createZcodeAdapter({
       onNotification: (message) => {
         if (message.method !== 'session/event') return;
         const params = message.params;
-        // 只认本次会话的事件（带了这个会话 ID 的事件才是这一轮的）
-        if (state.sessionId && typeof params?.sessionId === 'string' && params.sessionId !== state.sessionId) return;
+        // 只认本次会话、且在 session/send 发出之后到达的事件：sessionId 必须精确等于本次会话（缺 ID / 别的会话都不算），
+        // 发送之前的终态（subscribe 回放的旧终态、建会话之前别的会话的事件）一律不是这一轮的。发送之前收到的只记一笔诊断
+        if (typeof params?.sessionId !== 'string' || params.sessionId !== state.sessionId) { onDiagnostic?.('ignored', 'foreign_event'); return; }
+        if (!state.sent) { onDiagnostic?.('ignored', 'before_send'); return; }
         // 事件信封：类型在 params.payload.type（旧写法在 params.type），payload 是这一类事件自己的字段
         const type = params?.payload?.type ?? params?.type;
         if (typeof type !== 'string' || !TURN_OUTCOMES.includes(type)) return;
@@ -330,19 +338,22 @@ export function createZcodeAdapter({
     };
 
     /**
-     * 超时 / 取消之后：先发 session/stop（真实发送），再有界等 ZCode 明确给这一轮的终态——确认了才说「已停止 / 已结束」，否则如实说「可能还在跑」。
-     * 返回给用户看的说明（不含服务端原文）。
+     * 超时 / 取消 / 发送结果不明之后：先真实发 session/stop，再有界等 ZCode 明确给这一轮的终态——只有明确的终态才算「已停止 / 已结束」；
+     * 协议子进程退出不证明后端任务停止了，与「没等到终态」一样如实说「可能还在跑」。返回给用户看的说明（不含服务端原文）。
      */
     async function interruptAndConfirm() {
       if (!state.sessionId) return '拿不到会话 ID，无法发停止请求：这一轮可能还在跑';
-      client.call('session/stop', { sessionId: state.sessionId }, interruptConfirmMs).catch(() => {});
+      let stopError = null;
+      await client.call('session/stop', { sessionId: state.sessionId }, interruptConfirmMs).catch((err) => { stopError = err; });
       const settled = await waitTurn(interruptConfirmMs);
-      const stopped = settled === EXITED
-        ? `app-server 进程已退出（${exitText()}），这一轮不可能还在跑`
-        : settled && settled.type !== '__exit' ? `ZCode 给出了这一轮的终态（${settled.type}）` : null;
-      return stopped ? `已发出停止请求，${stopped}` : `已发出停止请求，但 ZCode 在 ${humanMs(interruptConfirmMs)}内没有给出这一轮的终态，它可能还在跑`;
+      const stopped = settled && settled.type !== '__exit' ? `ZCode 给出了这一轮的终态（${settled.type}）` : null;
+      if (stopped) return `已发出停止请求，${stopped}`;
+      if (settled === EXITED) return `已发出停止请求，但 app-server 进程随即退出了（${exitText()}）：进程退出不证明这一轮已经停止，它可能还在跑，请到 ZCode 客户端核对`;
+      return stopError && stopError.transport == null
+        ? `停止请求被拒绝或没有应答（${rpcCode(stopError)}），ZCode 没有给出这一轮的终态，它可能还在跑`
+        : `已发出停止请求，但 ZCode 在 ${humanMs(interruptConfirmMs)}内没有给出这一轮的终态，它可能还在跑`;
     }
-    const exitDetail = () => `${PEER} 进程在任务完成前退出了（${exitText()}）`;
+    const exitDetail = () => `${PEER} 进程在任务完成前退出了（${exitText()}）：进程退出不证明这一轮已经停止，任务可能还在跑，请到 ZCode 客户端核对`;
 
     /** 任务发出之前的各步 + 发送；返回 null 表示已受理、进入等待，否则是最终结果的说明。 */
     async function run() {
@@ -361,9 +372,16 @@ export function createZcodeAdapter({
       if (!SAFE_SESSION.test(sessionId)) return stop('blocked', 'protocol_unsupported', { detail: 'ZCode 的应用协议没有返回会话 ID，不往下发任务' });
       // 续跑时回来的必须是那个会话本身
       if (resume && sessionId !== resume) return stop('blocked', 'protocol_unsupported', { detail: 'ZCode 恢复出来的会话 ID 与要求的不一致，不发任务' });
-      // 新建会话回报的模式必须与要求的一致（续跑的会话沿用它自己的模式，不核对）；说明里只放闭集里的模式名
-      if (!resume && created.session.mode != null && created.session.mode !== mode) {
-        return stop('blocked', 'protocol_unsupported', { detail: `会话的执行模式与要求的不一致（要求 ${mode}，ZCode 建的是${MODES.includes(created.session.mode) ? ` ${created.session.mode} ` : '不认识的'}模式），不发任务` });
+      // 执行模式必须明确：新建与续跑一样，会话回报的模式要恰好是这次要求的那个（只读任务 = plan，可写任务 = yolo）。
+      // 只读路径尤其不能含糊——回报缺模式、或续跑的会话自己是别的模式，都不发任务；说明里只放闭集里的模式名
+      const reportedMode = created.session.mode;
+      if (reportedMode !== mode) {
+        const knownMode = MODE_NAMES.includes(reportedMode);
+        const shown = knownMode ? reportedMode : reportedMode == null ? '（没有回报）' : '不认识的';
+        return stop('blocked', 'protocol_unsupported', {
+          detail: `${readOnly ? '只读任务' : '可写任务'}要求会话明确是 ${mode} 模式，但${resume ? '续跑的会话' : 'ZCode 建的会话'}的模式是${knownMode ? ' ' : ''}${shown}${readOnly && knownMode ? `：只读任务不能在 ${reportedMode} 模式下发出` : ''}，不发任务`,
+          nextStep: readOnly && resume ? '换一个明确是 plan 模式的会话续跑，或不带续跑 ID 新建会话后重试' : null,
+        });
       }
       state.sessionId = sessionId;
       state.clientVisibility = 'unconfirmed';
@@ -424,8 +442,8 @@ export function createZcodeAdapter({
           state.sent = false;
           return stop('blocked', 'dispatch_failed', { detail: `ZCode 在发送前拒绝了任务（session/send 返回错误 ${rpcCode(err)}），任务没有执行`, nextStep: '这一轮没有执行：等这个会话里正在跑的任务结束后重试' });
         }
-        // 别的错误说不清有没有发出：按可能已经发出处理（不自动重发），先停止再确认
-        return stop('failed', err?.timedOut === true ? 'timeout' : 'dispatch_failed', { detail: `${protocolDetail(err, '发送任务')}；说不清任务有没有发出`, nextStep: checkStep(), then: 'stop' });
+        // 别的错误（内部错误、未知错误码）与应答超时说不清有没有发出：按可能已经发出处理（不自动重发），先真实发 session/stop 再等终态确认
+        return stop('failed', err?.timedOut === true ? 'timeout' : 'dispatch_failed', { detail: `${protocolDetail(err, '发送任务')}；说不清任务有没有发出`, nextStep: checkStep(), after: 'stop' });
       }
       progress('running');
       return null;
@@ -434,7 +452,7 @@ export function createZcodeAdapter({
     let spec;
     try {
       spec = await run();
-      if (spec?.then === 'stop') { spec.then = undefined; spec.detail = `${spec.detail}：${await interruptAndConfirm()}`; }
+      if (spec?.after === 'stop') { spec.after = null; spec.detail = `${spec.detail}：${await interruptAndConfirm()}`; }
       if (spec === null) {
         // 已受理：等终态，同时盯着软超时与调用方的取消
         const softTimeout = timerOf(turnTimeoutMs);

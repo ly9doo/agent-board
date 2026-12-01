@@ -470,10 +470,12 @@ html[data-hidden-agents~="gemini"] #col-gemini { display: none; }
   font-size: var(--fs-12);
   color: var(--fg-muted);
 }
-.col__source .icon { width: 14px; height: 14px; }
+.col__source .icon { flex: none; width: 14px; height: 14px; }
+/* 「只读 / 读取失败」这个标签不能被旁边的路径和错误文案挤窄：中文可以在任意字之间换行，flex 收缩时会把它挤成逐字竖排 */
+.col__source > span:not(.col__error) { flex: none; white-space: nowrap; }
 .col__source code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-12); }
 .col__source[data-ok="false"] { color: var(--error); }
-.col__error { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col__error { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* ---- 任务卡片 -------------------------------------------------------------- */
 .cards { display: grid; gap: 10px; list-style: none; }
@@ -1313,6 +1315,8 @@ html.modal-open { overflow: hidden; }
   box-shadow: inset 3px 0 0 var(--hue);
 }
 .uagent__head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--sp-2); }
+/* 状态胶囊（「读取失败」「用量未提供」…）放不下时整颗换行，不在字中间折成竖排 */
+.uagent__head > .chip { flex: none; white-space: nowrap; }
 .uagent__title { display: flex; align-items: center; gap: var(--sp-2); margin: 0; font-size: var(--fs-14); font-weight: 700; }
 .uagent__stats, .umd__stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
 .uagent__error { margin: 0; color: var(--error); font-size: var(--fs-12); overflow-wrap: anywhere; }

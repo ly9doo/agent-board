@@ -3,13 +3,16 @@
  * Agent Board 的 stdio MCP 服务：三个工具 dispatch_agent / get_dispatch_status / get_dispatch_result，走与命令行入口同一个统一派发入口
  * （native-dispatch-cli.mjs 的 createDispatchEntry → native-dispatch.mjs 核心与各端原生适配器）。
  *
- *  - 主 Agent 身份固定在入口上下文：注册这个服务时用 --primary 指定，再与分工路由配置（dispatch-plan.json）核对；工具参数里自报的主 Agent
- *    一律不接受（带了就按参数错误拒绝）。当前进程若是被派发出来的会话（环境里的防循环标记）也不能再派发。
+ *  - 主 Agent 身份固定在入口上下文：注册这个服务时用 --primary 指定（必填，缺了服务不起），再与分工路由配置（dispatch-plan.json）核对；
+ *    工具参数里自报的主 Agent 一律不接受（带了就按参数错误拒绝）。身份只来自注册参数：不从路由配置里读一个来充当调用方，也不从
+ *    任务参数里收——这是本机的编排约定（防循环、防身份错位），不是操作系统级鉴权。当前进程若是被派发出来的会话（环境里的防循环标记）也不能再派发。
+ *  - 模型 / 推理强度：工具参数里显式给了的优先；没给时按分工路由里这个任务的路由补齐（只在路由的目标就是所选目标时，不跨目标照搬）。
  *  - dispatch_agent 立刻返回派发 ID，任务在后台跑（不等它结束）；短暂等一小会儿是为了把「发送前就被阻断」的结果直接带回给调用方。
  *    之后用 get_dispatch_status / get_dispatch_result 轮询。长任务不会卡住这个服务：每个调用都有时间上限，派发之间互不阻塞。
  *  - 缺省 client-required：建好会话之后、发任务之前，必须在目标客户端自己的列表里确认收录；确认不了就阻断（任务不发出，不回退）。
  *    可见性由入口固定，工具参数不能改。
  *  - 结果记录只记状态、会话引用与精简摘要，不记任务说明与完整正文；协议异常不透出；路由给自己的任务不创建派发。
+ *    发送之前必须先把初始记录写进记录目录（写不进去就阻断，不启动适配器）；发送之后记录写失败，结果里如实说没法跟踪、任务可能已发出。
  *  - stdout 只写 JSON-RPC，说明写 stderr。标准输入关闭时有界收尾（中止还在跑的后台派发，最多等几秒）。
  *
  * 用法：node agent-board-mcp.mjs --primary <antigravity|codex|zcode|gemini> [--home DIR] [--records-dir DIR]
@@ -71,7 +74,7 @@ const TOOL_DEFINITIONS = Object.freeze([
     name: 'dispatch_agent',
     description: [
       '把一项任务派给另一端的原生客户端会话执行（Codex / ZCode / Gemini；Antigravity 只能当主 Agent，不能作为目标）。',
-      '只有当前主 Agent 可以调用：身份由本服务的注册参数与分工路由配置核对，不接受参数里自报的主 Agent。',
+      '只有当前主 Agent 可以调用：身份由本服务的注册参数（--primary）与分工路由配置核对，不接受参数里自报的主 Agent。',
       '缺省 client-required——建好会话之后、发任务之前，先在目标客户端自己的列表里确认会话已收录；确认不了就阻断（任务不发出，也不回退到普通命令行）。',
       '立刻返回派发 ID，任务在后台跑；发送前就被阻断时直接带回阻断原因。之后用 get_dispatch_status / get_dispatch_result 轮询。',
       '被派发的会话只是执行者（不再向外派发）；参数里不要放主 Agent 身份或可见性，带了会按参数错误拒绝。',
@@ -84,8 +87,8 @@ const TOOL_DEFINITIONS = Object.freeze([
         prompt: { type: 'string', description: '任务说明（完整写清楚：目标、范围、约束、要交付的结果）。只经协议传给目标会话，不进命令行参数，也不进派发记录' },
         title: { type: 'string', description: '一句话标题（看板与记录里显示）' },
         workspace: { type: 'string', description: '工作区的绝对路径' },
-        model: { type: 'string', description: '可选，目标端的模型名' },
-        effort: { type: 'string', description: '可选，推理强度' },
+        model: { type: 'string', description: '可选，目标端的模型名；不给时按分工路由里这个任务的路由补齐（只在路由的目标就是所选目标时）' },
+        effort: { type: 'string', description: '可选，推理强度；不给时按分工路由补齐（同上）' },
         access: { type: 'string', enum: ['read-only', 'write'], description: '缺省 read-only；只有明确 write 才授权目标会话写入' },
       },
       required: ['target_agent', 'task', 'prompt'],
@@ -160,7 +163,8 @@ export async function callTool(entry, name, args, { settleMs = SETTLE_MS } = {})
         access: access === 'write' ? 'write' : 'read-only',
       });
       if (started.busy) return fail(started.duplicate ? `派发 ${started.dispatchId ?? ''} 已经存在：同一任务不自动重发（发送状态未知），先用 get_dispatch_status 查它` : `后台派发已满（最多 ${started.maxRunning} 个同时进行），等其中某个结束后再试`, { busy: true, running: started.running ?? null });
-      if (!started.dispatchId) return ok({ ok: false, dispatched: false, task_sent: false, error: started.record?.errorMessage ?? '请求不合法', record: toWire(started.record) });
+      // 入口层面的阻断（请求不合法 / 入口已关闭 / 初始记录写不进去）：任务没有发出，明确带回 done + blocked，不说成 created
+      if (!started.dispatchId) return ok({ ok: false, dispatched: false, task_sent: false, done: true, status: 'blocked', error_code: started.record?.errorCode ?? null, error: started.record?.errorMessage ?? '请求不合法', summary: `阻断，任务没有发出（${started.record?.errorCode ?? 'request_invalid'}）：${started.record?.errorMessage ?? '请求不合法'}`, next: started.record?.nextStep ?? '按说明处理后可以重新发起；不要原样重发', record: toWire(started.record) });
       // 短暂等一下：发送前就被阻断的直接带回结论；更长的交给轮询
       const record = started.selfExecuted ? started.record : await settle(entry, started.dispatchId, settleMs);
       const done = isDone(record);
@@ -291,7 +295,7 @@ export async function serve({ input = process.stdin, output = process.stdout, se
 const HELP = `Usage: node agent-board-mcp.mjs --primary <antigravity|codex|zcode|gemini> [--home DIR] [--records-dir DIR] [--max-running N]
 
 Agent Board 的 stdio MCP 服务（dispatch_agent / get_dispatch_status / get_dispatch_result）。
-主 Agent 身份由 --primary 固定在入口，并与分工路由配置核对；工具参数里自报的不算。
+主 Agent 身份由 --primary 固定在入口（必填：由调用方明确传入，不从路由配置或工具参数里来），并与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权。
 缺省 client-required：发送前在目标客户端自己的列表里确认会话已收录，确认不了就阻断，不回退。
 退出码：0 正常结束 · 2 参数错误 · 130 被中断`;
 
@@ -312,10 +316,11 @@ export function parseArgs(argv) {
   return out;
 }
 
-/** 按命令行建入口：--primary 必须是注册表里的 Agent；--max-running 1–16。返回 { entry, primary } 或抛带 exit 的错误。 */
+/** 按命令行建入口：--primary 必填且必须是注册表里的 Agent（缺失 / 非法都不建入口、不起服务）；--max-running 1–16。返回 { entry, primary } 或抛带 exit 的错误。 */
 export function createServerEntry(options, { env = process.env } = {}) {
   const usage = (message) => Object.assign(new Error(message), { exit: EXIT.USAGE });
-  if (options.primary != null && !isKnownAgent(options.primary)) throw usage(`--primary 必须是注册表里的 Agent（可用：${AGENT_KEYS.join(' | ')}）`);
+  if (options.primary == null || (typeof options.primary === 'string' && options.primary.trim() === '')) throw usage(`缺少 --primary：注册这个服务时必须由调用方固定自己的身份（可用：${AGENT_KEYS.join(' | ')}），服务再与分工路由配置核对；这是本机的编排约定，不是操作系统级鉴权`);
+  if (!isKnownAgent(options.primary)) throw usage(`--primary 必须是注册表里的 Agent（可用：${AGENT_KEYS.join(' | ')}）`);
   if (options.maxRunning != null && !(Number.isInteger(options.maxRunning) && options.maxRunning >= 1 && options.maxRunning <= 16)) throw usage('--max-running 必须是 1 到 16 的整数');
   const home = options.home ?? os.homedir();
   return {

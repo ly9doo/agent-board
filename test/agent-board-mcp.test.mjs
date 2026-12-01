@@ -1,7 +1,8 @@
 /**
  * agent-board-mcp.mjs 自测：node --test test/ （Node 内置测试器，零依赖）
  * 用假的 ZCode app-server、假 HOME 与注入的适配器验证 stdio MCP 服务：协议握手与工具列表、dispatch_agent 立刻返回且后台跑、
- * 身份由入口固定（参数里自报的被拒）、缺省 client-required 的阻断、记录里没有任务说明、单个调用不会挂住服务、有界收尾。不启动任何真的 Agent。
+ * 身份由入口固定（注册时的 --primary 必填：缺失服务不起；参数里自报的被拒）、缺省 client-required 的阻断、记录里没有任务说明、
+ * 模型 / 推理强度按同目标的路由补齐、记录写不进去就不发、单个调用不会挂住服务、有界收尾。不启动任何真的 Agent。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -33,7 +34,7 @@ async function settled(entry, id, { timeoutMs = 15_000 } = {}) {
 }
 
 test('agent-board-mcp: 协议——initialize / 通知 / ping / tools/list / 未知方法 / 未初始化 / 批量 / 非法消息', async () => {
-  const entry = createDispatchEntry({ home: '/nonexistent-home', env: CLEAN_ENV, recordsDir: null, adapters: {} });
+  const entry = createDispatchEntry({ home: '/nonexistent-home', env: CLEAN_ENV, recordsDir: null, adapters: {}, entryAgent: 'codex' });
   const server = createMcpServer({ entry, log: noLog });
   assert.equal((await server.handle({ jsonrpc: '2.0', id: 0, method: 'tools/list' })).error.code, -32002);
   const init = await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'x', version: '1' } } });
@@ -67,7 +68,7 @@ test('agent-board-mcp: 协议——initialize / 通知 / ping / tools/list / 未
 
 test('agent-board-mcp: dispatch_agent——缺省 client-required，发送前在假索引里确认；立刻返回且已带上结论；记录与结果里没有任务说明', needSqlite, async () => {
   const home = setupHome();
-  const entry = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir });
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir });
   const out = await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', title: '检查', workspace: home.work });
   assert.equal(out.isError, false, out.content[0].text);
   const { structured } = out;
@@ -92,7 +93,7 @@ test('agent-board-mcp: dispatch_agent——缺省 client-required，发送前在
 
 test('agent-board-mcp: 参数里自报主 Agent / 可见性 / 证据 → 拒绝；参数错误 → isError；找不到的记录 → isError', needSqlite, async () => {
   const home = setupHome();
-  const entry = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir });
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir });
   for (const extra of [{ primary_agent: 'codex' }, { primaryAgent: 'codex' }, { visibility: 'board-visible' }, { clientVisibility: 'confirmed' }, { visibilitySource: 'zcode-desktop-index' }, { taskSent: true }, { dispatch_id: 'd-forged' }]) {
     const out = await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work, ...extra });
     assert.deepEqual([out.isError, /不能带/.test(out.structured.error)], [true, true], JSON.stringify(extra));
@@ -122,17 +123,17 @@ test('agent-board-mcp: 阻断——身份不符 / 被派发出来的会话 / Gem
   const a = (await callTool(mismatch, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work })).structured;
   assert.deepEqual([a.done, a.status, a.task_sent, a.record.error_code, /不一致/.test(a.summary)], [true, 'blocked', false, 'not_primary_agent', true]);
   // 当前进程本身是被派发出来的执行者
-  const dispatched = createDispatchEntry({ home: home.home, env: { ...home.env, AGENT_BOARD_DISPATCHED: 'codex', AGENT_BOARD_DISPATCH_DEPTH: '1' }, recordsDir: home.recordsDir });
+  const dispatched = createDispatchEntry({ home: home.home, env: { ...home.env, AGENT_BOARD_DISPATCHED: 'codex', AGENT_BOARD_DISPATCH_DEPTH: '1' }, entryAgent: 'codex', recordsDir: home.recordsDir });
   const b = (await callTool(dispatched, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work })).structured;
   assert.deepEqual([b.status, b.record.error_code, b.task_sent], ['blocked', 'not_primary_agent', false]);
   // Gemini：client-required 下没有可信的桌面侧列表 → 阻断，不起任何进程
-  const entry = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir });
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir });
   const g = (await callTool(entry, 'dispatch_agent', { target_agent: 'gemini', task: 'implement', prompt: '写一个函数', workspace: home.work })).structured;
   assert.deepEqual([g.done, g.status, g.task_sent, g.record.error_code, g.record.error_stage], [true, 'blocked', false, 'client_visibility_unconfirmed', '能力探测']);
   assert.match(g.summary, /阻断，任务没有发出（client_visibility_unconfirmed）/);
   // 索引里没有这次会话 → conversation_not_persisted，session/send 一次都不发
   const other = setupHome({ listed: [{ task_id: 'sess_other' }] });
-  const absent = createDispatchEntry({ home: other.home, env: other.env, recordsDir: other.recordsDir });
+  const absent = createDispatchEntry({ home: other.home, env: other.env, entryAgent: 'codex', recordsDir: other.recordsDir });
   const z = (await callTool(absent, 'dispatch_agent', { target_agent: 'zcode', task: 'implement', prompt: '把测试补上', workspace: other.work })).structured;
   assert.deepEqual([z.done, z.status, z.task_sent, z.record.error_code], [true, 'blocked', false, 'conversation_not_persisted']);
   assert.equal(other.requests().some((row) => row.method === 'session/send'), false);
@@ -141,7 +142,7 @@ test('agent-board-mcp: 阻断——身份不符 / 被派发出来的会话 / Gem
   assert.equal(typeof zr.next_step, 'string');
   // 路由给自己：不创建派发
   const selfHome = setupHome({ primaryAgent: 'zcode' });
-  const self = (await callTool(createDispatchEntry({ home: selfHome.home, env: selfHome.env, recordsDir: selfHome.recordsDir }), 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: selfHome.work })).structured;
+  const self = (await callTool(createDispatchEntry({ home: selfHome.home, env: selfHome.env, entryAgent: 'zcode', recordsDir: selfHome.recordsDir }), 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: selfHome.work })).structured;
   assert.deepEqual([self.done, self.status, self.record.dispatched, 'native_session_id' in self.record, 'status' in self.record, /不创建派发/.test(self.summary)], [true, 'self-executed', false, false, false, true]);
   assert.equal(selfHome.requests().length, 0);
   assert.equal(home.requests().length, 0, '以上阻断一次都没有起进程');
@@ -170,7 +171,7 @@ test('agent-board-mcp: 长任务不挂服务——dispatch_agent 立刻返回 do
   const home = setupHome({ primaryAgent: 'codex' });
   const probe = [];
   const manual = manualAdapter(probe);
-  const entry = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir, adapters: { zcode: manual }, maxRunning: 2 });
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: manual }, maxRunning: 2 });
   const server = createMcpServer({ entry, settleMs: 40, callTimeoutMs: 2_000, log: noLog });
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const started = Date.now();
@@ -214,7 +215,7 @@ test('agent-board-mcp: 长任务不挂服务——dispatch_agent 立刻返回 do
 
 test('agent-board-mcp: 工具处理超过上限 → 按超时应答，服务继续可用；适配器抛错不透出原文；收尾不等不理会中止的适配器', async () => {
   const home = setupHome();
-  const stuck = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir, adapters: { zcode: { capabilities: () => new Promise(() => {}), dispatch: async () => { throw new TypeError('SECRET boom'); } } } });
+  const stuck = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: { capabilities: () => new Promise(() => {}), dispatch: async () => { throw new TypeError('SECRET boom'); } } } });
   // 等结论的时间比调用上限长：按超时应答，后台任务不受影响
   const server = createMcpServer({ entry: stuck, settleMs: 5_000, callTimeoutMs: 80, log: noLog });
   await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
@@ -228,7 +229,7 @@ test('agent-board-mcp: 工具处理超过上限 → 按超时应答，服务继�
   assert.equal(left, 1);
   assert.equal(stuck.runningCount(), 1);
   // 立刻应答的适配器抛错：核心记成 failed（adapter_error），原文不透出
-  const boom = createMcpServer({ entry: createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir, adapters: { zcode: { capabilities: async () => ({ available: true }), dispatch: async () => { throw new TypeError('SECRET boom'); } } } }), settleMs: 20, log: noLog });
+  const boom = createMcpServer({ entry: createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: { capabilities: async () => ({ available: true }), dispatch: async () => { throw new TypeError('SECRET boom'); } } } }), settleMs: 20, log: noLog });
   await boom.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   const failed = await boom.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'dispatch_agent', arguments: { target_agent: 'zcode', task: 'implement', prompt: '写一个函数', workspace: home.work } } });
   const f = failed.result.structuredContent;
@@ -237,21 +238,89 @@ test('agent-board-mcp: 工具处理超过上限 → 按超时应答，服务继�
   assert.equal(CALL_TIMEOUT_MS, 15_000);
 });
 
-test('agent-board-mcp: toWire / isDone / parseArgs / createServerEntry 的边界', () => {
+test('agent-board-mcp: 模型 / 推理强度——请求没给时按同目标的路由补齐（经真实适配器发到假 app-server）；显式给的优先；不跨目标照搬', needSqlite, async () => {
+  const home = setupHome();
+  // 路由：排查派给 ZCode（glm-5.4 / low），评审派给 Codex（gpt-x / high）；实现没有改模型
+  fs.writeFileSync(home.planFile, JSON.stringify({ primaryAgent: 'codex', effective: {
+    debug: { agent: 'zcode', model: 'glm-5.4', effort: 'low' },
+    review: { agent: 'codex', model: 'gpt-x', effort: 'high' },
+    implement: { agent: 'zcode', model: null, effort: null },
+  } }));
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir });
+  const setModels = () => home.requests().filter((row) => row.method === 'session/setModel').map((row) => row.params.model);
+  // 没给 model / effort：按路由补 glm-5.4 / low，真的发到 session/setModel
+  const routed = (await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work })).structured;
+  assert.deepEqual([routed.status, routed.task_sent, routed.record.model, routed.record.effort], ['completed', true, 'glm-5.4', 'low']);
+  assert.deepEqual(setModels(), [{ providerId: 'new-provider', modelId: 'glm-5.4', options: { reasoningLevel: 'low' } }]);
+  // 显式给的优先：模型和强度各自独立
+  home.resetLog();
+  const explicit = (await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', model: 'glm-5.3', effort: 'high', prompt: '只读分析', workspace: home.work })).structured;
+  assert.deepEqual([explicit.status, explicit.record.model, explicit.record.effort, setModels()], ['completed', 'glm-5.3', 'high', [{ providerId: 'new-provider', modelId: 'glm-5.3', options: { reasoningLevel: 'high' } }]]);
+  home.resetLog();
+  const modelOnly = (await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', model: 'glm-5.3', prompt: '只读分析', workspace: home.work })).structured;
+  assert.deepEqual([modelOnly.status, modelOnly.record.effort, setModels()], ['completed', 'low', [{ providerId: 'new-provider', modelId: 'glm-5.3', options: { reasoningLevel: 'low' } }]], '只给了模型：强度仍按同目标的路由补');
+  // 目标 ZCode 但路由把评审派给 Codex：不把 Codex 的模型照搬过来，也不 setModel
+  home.resetLog();
+  const cross = (await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'review', prompt: '只读评审', workspace: home.work })).structured;
+  assert.deepEqual([cross.status, cross.record.model, cross.record.effort, setModels()], ['completed', undefined, undefined, []]);
+  // 路由里这个任务没改模型（空串 / null）：不补
+  home.resetLog();
+  const plain = (await callTool(entry, 'dispatch_agent', { target_agent: 'zcode', task: 'implement', access: 'write', prompt: '写一个函数', workspace: home.work })).structured;
+  assert.deepEqual([plain.status, plain.record.model, plain.record.effort, setModels()], ['completed', undefined, undefined, []]);
+  assert.equal(await entry.close(), 0);
+});
+
+test('agent-board-mcp: 派发记录一开始就写不进去 → 不建任务、不起进程，如实回 record_unavailable；入口没带身份（绕过 createServerEntry 直接建）→ 发送前阻断', needSqlite, async () => {
+  const home = setupHome();
+  // 记录目录的父路径是个普通文件：初始记录落不了盘
+  const blocker = path.join(home.home, 'blocker');
+  fs.writeFileSync(blocker, 'not a directory');
+  const { entry: noRecords } = createServerEntry({ primary: 'codex', home: home.home, recordsDir: path.join(blocker, 'records') }, { env: home.env });
+  const server = createMcpServer({ entry: noRecords, settleMs: 40, log: noLog });
+  await server.handle({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
+  const out = await server.handle({ jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'dispatch_agent', arguments: { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work } } });
+  const s = out.result.structuredContent;
+  assert.deepEqual([out.result.isError, s.ok, s.done, s.status, s.dispatch_id ?? null, s.task_sent], [undefined, false, true, 'blocked', null, false], out.result.content[0].text);
+  assert.deepEqual([s.error_code, s.record.error_code, s.record.error_stage, s.record.task_sent], ['record_unavailable', 'record_unavailable', '发送前校验', false]);
+  assert.match(s.summary, /阻断，任务没有发出（record_unavailable）/);
+  assert.match(out.result.content[0].text, /不要直接重发|不要原样重发|记录/);
+  assert.equal(home.requests().length, 0, '记录写不进去：一次进程都没起');
+  assert.equal(noRecords.runningCount(), 0);
+  assert.equal(fs.existsSync(path.join(blocker, 'records')), false);
+  assert.equal(await server.close({ timeoutMs: 1_000 }), 0);
+  // 旧宿主绕过 createServerEntry、直接建没带身份的入口：核心在发送前按 not_primary_agent 阻断，任务没有发出
+  const bare = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir });
+  const noIdentity = createMcpServer({ entry: bare, settleMs: 40, log: noLog });
+  const started = (await callTool(bare, 'dispatch_agent', { target_agent: 'zcode', task: 'debug', prompt: '只读分析', workspace: home.work })).structured;
+  const record = await settled(bare, started.dispatch_id);
+  assert.deepEqual([record.status, record.errorCode, record.errorStage, record.taskSent, 'nativeSessionId' in record], ['blocked', 'not_primary_agent', '调用方校验', false, false]);
+  assert.equal(home.requests().length, 0);
+  assert.equal(await noIdentity.close({ timeoutMs: 1_000 }), 0);
+});
+
+test('agent-board-mcp: toWire / isDone / parseArgs / createServerEntry 的边界（注册必须带 --primary）', async () => {
   assert.deepEqual(toWire({ dispatchId: 'd-1', nativeSessionId: 's', clientVisibility: 'confirmed', prompt: 'SECRET', status: 'completed' }), { dispatch_id: 'd-1', native_session_id: 's', client_visibility: 'confirmed', status: 'completed' });
   assert.deepEqual([isDone(null), isDone({ status: 'running' }), isDone({ status: 'blocked' }), isDone({ reason: 'self-executed' })], [false, false, true, true]);
   assert.deepEqual(parseArgs(['--primary', 'codex', '--max-running=2']), { primary: 'codex', home: null, recordsDir: null, maxRunning: 2, help: false });
   assert.throws(() => parseArgs(['--primary']), /缺少取值/);
   assert.throws(() => parseArgs(['--bogus']), /未知参数/);
-  assert.throws(() => createServerEntry({ primary: 'nobody' }, { env: CLEAN_ENV }), (err) => err.exit === 2);
-  assert.throws(() => createServerEntry({ maxRunning: 0 }, { env: CLEAN_ENV }), (err) => err.exit === 2 && /--max-running/.test(err.message));
+  assert.throws(() => createServerEntry({ primary: 'nobody' }, { env: CLEAN_ENV }), (err) => err.exit === 2 && /--primary 必须是注册表里的 Agent/.test(err.message));
+  // 注册时缺 --primary（没给 / 空白）：不建入口、不起服务；提示写明这是本机编排约定、不是操作系统级鉴权
+  for (const options of [{}, { primary: '' }, { primary: '   ' }, { maxRunning: 2 }, { home: '/nonexistent-home' }]) {
+    assert.throws(() => createServerEntry(options, { env: CLEAN_ENV }), (err) => err.exit === 2 && /缺少 --primary/.test(err.message) && /本机的编排约定，不是操作系统级鉴权/.test(err.message), JSON.stringify(options));
+  }
+  assert.throws(() => createServerEntry({ primary: 'codex', maxRunning: 0 }, { env: CLEAN_ENV }), (err) => err.exit === 2 && /--max-running/.test(err.message));
   const { primary, entry } = createServerEntry({ primary: 'zcode', home: '/nonexistent-home', recordsDir: null }, { env: CLEAN_ENV });
   assert.deepEqual([primary, entry.runningCount()], ['zcode', 0]);
+  // 注册的身份原样固定进入口上下文（规范化后由核心与路由比对）；不从路由里读
+  assert.deepEqual([(await entry.context()).entryAgent, (await entry.context()).primaryAgent], ['zcode', null]);
+  const { entry: spaced } = createServerEntry({ primary: ' Codex ', home: '/nonexistent-home', recordsDir: null }, { env: CLEAN_ENV });
+  assert.equal((await spaced.context()).entryAgent, 'codex');
 });
 
 test('agent-board-mcp: serve()——按行应答、解析错误 -32700、输入结束有界退出；stdout 只有 JSON-RPC', async () => {
   const home = setupHome();
-  const entry = createDispatchEntry({ home: home.home, env: home.env, recordsDir: home.recordsDir, adapters: {} });
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: {} });
   const server = createMcpServer({ entry, log: noLog });
   const input = new PassThrough();
   const output = new PassThrough();
@@ -284,6 +353,17 @@ test('agent-board-mcp: 真实子进程（stdio）——initialize → tools/list
   const bad = spawn(process.execPath, [MCP, '--primary', 'nobody'], { env: home.env });
   await new Promise((resolve) => { bad.on('exit', resolve); });
   assert.equal(bad.exitCode, 2);
+  // 注册时不带 --primary：退出码 2，不进入服务（不回 initialize）
+  for (const args of [[], ['--home', home.home], ['--primary', '', '--home', home.home]]) {
+    const noPrimary = spawn(process.execPath, [MCP, ...args], { env: home.env, stdio: ['pipe', 'pipe', 'pipe'] });
+    let errText = '';
+    let outText = '';
+    noPrimary.stderr.on('data', (chunk) => { errText += chunk; });
+    noPrimary.stdout.on('data', (chunk) => { outText += chunk; });
+    noPrimary.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} })}\n`);
+    const code = await new Promise((resolve) => { noPrimary.on('exit', resolve); });
+    assert.deepEqual([code, outText, /缺少 --primary/.test(errText)], [2, '', true], errText);
+  }
   const run = (args, primaryEnv = home.env) => {
     const child = spawn(process.execPath, [MCP, ...args, '--home', home.home, '--records-dir', path.join(home.home, 'mcp-records')], { env: primaryEnv, stdio: ['pipe', 'pipe', 'pipe'] });
     const queue = [];

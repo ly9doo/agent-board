@@ -7,8 +7,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  BOARD_VISIBLE, CLIENT_REQUIRED, CLIENT_VISIBILITY, DESKTOP_SOURCES, DISPATCH_STAGES, DispatchError, RESULT_STATUS, VISIBILITY_MODES,
-  applyVisibilityGate, checkDispatchTrust, createDispatchRequest, createDispatchResult, desktopSourceFor, dispatchWithAdapter, redactSecrets, resendSafe,
+  BOARD_VISIBLE, CLIENT_REQUIRED, CLIENT_VISIBILITY, DEFAULT_NEXT_STEPS, DESKTOP_SOURCES, DISPATCH_STAGES, DispatchError, RESULT_STATUS, VISIBILITY_MODES,
+  applyVisibilityGate, checkDispatchTrust, composeError, createDispatchRequest, createDispatchResult, desktopSourceFor, dispatchWithAdapter, redactSecrets, resendSafe,
   visibilityGate,
 } from '../native-dispatch.mjs';
 
@@ -20,7 +20,7 @@ const base = {
 };
 const request = (extra = {}) => createDispatchRequest({ ...base, ...extra });
 /** 可信调用上下文：真实入口由 dispatch-trust.mjs 从分工路由配置与环境变量解析；测试直接给一份「Codex 是当前主 Agent」的。 */
-const trust = (extra = {}) => ({ primaryAgent: 'codex', dispatchedBy: null, dispatchDepth: 0, entryAgent: null, ...extra });
+const trust = (extra = {}) => ({ primaryAgent: 'codex', dispatchedBy: null, dispatchDepth: 0, entryAgent: 'codex', ...extra });
 const run = (req, adapters, options = {}) => dispatchWithAdapter(req, adapters, { trust: trust(), ...options });
 
 /** 只记录调用次数、按脚本返回的假适配器。它报的桌面来源用的是 ZCode 受控的那一个（zcode-desktop-index）：这里只测闸门逻辑，不代表真实桌面已收录。 */
@@ -170,7 +170,7 @@ test('native-dispatch: 路由给主 Agent 自己的任务不创建派发——�
   assert.match(result.note, /Codex/);
   assert.deepEqual(calls, { capabilities: 0, dispatch: 0, last: null, options: null });
   // 四个 Agent 都一样：Gemini 当主 Agent 时派给自己同样不派发
-  const gemini = await dispatchWithAdapter(request({ primaryAgent: 'gemini', targetAgent: 'gemini' }), { gemini: adapter }, { trust: trust({ primaryAgent: 'gemini' }) });
+  const gemini = await dispatchWithAdapter(request({ primaryAgent: 'gemini', targetAgent: 'gemini' }), { gemini: adapter }, { trust: trust({ primaryAgent: 'gemini', entryAgent: 'gemini' }) });
   assert.deepEqual([gemini.dispatched, gemini.reason, calls.dispatch], [false, 'self-executed', 0]);
   // 没有可信上下文：连「自己执行」的结论也不给
   const noTrust = await dispatchWithAdapter(req, { codex: adapter });
@@ -399,6 +399,10 @@ test('native-dispatch: 可信调用上下文——没有上下文、已被派发
   expectBlocked(await dispatchWithAdapter(forged, { zcode: adapter }, { trust: trust() }), /请求里自报的主 Agent（Gemini）与分工路由配置里的（Codex）不一致/, forged);
   const forgedSelf = request({ primaryAgent: 'gemini', targetAgent: 'gemini' });
   expectBlocked(await dispatchWithAdapter(forgedSelf, { gemini: adapter }, { trust: trust() }), /请求里自报的主 Agent（Gemini）/, forgedSelf);
+  // 调用入口没有固定身份（缺了 / 空串）：阻断，不从路由配置里拿主 Agent 来补，也不去碰适配器
+  for (const missing of [null, undefined, '', '   ']) {
+    expectBlocked(await dispatchWithAdapter(req, { zcode: adapter }, { trust: trust({ entryAgent: missing }) }), /调用入口没有固定主 Agent 身份/);
+  }
   // 调用入口固定的身份与配置不一致
   expectBlocked(await dispatchWithAdapter(req, { zcode: adapter }, { trust: trust({ entryAgent: 'zcode' }) }), /调用入口固定的主 Agent（ZCode）与分工路由配置里的（Codex）不一致/);
   expectBlocked(await dispatchWithAdapter(req, { zcode: adapter }, { trust: trust({ entryAgent: 'claude' }) }), /调用入口固定的主 Agent 不在注册表里/);
@@ -529,4 +533,51 @@ test('native-dispatch: visibilityGate / applyVisibilityGate 是给适配器在�
   assert.match(forged.errorMessage, /^ZCode · 结果校验：.*依据的不是 ZCode 桌面端自己的会话索引/);
   const alreadyBlocked = applyVisibilityGate({ dispatchId: 'd-1', targetAgent: 'zcode', workspace: '/x', status: 'blocked', errorCode: 'cli_missing', errorMessage: 'x', taskSent: false }, CLIENT_REQUIRED);
   assert.deepEqual([alreadyBlocked.status, alreadyBlocked.errorCode], ['blocked', 'cli_missing'], '已阻断的不改写');
+});
+
+test('native-dispatch: 进度与最终结果里的 model / effort 一律绑定原请求（含空值）；created / running / completed 不带 errorStage / nextStep', async () => {
+  const PROMPT = 'FULL_SYNTHETIC_REVIEW_TEXT_abcdefghijklmnop';
+  for (const withValues of [true, false]) {
+    const req = request({ taskType: 'review', prompt: PROMPT, ...(withValues ? { model: 'requested-model', effort: 'high' } : { model: null, effort: null }) });
+    const rows = [];
+    const adapter = { capabilities: async () => ({ available: true }), dispatch: async (r, { onProgress }) => { onProgress({ dispatchId: r.dispatchId, targetAgent: r.targetAgent, workspace: r.workspace, status: 'running', nativeSessionId: '11111111-1111-4111-8111-111111111111', nativeSessionKind: 'session', model: 'unrequested-model', effort: 'low', errorStage: 'UNCONTROLLED_STAGE', nextStep: 'UNCONTROLLED_STEP' }); return { dispatchId: r.dispatchId, targetAgent: r.targetAgent, workspace: r.workspace, status: 'completed', nativeSessionId: '11111111-1111-4111-8111-111111111111', nativeSessionKind: 'session', clientVisibility: 'confirmed', visibilitySource: 'zcode-desktop-index', taskSent: true, model: 'unrequested-model', effort: 'low', errorStage: 'UNCONTROLLED_STAGE', nextStep: 'UNCONTROLLED_STEP' }; } };
+    const final = await dispatchWithAdapter(req, { zcode: adapter }, { trust: trust(), onProgress: (row) => rows.push(row) });
+    for (const [name, row] of [['进度', rows[0]], ['最终', final]]) {
+      assert.deepEqual([(row.model ?? null), (row.effort ?? null)], [req.model, req.effort], `${name}的 model / effort 采用请求值`);
+      assert.deepEqual([row.errorStage ?? null, row.nextStep ?? null], [null, null], `${name}不是阻断 / 失败：不带阶段与下一步`);
+      assert.equal(row.nativeSessionId, '11111111-1111-4111-8111-111111111111', '合法原生 ID 原样保留');
+    }
+    assert.equal(rows.length, 1);
+  }
+});
+
+test('native-dispatch: 阻断 / 失败里阶段名只认闭集、下一步只采信 composeError 组织的文案；不受控的换回原因码对应的默认提示', async () => {
+  for (const status of ['blocked', 'failed']) {
+    const adapter = { capabilities: async () => ({ available: true }), dispatch: async (r) => ({ dispatchId: r.dispatchId, targetAgent: r.targetAgent, workspace: r.workspace, status, errorCode: 'dispatch_failed', errorMessage: `ZCode · UNCONTROLLED_STAGE：执行失败（Synthetic failure）。下一步：UNCONTROLLED_NEXT_STEP`, errorStage: 'UNCONTROLLED_STAGE', nextStep: 'UNCONTROLLED_NEXT_STEP', taskSent: status === 'failed' }) };
+    const row = await run(request(), { zcode: adapter });
+    assert.equal(row.status, status);
+    assert.ok(DISPATCH_STAGES.includes(row.errorStage), `阶段必须是闭集里的：${row.errorStage}`);
+    assert.equal(row.nextStep, DEFAULT_NEXT_STEPS.dispatch_failed, '不受控的下一步换回默认提示');
+    assert.equal(row.errorMessage.endsWith(`。下一步：${DEFAULT_NEXT_STEPS.dispatch_failed}`), true, '错误说明里的下一步同步换掉');
+    assert.equal([row.errorStage, row.nextStep].some((value) => String(value).includes('UNCONTROLLED')), false, '不受控的阶段 / 下一步不进结果字段');
+  }
+  // composeError 组织出来的（含带会话 ID 的动态文案）原样保留
+  const composed = { ...composeError('zcode', '等待结果', 'dispatch_failed', { nextStep: '打开 ZCode 客户端查看会话 s-1 是否还在跑' }) };
+  const kept = await run(request(), { zcode: { capabilities: async () => ({ available: true }), dispatch: async (r) => ({ dispatchId: r.dispatchId, targetAgent: r.targetAgent, workspace: r.workspace, status: 'failed', nativeSessionId: 's-1', nativeSessionKind: 'session', taskSent: true, ...composed }) } });
+  assert.deepEqual([kept.errorStage, kept.nextStep], ['等待结果', composed.nextStep]);
+  const fallback = await run(request(), { zcode: { capabilities: async () => ({ available: true }), dispatch: async (r) => ({ dispatchId: r.dispatchId, targetAgent: r.targetAgent, workspace: r.workspace, status: 'failed', errorCode: 'dispatch_failed', errorMessage: 'plain description', taskSent: true }) } });
+  assert.deepEqual([fallback.errorStage, fallback.nextStep, fallback.errorMessage], ['执行派发', DEFAULT_NEXT_STEPS.dispatch_failed, 'plain description'], '没有阶段 / 下一步时用兜底阶段与默认提示，说明原样');
+});
+
+test('native-dispatch: 能力探测的提前返回与适配器返回值走同一套规范化——夹带任务说明的文字换成静态说明，model / effort 绑定请求', async () => {
+  const PROMPT = 'FULL_SYNTHETIC_REVIEW_TEXT_abcdefghijklmnop';
+  const req = request({ targetAgent: 'gemini', prompt: PROMPT, model: 'requested-model', effort: 'high' });
+  const payload = { detail: PROMPT, nextStep: PROMPT, errorStage: 'UNCONTROLLED_STAGE', errorCode: 'protocol_unsupported' };
+  for (const caps of [() => ({ available: false, ...payload }), () => ({ available: true, clientRequired: { supported: false, ...payload } })]) {
+    let dispatches = 0;
+    const row = await run(req, { gemini: { capabilities: async () => caps(), dispatch: async () => { dispatches += 1; return okResult(req); } } });
+    assert.deepEqual([row.status, row.taskSent, dispatches, row.errorStage, row.model, row.effort], ['blocked', false, 0, '能力探测', 'requested-model', 'high']);
+    assert.equal(JSON.stringify(row).includes(PROMPT), false, '能力探测里的自由文字不全文回显');
+    assert.equal(row.nextStep, DEFAULT_NEXT_STEPS[row.errorCode], '下一步换成原因码对应的默认提示');
+  }
 });

@@ -2,6 +2,7 @@
  * zcode-protocol-dispatch.mjs 自测：node --test test/ （Node 内置测试器，零依赖）
  * 用一个假的 ZCode app-server（同样按行分隔的 JSON 协议）与假 HOME 里的假桌面索引库验证派发助手：按路由选模型、推理强度、退出码、
  * 对服务端反向请求的应答，以及缺省 client-required 的发送前确认与「不回退」边界。不启动任何真的 Agent，不读真实索引。
+ * 入口身份 --primary 必填（调用方自己说出是谁，再与路由核对）：缺失 / 非法 / 与路由不一致都在起协议进程之前退出。
  */
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -10,6 +11,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AGENT_KEYS, isKnownAgent } from '../agent-registry.mjs';
 import { CLIENT_REQUIRED, EXIT, BOARD_VISIBLE, exitCodeFor, modelFromPlan, parseArgs, publicResult } from '../zcode-protocol-dispatch.mjs';
 import { pickModel } from '../zcode-adapter.mjs';
 import { DEPTH_ENV, DISPATCHED_ENV } from '../dispatch-trust.mjs';
@@ -49,17 +51,18 @@ function setup({ env = {}, plan = null, listed = [{}] } = {}) {
   fs.writeFileSync(promptFile, '请只读分析这个发布日志');
   const logFile = path.join(dir, 'fake.log');
   const baseEnv = { ...CLEAN_ENV, FAKE_LOG: logFile, ZCODE_DISPATCH_MODEL: '', ZCODE_DISPATCH_EFFORT: '', HOME: home, ...env };
-  const run = (args, extraEnv = {}) => spawnSync(process.execPath, [HELPER, 'exec', '--zcode', zcode, '--cwd', dir, '--home', home, '--plan-file', planFile, '--prompt-file', promptFile, ...args], { encoding: 'utf8', env: { ...baseEnv, ...extraEnv }, timeout: 20_000 });
+  // 缺省带 --primary codex（与假路由一致）；要验证入口身份的用例自己覆盖它
+  const run = (args, extraEnv = {}, override = []) => spawnSync(process.execPath, [HELPER, 'exec', '--primary', 'codex', '--zcode', zcode, '--cwd', dir, '--home', home, '--plan-file', planFile, '--prompt-file', promptFile, ...args, ...override], { encoding: 'utf8', env: { ...baseEnv, ...extraEnv }, timeout: 20_000 });
   const requests = () => (fs.existsSync(logFile) ? fs.readFileSync(logFile, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line)) : []);
   return { dir, home, zcode, planFile, promptFile, logFile, indexFile, run, requests, baseEnv };
 }
 const methods = (t) => t.requests().filter((row) => row.method).map((row) => row.method);
 
 test('parseArgs：--key value 与 --key=value 都认，子命令与任务说明是位置参数；新增 --visibility / --json / --title / --home；多余或缺值的参数报错', () => {
-  const parsed = parseArgs(['exec', '--zcode=/a/zcode.cjs', '--cwd', '/tmp', '--mode', 'yolo', '--task', 'debug', '--plan-file', '/p.json', '--model', 'glm-5.4', '--session', 'sess_1', '--visibility=board-visible', '--json', '--title', '修复登录', '--home', '/h', '任务说明']);
-  assert.deepEqual([parsed.subcmd, parsed.zcode, parsed.cwd, parsed.mode, parsed.task, parsed.planFile, parsed.model, parsed.session, parsed.visibility, parsed.json, parsed.title, parsed.home, parsed.prompt], ['exec', '/a/zcode.cjs', '/tmp', 'yolo', 'debug', '/p.json', 'glm-5.4', 'sess_1', 'board-visible', true, '修复登录', path.resolve('/h'), '任务说明']);
+  const parsed = parseArgs(['exec', '--primary', 'gemini', '--zcode=/a/zcode.cjs', '--cwd', '/tmp', '--mode', 'yolo', '--task', 'debug', '--plan-file', '/p.json', '--model', 'glm-5.4', '--session', 'sess_1', '--visibility=board-visible', '--json', '--title', '修复登录', '--home', '/h', '任务说明']);
+  assert.deepEqual([parsed.subcmd, parsed.primary, parsed.zcode, parsed.cwd, parsed.mode, parsed.task, parsed.planFile, parsed.model, parsed.session, parsed.visibility, parsed.json, parsed.title, parsed.home, parsed.prompt], ['exec', 'gemini', '/a/zcode.cjs', '/tmp', 'yolo', 'debug', '/p.json', 'glm-5.4', 'sess_1', 'board-visible', true, '修复登录', path.resolve('/h'), '任务说明']);
   const plain = parseArgs(['exec', '--zcode', 'x']);
-  assert.equal(plain.mode, 'plan', '默认只读');
+  assert.deepEqual([plain.mode, plain.primary], ['plan', null], '默认只读；入口身份没有缺省值');
   assert.equal(plain.visibility, null, '可见性缺省由 run 定为 client-required');
   assert.throws(() => parseArgs(['exec', '--zcode']), /缺少取值/);
   assert.throws(() => parseArgs(['exec', '--nope', 'x']), /未知参数/);
@@ -248,10 +251,41 @@ test('调用方不是主 Agent：被派发出来的会话（环境里有防循�
   assert.equal(res.status, EXIT.BLOCKED);
   assert.match(res.stderr, /阻断：分工路由配置不是合法的 JSON/);
   const self = setup({ plan: { primaryAgent: 'zcode' } });
-  res = self.run(['--task', 'debug', '--model', 'glm-5.4']);
+  // 调用方如实报 zcode（与路由一致）：路由给自己，不创建派发
+  res = self.run(['--task', 'debug', '--model', 'glm-5.4'], {}, ['--primary', 'zcode']);
   assert.equal(res.status, EXIT.BLOCKED, res.stderr);
   assert.match(res.stderr, /阻断：分工路由里当前主 Agent 就是 ZCode，这一步不创建派发/);
   assert.equal(fs.existsSync(self.logFile), false, '自执行路由不创建派发');
+});
+
+test('入口身份 --primary 必填：缺失 / 空白 / 不在注册表里 → 参数错误（退出码 2），不读标准输入、不起协议进程；与路由不一致 → 阻断（退出码 6）；四端主 Agent 各自带自己的身份才放行', { skip: !DatabaseSync }, () => {
+  const t = setup();
+  const base = ['--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile];
+  // 缺 --primary：不给任务说明（标准输入是空的、也不该去等它）就应当立刻以参数错误退出
+  const missing = spawnSync(process.execPath, [HELPER, 'exec', ...base], { encoding: 'utf8', env: { ...t.baseEnv, ZCODE_DISPATCH_MODEL: 'glm-5.4' }, input: '只读分析', timeout: 20_000 });
+  assert.deepEqual([missing.status, missing.stdout, /缺少 --primary/.test(missing.stderr), /本机的编排约定，不是操作系统级鉴权/.test(missing.stderr)], [EXIT.USAGE, '', true, true], missing.stderr);
+  assert.ok(missing.stderr.includes(AGENT_KEYS.join(' | ')), '提示里列出可用的身份');
+  for (const bad of ['   ', 'claude']) {
+    const res = spawnSync(process.execPath, [HELPER, 'exec', '--primary', bad, ...base, '--prompt-file', t.promptFile], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
+    assert.equal(res.status, EXIT.USAGE, `${JSON.stringify(bad)} → ${res.stderr}`);
+    assert.match(res.stderr, bad.trim() === '' ? /缺少 --primary/ : /--primary 必须是注册表里的 Agent/);
+  }
+  assert.equal(fs.existsSync(t.logFile), false, '以上一次都没有起协议进程');
+  assert.deepEqual(AGENT_KEYS, ['antigravity', 'codex', 'zcode', 'gemini']);
+  assert.equal(isKnownAgent('Codex '), true, '注册表自己会规范化：大小写与首尾空白不算非法身份，由核心规范化后与路由比对');
+  // 身份与路由不一致：阻断（退出码 6），什么都没执行
+  const mismatch = t.run(['--task', 'debug'], {}, ['--primary', 'gemini']);
+  assert.deepEqual([mismatch.status, /阻断（not_primary_agent）：.*调用入口固定的主 Agent（Gemini）与分工路由配置里的（Codex）不一致/.test(mismatch.stderr), fs.existsSync(t.logFile)], [EXIT.BLOCKED, true, false], mismatch.stderr);
+  // 四端主 Agent：路由分别选谁，调用方就得带谁的身份（目标都是 ZCode；ZCode 当主 Agent 时是「自己做」）
+  for (const [primary, expectOk] of [['antigravity', true], ['codex', true], ['gemini', true], ['zcode', false]]) {
+    const f = setup({ plan: { primaryAgent: primary, effective: { debug: { agent: 'zcode', model: 'glm-5.4', effort: 'high', customized: false } } } });
+    const res = f.run(['--task', 'debug'], {}, ['--primary', primary]);
+    assert.equal(res.status, expectOk ? EXIT.OK : EXIT.BLOCKED, `${primary} → ${res.stderr}`);
+    const sent = methods(f).includes('session/send');
+    assert.equal(sent, expectOk, primary === 'zcode' ? '主 Agent 就是 ZCode：不创建派发' : `${primary} 作为主 Agent 派给 ZCode`);
+    if (expectOk) assert.equal(f.requests().find((row) => row.started).dispatched, primary, '防循环标记按路由里的主 Agent');
+    else assert.match(res.stderr, /分工路由里当前主 Agent 就是 ZCode/);
+  }
 });
 
 test('缺省模式的硬规则：build / edit / guarded 模式、续跑、任务说明放命令行、未知可见性 → 都是参数错误（退出码 2），不起进程', { skip: !DatabaseSync }, () => {
@@ -269,11 +303,12 @@ test('缺省模式的硬规则：build / edit / guarded 模式、续跑、任务
     assert.equal(res.status, EXIT.USAGE, `${args.join(' ')} → ${res.stderr}`);
     assert.match(res.stderr, pattern);
   }
-  const positional = spawnSync(process.execPath, [HELPER, 'exec', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '任务说明放在参数里'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
+  const positional = spawnSync(process.execPath, [HELPER, 'exec', '--primary', 'codex', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '任务说明放在参数里'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
   assert.equal(positional.status, EXIT.USAGE);
   assert.match(positional.stderr, /任务说明不能放在命令行参数里/);
-  const resume = spawnSync(process.execPath, [HELPER, 'resume', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--prompt-file', t.promptFile, '--session', 'sess_old_1'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
+  const resume = spawnSync(process.execPath, [HELPER, 'resume', '--primary', 'codex', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--prompt-file', t.promptFile, '--session', 'sess_old_1'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
   assert.equal(resume.status, EXIT.USAGE);
+  assert.match(resume.stderr, /续跑已有会话只在显式/);
   const empty = setup();
   fs.writeFileSync(empty.promptFile, '   ');
   assert.equal(empty.run(['--task', 'debug']).status, EXIT.USAGE, '任务说明为空');
@@ -300,14 +335,21 @@ test('看板可见模式（显式）：没有要指定的模型（任务不是�
 
 test('看板可见模式（显式）：不查桌面索引也能发；resume --session 走 session/resume，缺 --session 是参数错误；位置参数的任务说明只在这里允许', { skip: !DatabaseSync }, () => {
   const t = setup({ listed: [] });
-  const ok = spawnSync(process.execPath, [HELPER, 'resume', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--prompt-file', t.promptFile, '--session', 'sess_old_1', '--visibility', 'board-visible', '--mode', 'build', '--task', 'debug'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
+  // 续跑的会话回报 plan：只读任务可以发；回报 build（或别的模式）时只读任务不发（退出码 4，看板可见模式下沿用「没发出」的旧码）
+  const ok = spawnSync(process.execPath, [HELPER, 'resume', '--primary', 'codex', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--prompt-file', t.promptFile, '--session', 'sess_old_1', '--visibility', 'board-visible', '--task', 'debug'], { encoding: 'utf8', env: { ...t.baseEnv, FAKE_RESUME_MODE: 'plan' }, timeout: 20_000 });
   assert.equal(ok.status, EXIT.OK, ok.stderr);
   assert.equal(t.requests().find((row) => row.method === 'session/resume').params.sessionId, 'sess_old_1');
   assert.match(ok.stderr, /未在 ZCode 客户端的任务列表里确认/);
-  const bad = spawnSync(process.execPath, [HELPER, 'resume', '--zcode', t.zcode, '--model', 'glm-5.4', '--visibility', 'board-visible', '任务'], { encoding: 'utf8', env: { ...CLEAN_ENV, ZCODE_DISPATCH_MODEL: '' }, timeout: 20_000 });
+  const stale = setup({ listed: [] });
+  const notPlan = spawnSync(process.execPath, [HELPER, 'resume', '--primary', 'codex', '--zcode', stale.zcode, '--cwd', stale.dir, '--home', stale.home, '--plan-file', stale.planFile, '--prompt-file', stale.promptFile, '--session', 'sess_old_1', '--visibility', 'board-visible', '--task', 'debug'], { encoding: 'utf8', env: stale.baseEnv, timeout: 20_000 });
+  assert.deepEqual([notPlan.status, /只读任务要求会话明确是 plan 模式，但续跑的会话的模式是 build：只读任务不能在 build 模式下发出/.test(notPlan.stderr), methods(stale).includes('session/send')], [EXIT.PROTOCOL_UNAVAILABLE, true, false], notPlan.stderr);
+  const writable = setup({ listed: [] });
+  const yolo = spawnSync(process.execPath, [HELPER, 'resume', '--primary', 'codex', '--zcode', writable.zcode, '--cwd', writable.dir, '--home', writable.home, '--plan-file', writable.planFile, '--prompt-file', writable.promptFile, '--session', 'sess_old_1', '--visibility', 'board-visible', '--task', 'debug', '--mode', 'yolo'], { encoding: 'utf8', env: { ...writable.baseEnv, FAKE_RESUME_MODE: 'yolo' }, timeout: 20_000 });
+  assert.equal(yolo.status, EXIT.OK, yolo.stderr);
+  const bad = spawnSync(process.execPath, [HELPER, 'resume', '--primary', 'codex', '--zcode', t.zcode, '--model', 'glm-5.4', '--visibility', 'board-visible', '任务'], { encoding: 'utf8', env: { ...CLEAN_ENV, ZCODE_DISPATCH_MODEL: '' }, timeout: 20_000 });
   assert.equal(bad.status, EXIT.USAGE);
   assert.match(bad.stderr, /resume 需要 --session ID/);
-  const positional = spawnSync(process.execPath, [HELPER, 'exec', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--visibility', 'board-visible', '--model', 'glm-5.4', '位置参数的任务说明'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
+  const positional = spawnSync(process.execPath, [HELPER, 'exec', '--primary', 'codex', '--zcode', t.zcode, '--cwd', t.dir, '--home', t.home, '--plan-file', t.planFile, '--visibility', 'board-visible', '--model', 'glm-5.4', '位置参数的任务说明'], { encoding: 'utf8', env: t.baseEnv, timeout: 20_000 });
   assert.equal(positional.status, EXIT.OK, positional.stderr);
   assert.equal(t.requests().filter((row) => row.method === 'session/send').at(-1).params.content, '位置参数的任务说明');
   const explicit = setup({ listed: [{}] });
@@ -322,7 +364,7 @@ test('入口文件不存在是参数错误；单独拷走的副本 --help 能用
   const dir = tempDir('agent-board-zpd-lone-');
   fs.mkdirSync(path.join(dir, 'scripts'));
   fs.copyFileSync(HELPER, path.join(dir, 'scripts', 'zcode-dispatch.mjs'));
-  const lone = spawnSync(process.execPath, [path.join(dir, 'scripts', 'zcode-dispatch.mjs'), 'exec', '--zcode', missing.zcode, '--cwd', dir, '--prompt-file', missing.promptFile, '--visibility', 'board-visible', '--model', 'glm-5.4'], { encoding: 'utf8', env: { ...CLEAN_ENV, ZCODE_DISPATCH_MODEL: '' }, timeout: 20_000 });
+  const lone = spawnSync(process.execPath, [path.join(dir, 'scripts', 'zcode-dispatch.mjs'), 'exec', '--primary', 'codex', '--zcode', missing.zcode, '--cwd', dir, '--prompt-file', missing.promptFile, '--visibility', 'board-visible', '--model', 'glm-5.4'], { encoding: 'utf8', env: { ...CLEAN_ENV, ZCODE_DISPATCH_MODEL: '' }, timeout: 20_000 });
   assert.equal(lone.status, EXIT.USAGE, lone.stderr);
   assert.match(lone.stderr, /技能包必须整包安装/);
 });
@@ -335,6 +377,7 @@ test('派发助手经软链接路径运行时也要真正执行（macOS 的 /tmp
   const viaLink = spawnSync(process.execPath, [path.join(dir, 'link', 'scripts', 'zcode-dispatch.mjs'), '--help'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(viaLink.status, EXIT.OK, viaLink.stderr);
   assert.match(viaLink.stdout, /缺省 client-required：发任务之前先在 ZCode 桌面端自己的任务索引里确认会话已收录/);
+  assert.match(viaLink.stdout, /--primary <codex\|zcode\|gemini\|antigravity>/, '用法里写明 --primary 必填');
   const viaReal = spawnSync(process.execPath, [path.join(dir, 'real', 'scripts', 'zcode-dispatch.mjs'), '--help'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(viaReal.status, EXIT.OK, viaReal.stderr);
 });

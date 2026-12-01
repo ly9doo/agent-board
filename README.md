@@ -157,7 +157,9 @@ node server.mjs
 - 只改这一个会话的模型（`persistAsWorkspaceLastUsed: false`），不动你在 ZCode 里上次用的模型。
 - 这走的是 ZCode 内部协议，没有公开文档，ZCode 升级后可能变；变了的后果是每次都退回无头方式并在标准错误里说明，派发本身不会断。
 
-**防循环派发**：派发只在「主 Agent → 执行者」这一层生效。派发脚本启动被派发的会话时设置环境变量 `AGENT_BOARD_DISPATCHED`（值是分工路由里记的主 Agent）与 `AGENT_BOARD_DISPATCH_DEPTH`，并在任务说明前加一段「你是被派发的执行者，只完成本任务，不要再派发」的前言；环境里已经有 `AGENT_BOARD_DISPATCHED` 的会话再调用任何派发脚本都会被直接拒绝（只读的 `list-*` 除外）。技能说明与共享记忆规则里也写明「只有主 Agent 发起派发」。 PowerShell 版派发脚本（仅 Windows 安装）同样有这道拦截与环境标记；前言在 Windows 上对单行的任务说明用空格接上、多行的空一行。PowerShell 版已在 Windows 上用假的 `codex` / `node` 桩验证通过（Windows 10、Windows PowerShell 5.1）；真实的派发仍没有在 Windows 上跑过。
+**防循环派发**：派发只在「主 Agent → 执行者」这一层生效。派发脚本启动被派发的会话时设置环境变量 `AGENT_BOARD_DISPATCHED`（值是调用方经 `--primary` 声明、并已与分工路由核对过的入口身份）与 `AGENT_BOARD_DISPATCH_DEPTH`，并在任务说明前加一段「你是被派发的执行者，只完成本任务，不要再派发」的前言；环境里已经有 `AGENT_BOARD_DISPATCHED` 的会话再调用任何派发脚本都会被直接拒绝（只读的 `list-*` 除外）。技能说明与共享记忆规则里也写明「只有主 Agent 发起派发」。 PowerShell 版派发脚本（仅 Windows 安装）同样有这道拦截与环境标记；前言在 Windows 上对单行的任务说明用空格接上、多行的空一行。PowerShell 版已在 Windows 上用假的 `codex` / `node` 桩验证通过（Windows 10、Windows PowerShell 5.1）；真实的派发仍没有在 Windows 上跑过。
+
+**入口身份 `--primary`（必填）**：派发脚本（Codex / ZCode 两个技能包，bash 与 PowerShell 版一样）都必须带 `--primary <codex|zcode|gemini|antigravity>`，按**调用方当前所在的客户端**固定填写——从 Codex 里调用填 `codex`，从 ZCode 里填 `zcode`，从 Gemini 里填 `gemini`，从 Antigravity 里填 `antigravity`；技能说明里的示例也是这么写的。脚本把它原样透传给统一入口（`native-dispatch-cli.mjs dispatch --primary …`）或派发助手（`zcode-dispatch.mjs … --primary …`），由入口与分工路由里的 `primaryAgent` 核对，一致才发出。身份**不从路由文件里读、不由任务说明自报、也不从 Agent Board MCP 的工具参数里接收**——同一个技能包可以由不同的主 Agent 读取，只有调用方自己知道自己在哪一端；Agent Board 的 MCP 服务（`agent-board-mcp.mjs`）同理，注册命令里固定带 `--primary <身份>`，缺失或不合法时服务不起。缺失或不合法 → 参数错误（退出码 2），什么都不启动（ZCode 版在这之前也不建入口软链接、不写 `~/.zcode`）；与路由里的主 Agent 不一致 → 阻断（退出码 6），任务不发出。显式 `--board-visible` 的旧无头方式不经过入口，脚本自己核对：路由文件读不到或没选主 Agent 时同样阻断（退出码 6），不再静默回落。这是本机的编排约定，不是操作系统级鉴权：它约束的是本机路由与「只派一层」，不是对调用方的系统级认证。
 
 切换执行 Agent 时，模型下拉会自动预选该端在这一任务下的推荐模型（服务端按「实现取最快、查问题取推理最强、评审取用得最多」计算），可继续改选。旧版按 Agent 勾选的「派发偏好」（`dispatchModels`）仍被读取：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的），并继续镜像到各派发技能包的 `scripts/dispatch-models.json`。
 

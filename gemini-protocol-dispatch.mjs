@@ -18,7 +18,8 @@
  * 切换被拒、切换后没确认，一律阻断。改动类工具的权限请求一律拒绝（双保险）。
  *
  * 终止结果只认 ACP 规定的 stopReason（end_turn / max_tokens / refusal / cancelled）：缺的、别的一律按「任务已发出但拿不到明确的
- * 终止结果」失败处理，不算完成。取消 / 超时先发 session/cancel，再等 Gemini 明确确认这一轮停下（带终止原因的应答，或进程退出）——
+ * 终止结果」失败处理，不算完成。取消 / 超时先发 session/cancel，再等 Gemini 明确确认这一轮停下（只有带终止原因的应答才算确认；
+ * 协议子进程退出不证明后端任务停止了）——
  * 确认了才说「已停止」，没确认就如实说「可能还在跑」。进程收尾有界：关 stdin → SIGTERM → SIGKILL，仍不退就在结果里说明。
  * 被派发的会话的环境里带上 AGENT_BOARD_DISPATCHED / AGENT_BOARD_DISPATCH_DEPTH（深度 +1），统一核心据此拒绝再派发。
  *
@@ -356,23 +357,25 @@ export function createGeminiAdapter({
         clearTimeout(turnTimer);
       }
       if (outcome.type === 'timeout' || outcome.type === 'abort') {
-        // 先发 session/cancel，再等 Gemini 明确确认这一轮停下——只有带终止原因的应答、或进程退出才算确认；别的都如实说「可能还在跑」
+        // 先发 session/cancel，再等 Gemini 明确确认这一轮停下——只有带终止原因的应答才算确认；协议子进程退出不证明后端任务停止了，
+        // 与「没等到确认」一样如实说「可能还在跑」
         client.notify('session/cancel', { sessionId });
         const settled = await within(Promise.race([promptReply, watched.exitSeen.then(() => ({ type: 'exit' }))]), cancelConfirmMs);
-        const stopped = settled?.type === 'exit'
-          ? `ACP 进程已退出（${exitText()}），这一轮不可能还在跑`
-          : settled?.type === 'result' && terminalStop(settled.result)
-            ? `确认这一轮已停止（结束原因 ${terminalStop(settled.result)}）`
-            : null;
-        const what = stopped ? `已发出取消请求，${stopped}` : `已发出取消请求，但 Gemini 在 ${humanMs(cancelConfirmMs)}内没有明确确认这一轮停下，它可能还在跑`;
+        const stopped = settled?.type === 'result' && terminalStop(settled.result) ? `确认这一轮已停止（结束原因 ${terminalStop(settled.result)}）` : null;
+        const what = stopped ? `已发出取消请求，${stopped}`
+          : settled?.type === 'exit'
+            ? `已发出取消请求，但 ACP 进程随即退出了（${exitText()}）：进程退出不证明这一轮已经停止，它可能还在跑`
+            : `已发出取消请求，但 Gemini 在 ${humanMs(cancelConfirmMs)}内没有明确确认这一轮停下，它可能还在跑`;
         return stop('failed', outcome.type === 'timeout' ? 'timeout' : 'cancelled', {
           detail: outcome.type === 'timeout' ? `等待这一轮结束超过了 ${humanMs(turnTimeoutMs)}：${what}` : what,
           nextStep: `打开 Gemini 客户端查看会话 ${sessionId} 是否还在跑，需要的话在里面续跑或手动停止`,
         });
       }
-      if (outcome.type === 'exit') return stop('failed', 'dispatch_failed', { detail: `Gemini 的 ACP 进程在任务完成前退出了（${exitText()}）` });
+      const exitDetail = () => `Gemini 的 ACP 进程在任务完成前退出了（${exitText()}）：进程退出不证明这一轮已经停止，任务可能还在跑，请到 Gemini 客户端核对`;
+      const exitStep = `打开 Gemini 客户端查看会话 ${sessionId} 是否还在跑，需要的话在里面手动停止`;
+      if (outcome.type === 'exit') return stop('failed', 'dispatch_failed', { detail: exitDetail(), nextStep: exitStep });
       if (outcome.type === 'error') {
-        if (outcome.error?.transport === 'exit') return stop('failed', 'dispatch_failed', { detail: `Gemini 的 ACP 进程在任务完成前退出了（${exitText()}）` });
+        if (outcome.error?.transport === 'exit') return stop('failed', 'dispatch_failed', { detail: exitDetail(), nextStep: exitStep });
         const category = classifyError(outcome.error);
         return stop('failed', category === 'auth_unavailable' || category === 'timeout' ? category : 'dispatch_failed', { detail: protocolDetail(outcome.error, '这一轮') });
       }

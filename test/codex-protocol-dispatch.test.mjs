@@ -41,7 +41,7 @@ const TURN = 'turn-0001';
 const SECRET = 'PROMPT-SECRET-BODY-7f3a';
 const TOOL_SECRET = 'TOOL-OUTPUT-SECRET-2b91';
 const HELP = 'Usage: codex app-server [OPTIONS] [COMMAND]\n\nRun the app server over stdio (JSON-RPC)';
-const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: null, planPath: null, problem: null };
+const TRUST = { primaryAgent: 'antigravity', dispatchedBy: null, dispatchDepth: 0, dispatched: false, entryAgent: 'antigravity', planPath: null, problem: null };
 /** 测试里把所有等待都压短：收尾 / 强杀 / 中断确认 / 轮询都是几十毫秒。 */
 const FAST = { closeTimeoutMs: 20, termTimeoutMs: 20, killTimeoutMs: 20, interruptConfirmMs: 40, callTimeoutMs: 2_000, turnTimeoutMs: 400 };
 const ITEMS = Object.freeze([
@@ -166,9 +166,10 @@ function fakeSpawn(routes) {
   return impl;
 }
 
-/** 假 HOME 里的 Codex 桌面索引（结构与只读核实的一致）：rows 给什么就收录什么。 */
-function makeIndex(rows, { dropColumn = null } = {}) {
+/** 假 HOME 里的 Codex 桌面索引（结构与只读核实的一致）：rows 给什么就收录什么；state 给状态库里同一 ID 的行（默认未归档、无父线程）。 */
+function makeIndex(rows, { dropColumn = null, state = [{}], dropStateColumn = null } = {}) {
   if (!DatabaseSync) return;
+  makeState(state, { dropColumn: dropStateColumn });
   fs.mkdirSync(path.dirname(INDEX_FILE), { recursive: true });
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(INDEX_FILE + suffix, { force: true });
   const base = { host_id: 'local', thread_id: THREAD, display_title: 'TITLE-SECRET', source_created_at: 1, source_updated_at: 1, cwd: WS, source_kind: 'vscode', source_detail: null, model_provider: null, git_branch: null, observation_sequence: 1, missing_candidate: 0, thread_source: 'user', source_recency_at: 1, pending_observed_title: 0, project_id: null, conversation_origin: null, trial_conversation_type: null, chatgpt_async_status: null };
@@ -181,7 +182,24 @@ function makeIndex(rows, { dropColumn = null } = {}) {
   for (const row of rows) insert.run(...columns.map((name) => ({ ...base, ...row })[name] ?? null));
   db.close();
 }
-const removeIndex = () => { for (const suffix of ['', '-wal', '-shm']) fs.rmSync(INDEX_FILE + suffix, { force: true }); };
+/** 假 HOME 里的 Codex 线程状态库（~/.codex/state_5.sqlite 的 threads，结构按只读 PRAGMA 核实的）：默认给 THREAD 一行未归档、无父线程的记录。 */
+const STATE_FILE = path.join(HOME, '.codex', 'state_5.sqlite');
+function makeState(rows, { dropColumn = null } = {}) {
+  if (!DatabaseSync) return;
+  fs.mkdirSync(path.dirname(STATE_FILE), { recursive: true });
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(STATE_FILE + suffix, { force: true });
+  const base = { id: THREAD, cwd: WS, source: 'vscode', archived: 0, thread_source: 'user', history_mode: 'legacy', attached_thread_parent_id: null, title: 'TITLE-SECRET' };
+  const columns = Object.keys(base).filter((name) => name !== dropColumn);
+  const types = { id: 'TEXT PRIMARY KEY', cwd: 'TEXT NOT NULL', source: 'TEXT NOT NULL', archived: 'INTEGER NOT NULL DEFAULT 0', thread_source: 'TEXT', history_mode: "TEXT NOT NULL DEFAULT 'legacy'", attached_thread_parent_id: 'TEXT', title: "TEXT NOT NULL DEFAULT ''" };
+  const db = new DatabaseSync(STATE_FILE);
+  db.exec(`CREATE TABLE threads (${columns.map((name) => `${name} ${types[name]}`).join(', ')})`);
+  const insert = db.prepare(`INSERT INTO threads (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
+  for (const row of rows) insert.run(...columns.map((name) => ({ ...base, ...row })[name] ?? null));
+  db.close();
+}
+const removeIndex = () => {
+  for (const file of [INDEX_FILE, STATE_FILE]) for (const suffix of ['', '-wal', '-shm']) fs.rmSync(file + suffix, { force: true });
+};
 const listed = (overrides) => [{ ...overrides }];
 
 const build = (routes, extra = {}) => createCodexAdapter({
@@ -332,6 +350,64 @@ test('client-required：索引里没有这一条（或被桌面端的规则排�
     assert.equal(throughCore.status, 'blocked');
     assert.ok(!server2.methods.includes('turn/start'));
   }
+});
+
+test('client-required：目录表收录了但按桌面端规则不进列表（后台建议 / 自动修复来源、状态库里已归档或是子线程）→ 发送前阻断，turn/start 一次都不发', { skip: !DatabaseSync }, async () => {
+  const cases = [
+    ['目录表 thread_source 是 ambient_suggestions', listed({ thread_source: 'ambient_suggestions' }), [{}], /后台建议|来源/],
+    ['目录表 thread_source 是 pull_request_fix_automation', listed({ thread_source: 'pull_request_fix_automation' }), [{}], /后台建议|来源/],
+    ['状态库里已归档', listed(), [{ archived: 1 }], /已归档/],
+    ['状态库里是子线程', listed(), [{ attached_thread_parent_id: '22222222-2222-4222-8222-222222222222' }], /子线程/],
+    ['状态库里来源是后台建议', listed(), [{ thread_source: 'ambient_suggestions' }], /后台建议|来源/],
+  ];
+  for (const [name, rows, state, detail] of cases) {
+    makeIndex(rows, { state });
+    const server = appServer();
+    const result = await build({ server: () => server }).dispatch(request());
+    assert.equal(result.status, 'blocked', `${name}：${text(result)}`);
+    assert.equal(result.errorCode, 'conversation_not_persisted', name);
+    assert.equal(result.nativeSessionId, THREAD, name);
+    assert.equal(result.taskSent, false, name);
+    assert.match(result.errorMessage, detail, name);
+    assert.ok(!server.methods.includes('turn/start'), `${name}：${server.methods.join(',')}`);
+    assert.ok(!text(result).includes('TITLE-SECRET'), name);
+  }
+});
+
+test('client-required：目录表收录了但状态库查不了（库不存在 / 没有这一行 / 结构不支持）→ 不能下结论：发送前阻断 client_visibility_unconfirmed，不发 turn/start', { skip: !DatabaseSync }, async () => {
+  // 状态库文件不存在：能力探测就看出来，连进程都不起
+  makeIndex(listed());
+  for (const suffix of ['', '-wal', '-shm']) fs.rmSync(STATE_FILE + suffix, { force: true });
+  let server = appServer();
+  let spawn = fakeSpawn({ server: () => server });
+  let adapter = createCodexAdapter({ codex: CODEX, spawnImpl: spawn, env: {}, platform: 'darwin', log: () => {}, desktopIndex: createCodexDesktopIndex({ home: HOME }), ...FAST });
+  let result = await adapter.dispatch(request());
+  assert.equal(result.errorCode, 'client_visibility_unconfirmed', text(result));
+  assert.equal(result.status, 'blocked');
+  assert.equal(result.taskSent, false);
+  assert.match(result.errorMessage, /线程状态库不存在/);
+  assert.deepEqual(spawn.calls, [], '状态库不在就不起任何进程');
+  const throughCore = await dispatchWithAdapter(request(), { codex: adapter }, { trust: TRUST });
+  assert.equal(throughCore.errorCode, 'client_visibility_unconfirmed');
+  assert.equal(throughCore.errorStage, '能力探测');
+  // 状态库结构不支持（缺父线程列）：同样在能力探测就看出来，连进程都不起
+  makeIndex(listed(), { dropStateColumn: 'attached_thread_parent_id' });
+  spawn = fakeSpawn({ server: () => appServer() });
+  result = await createCodexAdapter({ codex: CODEX, spawnImpl: spawn, env: {}, platform: 'darwin', log: () => {}, desktopIndex: createCodexDesktopIndex({ home: HOME }), ...FAST }).dispatch(request());
+  assert.equal(result.errorCode, 'client_visibility_unconfirmed', text(result));
+  assert.match(result.errorMessage, /结构与核实过的版本不一致/);
+  assert.deepEqual(spawn.calls, []);
+  // 状态库里没有这一行：线程建好了、目录表也收录了，仍不能下结论 → 发送前阻断（待客户端确认），不自动重发
+  makeIndex(listed(), { state: [] });
+  server = appServer();
+  result = await build({ server: () => server }).dispatch(request());
+  assert.equal(result.errorCode, 'client_visibility_unconfirmed', text(result));
+  assert.equal(result.nativeSessionId, THREAD);
+  assert.equal(result.pendingClientConfirmation, true);
+  assert.equal(result.taskSent, false);
+  assert.match(result.errorMessage, /没有这个会话的记录/);
+  assert.ok(!server.methods.includes('turn/start'));
+  assert.equal(resendSafe(result), false);
 });
 
 test('client-required：索引查不了（结构不对 / 库坏了）→ 起进程之前就阻断、不建线程；线程建好后才发现查不了 → 发送前阻断 client_visibility_unconfirmed（待客户端确认），不发 turn/start', { skip: !DatabaseSync }, async () => {
@@ -564,18 +640,36 @@ test('这一轮的终态：failed（按错误类别归类）/ interrupted / erro
   assert.match(result.errorMessage, /拿不到这一轮的 ID/);
 });
 
-test('turn/start 被明确的错误应答拒绝 → 任务没有执行（taskSent=false，可重发）；等待超时 / 传输断开 / 进程退出 → 按可能已发出，不可重发', { skip: !DatabaseSync }, async () => {
+test('turn/start 之后的错误应答：只有 -32601「方法不存在」且没见到一轮开始才算没执行；-32602 / 内部错误 / 未知码都按可能已发出，不可重发', { skip: !DatabaseSync }, async () => {
   makeIndex(listed());
-  const refused = appServer({ turnError: { code: -32602, message: `bad request ${SECRET}` }, startNotification: false, itemNotifications: false });
-  let result = await build({ server: () => refused }).dispatch(request());
+  // 普通参数错误：服务端可能在返回错误前已经执行了部分操作——不能改回「没发」
+  for (const code of [-32602, -32603, -32000, 7]) {
+    const refused = appServer({ turnError: { code, message: `bad request ${SECRET}` }, startNotification: false, itemNotifications: false });
+    const result = await build({ server: () => refused }).dispatch(request());
+    assert.equal(result.status, 'failed', `${code}: ${text(result)}`);
+    assert.equal(result.errorCode, 'dispatch_failed');
+    assert.equal(result.errorStage, '等待结果');
+    assert.equal(result.taskSent, true, `${code}: 错误应答不证明任务没有执行`);
+    assert.equal(result.dispatched, true);
+    assert.equal(resendSafe(result), false, `${code}: 不可安全重发`);
+    assert.match(result.errorMessage, /turn\/start 返回了错误应答（错误码 /);
+    assert.match(result.errorMessage, /没有见到这一轮开始的任何通知/);
+    assert.match(result.errorMessage, /说不清任务有没有发出/);
+    assert.ok(!text(result).includes(SECRET));
+    assert.ok(!text(result).includes('bad request'));
+  }
+  // 唯一的例外：JSON-RPC 规定的「方法不存在」（协议文档保证方法没被调用），而且没见到任何一轮开始
+  const notFound = appServer({ turnError: { code: METHOD_NOT_FOUND, message: 'no such method' }, startNotification: false, itemNotifications: false });
+  let result = await build({ server: () => notFound }).dispatch(request());
   assert.equal(result.status, 'blocked', text(result));
-  assert.equal(result.errorCode, 'dispatch_failed');
-  assert.equal(result.errorStage, '等待结果');
+  assert.equal(result.errorCode, 'protocol_unsupported');
   assert.equal(result.taskSent, false);
-  assert.equal(result.dispatched, false);
   assert.equal(resendSafe(result), true);
-  assert.match(result.errorMessage, /Codex 拒绝了这一轮/);
-  assert.ok(!text(result).includes(SECRET));
+  assert.match(result.errorMessage, /没有 turn\/start 这个方法（-32601），任务没有执行/);
+  // 就算是 -32601，但已经见到这一轮开始（turn/started）：同样按可能已发出
+  const notFoundAfterStart = appServer({ turnError: { code: METHOD_NOT_FOUND, message: 'no such method' }, itemNotifications: false });
+  result = await build({ server: () => notFoundAfterStart }).dispatch(request());
+  assert.deepEqual([result.status, result.taskSent, resendSafe(result)], ['failed', true, false], text(result));
 
   const hanging = appServer({ hangTurn: true, startNotification: false, itemNotifications: false });
   result = await build({ server: () => hanging }).dispatch(request());
@@ -586,12 +680,16 @@ test('turn/start 被明确的错误应答拒绝 → 任务没有执行（taskSen
   assert.ok(!hanging.received.some((msg) => msg.method === 'turn/interrupt'), '拿不到这一轮的 ID 就不发中断；有 ID（turn/started）才发');
   assert.match(result.errorMessage, /拿不到这一轮的 ID/);
 
+  // 协议子进程退出不证明后端任务停止了：如实说可能还在跑，指向客户端核对，taskSent 保持 true
   const exited = appServer({ exitOnTurn: true, startNotification: false, itemNotifications: false });
   result = await build({ server: () => exited }).dispatch(request());
   assert.equal(result.status, 'failed');
   assert.equal(result.errorCode, 'dispatch_failed');
   assert.equal(result.taskSent, true);
-  assert.match(result.errorMessage, /退出/);
+  assert.equal(resendSafe(result), false);
+  assert.match(result.errorMessage, /进程在任务完成前退出了/);
+  assert.match(result.errorMessage, /进程退出不证明这一轮已经停止，任务可能还在跑/);
+  assert.doesNotMatch(text(result), /不可能还在跑/);
 
   // 已经见到这一轮开始了（turn/started），随后等待应答超时：按可能已发出
   const startedThenHang = appServer({ hangTurn: true, itemNotifications: false });
@@ -620,9 +718,13 @@ test('超时 / 取消：先发 turn/interrupt，再只认明确的终态——�
   assert.match(result.errorMessage, /可能还在跑/);
   assert.ok(!text(result).includes('nope'));
 
+  // 中断之后进程退出：不算确认停止，只能说「进程退出不证明停止，可能还在跑」
   const exitsOnInterrupt = appServer({ turnStatus: 'inProgress', turnGate: new Promise(() => {}), exitOnInterrupt: true, itemNotifications: false });
   result = await build({ server: () => exitsOnInterrupt }).dispatch(request());
-  assert.match(result.errorMessage, /app-server 进程已退出/);
+  assert.match(result.errorMessage, /app-server 进程随即退出了/);
+  assert.match(result.errorMessage, /进程退出不证明这一轮已经停止，它可能还在跑/);
+  assert.doesNotMatch(result.errorMessage, /不可能还在跑/);
+  assert.equal(result.taskSent, true);
 
   // 调用方取消：发送之前中止 → 没发；发送之后中止 → 中断 + 确认
   const controller = new AbortController();
