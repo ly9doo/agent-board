@@ -978,7 +978,8 @@ test('skills-installer: ZCode 派发技能包带上派发助手 zcode-dispatch.m
 // 假 node：被调用去运行派发助手时按 FAKE_HELPER_CODE 退出并回显参数；其它调用（无头 --prompt）照旧回显
 const helperAwareStub = '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
 
-test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: !hasCommand('bash') }, () => {
+// 验证的是 macOS 上 .sh 脚本的路径行为，期望值按 POSIX 路径写死：Windows 的 Git Bash 下路径分隔符对不上，无法在这里验证
+test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: process.platform === 'win32' ? '验证 macOS bash 脚本的路径行为，Windows 上无法验证' : !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const installer = createSkillsInstaller({ home, primaryAgent: () => 'codex' });

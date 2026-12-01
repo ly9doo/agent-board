@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -52,7 +52,9 @@ cp.spawn = (command, args) => {
 };
 syncBuiltinESMExports();
 `);
-  const child = spawn(process.execPath, ['--import', preload, path.join(root, 'update-runner.mjs'), '--archive', archive, '--target', target, '--platform', platform, '--pid', '2147483000'], {
+  // --import 只接受 URL 或包名：Windows 上的绝对路径（C:\…）必须写成 file:// URL，否则加载预加载桩时直接报
+  // ERR_UNSUPPORTED_ESM_URL_SCHEME，根本跑不到更新器本身
+  const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(root, 'update-runner.mjs'), '--archive', archive, '--target', target, '--platform', platform, '--pid', '2147483000'], {
     cwd: dir, env: { ...process.env, HOME: dir, TMPDIR: dir }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -99,7 +101,7 @@ globalThis.fetch = async (url) => String(url).endsWith('/releases/latest')
   await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
   const port = listener.address().port;
   await new Promise((resolve) => listener.close(resolve));
-  const child = spawn(process.execPath, ['--import', preload, path.join(board, 'server.mjs')], {
+  const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(board, 'server.mjs')], {
     cwd: board, env: { ...process.env, HOME: dir, TMPDIR: dir, AGENT_BOARD_PORT: String(port), AGENT_BOARD_TICK_MS: '60000', AGENT_BOARD_GITHUB_TOKEN: 'isolated-test-placeholder' },
     stdio: 'ignore',
   });
