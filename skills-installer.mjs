@@ -1024,6 +1024,7 @@ if [[ -z "$ZCODE_APP" || ! -f "$ZCODE_APP/Contents/Resources/glm/zcode.cjs" ]]; 
 fi
 ZCODE_CJS="$ZCODE_APP/Contents/Resources/glm/zcode.cjs"
 ZCODE_PROVIDER_DIR="$ZCODE_APP/Contents/Resources/config/provider"
+ZCODE_BUILTIN_PROVIDER_CONFIG="$ZCODE_PROVIDER_DIR/zcode-builtin.json"
 ZCODE_ENTRY="$HOME/.zcode/cli/zcode-entry.cjs"
 
 if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
@@ -1033,6 +1034,11 @@ fi
 if [[ -z "$ZCODE_APP" || ! -f "$ZCODE_CJS" ]]; then
   echo "Error: ZCode desktop app not found (looked in /Applications and ~/Applications); set AGENT_BOARD_ZCODE_APP to override" >&2
   exit 1
+fi
+
+# macOS 的应用包模板位于 Resources/config/provider；两个派发入口都需要显式路径。
+if [[ -z "\${ZCODE_BUILTIN_PROVIDER_CONFIG_FILE:-}" && -f "$ZCODE_BUILTIN_PROVIDER_CONFIG" ]]; then
+  export ZCODE_BUILTIN_PROVIDER_CONFIG_FILE="$ZCODE_BUILTIN_PROVIDER_CONFIG"
 fi
 
 # 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的。

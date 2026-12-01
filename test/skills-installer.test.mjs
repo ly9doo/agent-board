@@ -978,6 +978,42 @@ test('skills-installer: ZCode 派发技能包带上派发助手 zcode-dispatch.m
 // 假 node：被调用去运行派发助手时按 FAKE_HELPER_CODE 退出并回显参数；其它调用（无头 --prompt）照旧回显
 const helperAwareStub = '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
 
+test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: !hasCommand('bash') }, () => {
+  const home = makeTempHome();
+  try {
+    const installer = createSkillsInstaller({ home, primaryAgent: () => 'codex' });
+    installer.install({ items: ['delegate-to-zcode'], memoryDir: path.join(home, '.ai-memory') });
+    const app = path.join(home, 'Fake ZCode.app');
+    const entry = path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs');
+    const provider = path.join(app, 'Contents', 'Resources', 'config', 'provider', 'zcode-builtin.json');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.mkdirSync(path.dirname(provider), { recursive: true });
+    fs.writeFileSync(entry, '// fixture');
+    fs.writeFileSync(provider, '{}');
+    const stub = path.join(home, 'fake-node.sh');
+    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'CONFIG<<%s>>\\n\' "${ZCODE_BUILTIN_PROVIDER_CONFIG_FILE:-}"\n' + helperAwareStub, { mode: 0o755 });
+    for (const base of [path.join(installer.pluginDir(), 'skills'), installer.agentsDir()]) {
+      const script = path.join(base, 'delegate-to-zcode', 'scripts', 'zcode-dispatch.sh');
+      const run = (args, extra = {}) => spawnSync('bash', [script, ...args], {
+        cwd: home, encoding: 'utf8', timeout: 20_000,
+        env: { ...process.env, HOME: home, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_NODE: stub, AGENT_BOARD_DISPATCHED: '', ZCODE_DISPATCH_MODEL: '', ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: '', ...extra },
+      });
+      for (const args of [['exec', 'hello'], ['exec', '--model', 'glm-5.4', 'hello']]) {
+        const result = run(args);
+        assert.equal(result.status, 0, result.stderr);
+        assert.ok(result.stdout.includes(`CONFIG<<${provider}>>`), result.stdout);
+      }
+      const fallback = run(['exec', '--model', 'glm-5.4', 'hello'], { FAKE_HELPER_CODE: '4' });
+      assert.equal(fallback.status, 0, fallback.stderr);
+      assert.equal(fallback.stdout.split(`CONFIG<<${provider}>>`).length - 1, 2, '助手失败回退时两个入口都继承配置');
+      const custom = path.join(home, 'explicit builtin.json');
+      const overridden = run(['exec', 'hello'], { ZCODE_BUILTIN_PROVIDER_CONFIG_FILE: custom });
+      assert.equal(overridden.status, 0, overridden.stderr);
+      assert.ok(overridden.stdout.includes(`CONFIG<<${custom}>>`));
+    }
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test('skills-installer: ZCode 派发脚本带 --task 时调用派发助手按路由指定模型；助手说模型或协议不可用（退出码 3 / 4 / 5）时退回无头方式', { skip: !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
