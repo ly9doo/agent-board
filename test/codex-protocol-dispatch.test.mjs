@@ -166,8 +166,9 @@ function fakeSpawn(routes) {
   return impl;
 }
 
-/** 假 HOME 里的 Codex 桌面索引（结构与只读核实的一致）：rows 给什么就收录什么；state 给状态库里同一 ID 的行（默认未归档、无父线程）。 */
-function makeIndex(rows, { dropColumn = null, state = [{}], dropStateColumn = null } = {}) {
+/** 假 HOME 里的 Codex 桌面索引（结构与只读核实的一致）：rows 给什么就收录什么；state 给状态库里同一 ID 的行（默认未归档、无父线程）；
+ *  hosts 给 hosts 表的行（默认 local / local；目录行写 host_id = local 时，hosts 行说什么决定它算不算本机证据）。 */
+function makeIndex(rows, { dropColumn = null, state = [{}], dropStateColumn = null, hosts = [['local', 'local']] } = {}) {
   if (!DatabaseSync) return;
   makeState(state, { dropColumn: dropStateColumn });
   fs.mkdirSync(path.dirname(INDEX_FILE), { recursive: true });
@@ -177,7 +178,7 @@ function makeIndex(rows, { dropColumn = null, state = [{}], dropStateColumn = nu
   const db = new DatabaseSync(INDEX_FILE);
   db.exec(`CREATE TABLE local_thread_catalog (${columns.map((name) => (name === 'missing_candidate' ? `${name} INTEGER NOT NULL` : `${name} TEXT`)).join(', ')}, PRIMARY KEY (host_id, thread_id))`);
   db.exec('CREATE TABLE local_thread_catalog_hosts (host_id TEXT, host_kind TEXT)');
-  db.prepare('INSERT INTO local_thread_catalog_hosts VALUES (?, ?)').run('local', 'local');
+  for (const [hostId, hostKind] of hosts) db.prepare('INSERT INTO local_thread_catalog_hosts VALUES (?, ?)').run(hostId, hostKind);
   const insert = db.prepare(`INSERT INTO local_thread_catalog (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
   for (const row of rows) insert.run(...columns.map((name) => ({ ...base, ...row })[name] ?? null));
   db.close();
@@ -372,6 +373,37 @@ test('client-required：目录表收录了但按桌面端规则不进列表（�
     assert.ok(!server.methods.includes('turn/start'), `${name}：${server.methods.join(',')}`);
     assert.ok(!text(result).includes('TITLE-SECRET'), name);
   }
+});
+
+test('client-required：目录行 host_id = local 但 hosts 行不说它是本机（remote / 未知值 / 没有对应的行）→ 不算本机列表证据，发送前阻断，turn/start 一次都不发（对照：local / local 确认后才发）', { skip: !DatabaseSync }, async () => {
+  const cases = [
+    ['hosts 行说是远端', [['local', 'remote']]],
+    ['hosts 行的值不认识', [['local', 'ssh']]],
+    ['没有 local 对应的 hosts 行', [['other', 'local']]],
+  ];
+  for (const [name, hosts] of cases) {
+    makeIndex(listed(), { hosts });
+    const server = appServer();
+    const result = await build({ server: () => server }).dispatch(request());
+    assert.equal(result.status, 'blocked', `${name}：${text(result)}`);
+    assert.equal(result.errorCode, 'conversation_not_persisted', name);
+    assert.equal(result.nativeSessionId, THREAD, name);
+    assert.equal(result.taskSent, false, name);
+    assert.match(result.errorMessage, /不属于本机/, name);
+    assert.ok(!server.methods.includes('turn/start'), `${name}：${server.methods.join(',')}`);
+    assert.equal(resendSafe(result), true, name);
+    // 通过核心同样阻断
+    const server2 = appServer();
+    const throughCore = await dispatchWithAdapter(request(), { codex: build({ server: () => server2 }) }, { trust: TRUST });
+    assert.deepEqual([throughCore.status, throughCore.errorCode, throughCore.taskSent], ['blocked', 'conversation_not_persisted', false], `${name}（核心）`);
+    assert.ok(!server2.methods.includes('turn/start'), `${name}（核心）：${server2.methods.join(',')}`);
+  }
+  // 对照：hosts 行也说本机 → 确认后才发
+  makeIndex(listed(), { hosts: [['local', 'local']] });
+  const server = appServer();
+  const result = await build({ server: () => server }).dispatch(request());
+  assert.deepEqual([result.status, result.clientVisibility, result.taskSent], ['completed', 'confirmed', true], text(result));
+  assert.ok(server.methods.includes('turn/start'));
 });
 
 test('client-required：目录表收录了但状态库查不了（库不存在 / 没有这一行 / 结构不支持）→ 不能下结论：发送前阻断 client_visibility_unconfirmed，不发 turn/start', { skip: !DatabaseSync }, async () => {

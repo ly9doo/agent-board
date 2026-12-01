@@ -14,7 +14,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { AGENT_KEYS } from '../agent-registry.mjs';
-import { BOARD_VISIBLE, CLIENT_REQUIRED } from '../native-dispatch.mjs';
+import { BOARD_VISIBLE, CLIENT_REQUIRED, resendSafe } from '../native-dispatch.mjs';
 import { EXIT, PREAMBLE, TARGETS, composePrompt, createDispatchEntry, createRecordStore, exitCodeFor, parseArgs, publicResult, readStdin, run } from '../native-dispatch-cli.mjs';
 import { routedTask } from '../dispatch-trust.mjs';
 import { CLEAN_ENV, setupHome } from './fixtures/dispatch-entry-fixture.mjs';
@@ -570,6 +570,51 @@ test('native-dispatch-cli: 导出的 dispatch() 与 start() 共用去重与生�
   const [selfOnce, selfDup] = [s1.reason === 'self-executed' ? s1 : s2, s1.reason === 'self-executed' ? s2 : s1];
   assert.deepEqual([selfOnce.reason, selfDup.status, selfDup.errorCode, selfDup.dispatched, selfCalls.length], ['self-executed', 'blocked', 'duplicate_dispatch', false, 0]);
   assert.equal(CLEAN_ENV.AGENT_BOARD_DISPATCHED, undefined);
+});
+
+test('native-dispatch-cli: 同一 ID 的拒绝记录不落盘——先到的那次派发的记录（已发送、原生会话 ID、终态、可轮询）原样保留，不被「没发出」盖掉', async () => {
+  const home = setupHome();
+  const calls = [];
+  const input = { targetAgent: 'zcode', taskType: 'debug', prompt: '只读分析', workspace: home.work };
+  const entry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: recordingAdapter(calls) } });
+  const fileOf = (id) => path.join(home.recordsDir, `${id}.json`);
+  // 顺序重复：先完成（已发送、有原生会话 ID），再进来同一 ID
+  const done = await entry.dispatch({ ...input, dispatchId: 'd-keep-1' });
+  assert.equal(done.status, 'completed', JSON.stringify(done));
+  assert.deepEqual([done.taskSent, typeof done.nativeSessionId], [true, 'string']);
+  const before = fs.readFileSync(fileOf('d-keep-1'), 'utf8');
+  const again = await entry.dispatch({ ...input, dispatchId: 'd-keep-1' });
+  assert.deepEqual([again.status, again.errorCode, again.duplicate, again.taskSent, again.dispatched], ['blocked', 'duplicate_dispatch', true, false, false]);
+  assert.deepEqual([again.existing.status, again.existing.taskSent, again.existing.nativeSessionId, again.existing.dispatchId], ['completed', true, done.nativeSessionId, 'd-keep-1'], '拒绝记录里附原记录的只读摘要');
+  assert.doesNotMatch(again.nextStep, /重新发起/, '重复 ID 的说明不能引导重发');
+  assert.equal(fs.readFileSync(fileOf('d-keep-1'), 'utf8'), before, '记录文件一个字节都不变');
+  assert.deepEqual([entry.status('d-keep-1').status, entry.result('d-keep-1').nativeSessionId, resendSafe(entry.status('d-keep-1')), sentCalls(calls).length], ['completed', done.nativeSessionId, false, 1], '已完成的任务不能变成「可以安全重发」');
+  // 没发出过的记录（发送前阻断）同样不被盖：它留着自己的原因码，仍然可以安全重发
+  createRecordStore(home.recordsDir).write({ dispatchId: 'd-keep-2', status: 'blocked', errorCode: 'conversation_not_persisted', taskSent: false, dispatched: false, nativeSessionId: 'sess-unsent', visibility: CLIENT_REQUIRED });
+  const keptUnsent = fs.readFileSync(fileOf('d-keep-2'), 'utf8');
+  const dupUnsent = await entry.dispatch({ ...input, dispatchId: 'd-keep-2' });
+  assert.deepEqual([dupUnsent.errorCode, dupUnsent.existing.errorCode, dupUnsent.existing.nativeSessionId, fs.readFileSync(fileOf('d-keep-2'), 'utf8') === keptUnsent, resendSafe(entry.status('d-keep-2')), sentCalls(calls).length], ['duplicate_dispatch', 'conversation_not_persisted', 'sess-unsent', true, true, 1]);
+  // 并发：先到的那次还在跑（记录是 created），这时进来的同一 ID 不能把磁盘上的记录改成「没发出」
+  let release = null;
+  const slow = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: { capabilities: async () => ({ available: true }), dispatch: (request) => new Promise((resolve) => { release = () => resolve(fakeDone(request)); }) } } });
+  const first = await slow.start({ ...input, dispatchId: 'd-keep-3' });
+  await until(() => typeof release === 'function');
+  const runningRecord = fs.readFileSync(fileOf('d-keep-3'), 'utf8');
+  const during = await slow.dispatch({ ...input, dispatchId: 'd-keep-3' });
+  assert.deepEqual([during.errorCode, during.existing.status, fs.readFileSync(fileOf('d-keep-3'), 'utf8') === runningRecord], ['duplicate_dispatch', 'created', true], '在跑的记录不被改写');
+  release();
+  assert.deepEqual([(await first.promise).status, slow.status('d-keep-3').status, slow.status('d-keep-3').taskSent, await slow.close()], ['completed', 'completed', true, 0]);
+  // 入口已关闭的阻断同样不覆盖已有记录：读配置期间被关闭，而同一 ID 早有记录
+  let open = () => {};
+  const gate = new Promise((resolve) => { open = resolve; });
+  const closingEntry = createDispatchEntry({ home: home.home, env: home.env, entryAgent: 'codex', recordsDir: home.recordsDir, adapters: { zcode: recordingAdapter(calls) }, readFile: async (file) => { await gate; return fs.readFileSync(file, 'utf8'); } });
+  const pending = closingEntry.dispatch({ ...input, dispatchId: 'd-keep-1' });
+  const closing = closingEntry.close({ timeoutMs: 5_000 });
+  await tick(20);
+  open();
+  const [closedRecord, left] = await Promise.all([pending, closing]);
+  assert.deepEqual([closedRecord.errorCode, left, fs.readFileSync(fileOf('d-keep-1'), 'utf8') === before, entry.status('d-keep-1').status], ['entry_closed', 0, true, 'completed']);
+  assert.equal(sentCalls(calls).length, 1);
 });
 
 function writePrompt(home, text) {

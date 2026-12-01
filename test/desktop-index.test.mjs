@@ -4,7 +4,7 @@
  * 反复核对：
  *  1. 只读：查询前后库文件的摘要不变、行数不变（看板不往索引里补行来「制造」可见）；
  *  2. 只读结构列：标题 / 正文 / meta_json 里放的标记文字不会出现在任何输出里；
- *  3. 按桌面端自己的过滤规则判断：本机 host、未标记缺失、来源在列表范围内、不隐藏（chatgpt_hidden / ambient_suggestions /
+ *  3. 按桌面端自己的过滤规则判断：本机 host（目录行 host_id 与 hosts 行的 host_kind 都是 local，缺 hosts 行也不算）、未标记缺失、来源在列表范围内、不隐藏（chatgpt_hidden / ambient_suggestions /
  *     pull_request_fix_automation 闭集）、工作区一致；Codex 还要到 ~/.codex/state_5.sqlite 的 threads 里核对同一 ID 未归档、不是子线程
  *     （ZCode：未归档 / 未删除）；SQL 在库里就按本次 ID + 本机 host + 字面工作区限定，不取任意一行下结论；
  *  4. 库不存在 / 打不开 / 结构不对 / 没有 node:sqlite / ID 不合法、状态库缺行或结构不支持 → unknown，不猜，SQLite 报错原文不外传；
@@ -49,15 +49,14 @@ function fresh(file) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   for (const suffix of ['', '-wal', '-shm']) fs.rmSync(file + suffix, { force: true });
 }
-function makeCodexDb(file, rows, { withHosts = true, dropColumn = null } = {}) {
+function makeCodexDb(file, rows, { withHosts = true, hosts = [['local', 'local'], ['chatgpt:1', 'chatgpt']], dropColumn = null } = {}) {
   fresh(file);
   const db = new DatabaseSync(file);
   const columns = Object.keys(codexRow('x')).filter((name) => name !== dropColumn);
   db.exec(`CREATE TABLE local_thread_catalog (${columns.map((name) => `${name} ${name === 'missing_candidate' ? 'INTEGER NOT NULL' : name === 'observation_sequence' || name === 'pending_observed_title' || name === 'chatgpt_async_status' ? 'INTEGER' : name === 'source_created_at' || name === 'source_updated_at' || name === 'source_recency_at' ? 'REAL NOT NULL' : 'TEXT'}`).join(', ')}, PRIMARY KEY (host_id, thread_id))`);
   if (withHosts) {
     db.exec('CREATE TABLE local_thread_catalog_hosts (host_id TEXT PRIMARY KEY, host_kind TEXT)');
-    db.prepare('INSERT INTO local_thread_catalog_hosts VALUES (?, ?)').run('local', 'local');
-    db.prepare('INSERT INTO local_thread_catalog_hosts VALUES (?, ?)').run('chatgpt:1', 'chatgpt');
+    for (const [hostId, hostKind] of hosts) db.prepare('INSERT INTO local_thread_catalog_hosts VALUES (?, ?)').run(hostId, hostKind);
   }
   const insert = db.prepare(`INSERT INTO local_thread_catalog (${columns.join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`);
   for (const row of rows) insert.run(...columns.map((name) => row[name] ?? null));
@@ -444,6 +443,34 @@ test('Codex 桌面索引：字面工作区查不到时只放宽到这一条 ID �
   FakeDB.calls.length = 0;
   assert.equal((await index.lookup(GOOD)).state, 'confirmed');
   assert.equal(FakeDB.calls.filter((call) => !call.sql.startsWith('PRAGMA') && call.sql.includes('local_thread_catalog')).length, 1);
+});
+
+test('Codex 桌面索引：目录行 host_id = local 还不够，hosts 行也得说它是 local——remote / 未知值 / 空 / 没有对应的 hosts 行都不能确认（对照：local / local）', { skip: SKIP_DB }, async () => {
+  makeCodexStateDb(STATE_FILE, [codexStateRow(GOOD)]);
+  const index = createCodexDesktopIndex({ home: HOME, pollAttempts: 1 });
+  const verdict = async (hosts, options = { workspace: WS }) => {
+    makeCodexDb(CODEX_FILE, [codexRow(GOOD)], { hosts });
+    const found = await index.lookup(GOOD, options);
+    return [found.state, found.reason, found.detail];
+  };
+  // 对照：两处都说本机 → confirmed
+  assert.deepEqual(await verdict([['local', 'local'], ['chatgpt:1', 'chatgpt']]), ['confirmed', 'listed', '桌面端自己的会话目录收录了这个会话']);
+  const notLocal = [
+    ['hosts 行说这一类 host 是远端', [['local', 'remote']]],
+    ['hosts 行的值不在核实过的范围里', [['local', 'ssh']]],
+    ['hosts 行的 host_kind 是空', [['local', null]]],
+    ['没有 local 对应的 hosts 行', [['other', 'local']]],
+    ['hosts 表是空的', []],
+  ];
+  for (const [name, hosts] of notLocal) {
+    assert.deepEqual(await verdict(hosts), ['absent', 'not_local_host', '会话目录里这一条不属于本机'], name);
+    // 不给工作区（只查在不在）同样不能确认
+    assert.equal((await verdict(hosts, {}))[0], 'absent', `${name}：不给工作区也不能确认`);
+  }
+  // 判断在 judge 里做，不靠 SQL 过滤：查询原样返回一行 host_kind 不是 local 的记录，结论仍是 absent
+  const FakeDB = recordingSqlite((file, sql) => (sql.includes('local_thread_catalog') ? [{ host_id: 'local', host_kind: 'remote', source_kind: 'vscode', thread_source: 'user', missing_candidate: 0, cwd: WS }] : []));
+  const fake = createCodexDesktopIndex({ home: HOME, loadSqlite: async () => FakeDB, pollAttempts: 1 });
+  assert.deepEqual([(await fake.lookup(GOOD, { workspace: WS })).reason, FakeDB.calls.filter((call) => call.file === STATE_FILE).length], ['not_local_host', 0], '不确认就不去查状态库');
 });
 
 test('ZCode 桌面索引：SQL 里先按本次 task_id + 字面工作区限定；字面不等才放宽到这一条 task_id 自己的行', { skip: SKIP_DB }, async () => {

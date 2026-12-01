@@ -199,14 +199,26 @@ export function createDispatchEntry({
     return { ...all, [request.targetAgent]: { ...all?.[request.targetAgent], capabilities: () => Promise.resolve({ available: true, clientRequired: NO_DESKTOP_LIST }) } };
   };
   const now = () => Date.now();
-  /** 入口层面的阻断记录：没有交给核心，任务一定没有发出。请求本身不合法记在「调用方校验」，其余（入口已关闭 / 重复 ID / 记录写不进去）记在「发送前校验」。 */
+  /** 入口层面的阻断记录：没有交给核心，任务一定没有发出。请求本身不合法记在「调用方校验」，其余（入口已关闭 / 记录写不进去）记在「发送前校验」。
+   *  不覆盖已有记录：同一个 ID 已经有记录（属于先到的那次派发，可能已经发出）时，阻断记录只作为本次调用的返回值。 */
   const entryBlocked = (code, message, { dispatchId = null, request = null, at = now() } = {}) => {
     const record = { dispatchId: request?.dispatchId ?? dispatchId, status: 'blocked', errorCode: code, errorStage: code === 'request_invalid' ? '调用方校验' : '发送前校验', errorMessage: message, nextStep: '任务没有发出，不用善后；按说明处理后可以重新发起', taskSent: false, dispatched: false,
       ...(request ? { primaryAgent: request.primaryAgent, targetAgent: request.targetAgent, taskType: request.taskType, title: request.title, workspace: request.workspace, visibility: request.visibility } : {}),
       startedAt: at, updatedAt: at, finishedAt: at };
-    store.write(record);
+    if (store.get(record.dispatchId) === null) store.write(record);
     return record;
   };
+  /**
+   * 同一 ID 重复进来的拒绝：只是本次调用的返回值，不写进记录目录——那个 ID 的记录属于先到的那次派发（可能已经发出、带着原生会话 ID），
+   * 盖掉它会把「已发送」变成「没发出」、变得可以安全重试。原记录原样附在 existing 里（只读摘要），调用方不必再查一次。
+   */
+  const duplicateBlocked = (request, existing, at = now()) => ({
+    dispatchId: request.dispatchId, status: 'blocked', errorCode: 'duplicate_dispatch', errorStage: '发送前校验',
+    errorMessage: `派发 ${request.dispatchId} 已经存在：同一任务不自动重发（发送状态未知），先用 get_dispatch_status 查它`,
+    nextStep: '这一次调用没有发出任何东西；先查原派发的记录（existing / get_dispatch_status），发送状态未知时不要重发', taskSent: false, dispatched: false, duplicate: true,
+    primaryAgent: request.primaryAgent, targetAgent: request.targetAgent, taskType: request.taskType, title: request.title, workspace: request.workspace, visibility: request.visibility,
+    existing: existing ? publicResult(existing) : null, startedAt: at, updatedAt: at, finishedAt: at,
+  });
   const initialRecord = (request, at) => ({ dispatchId: request.dispatchId, status: 'created', stage: 'created', primaryAgent: request.primaryAgent, targetAgent: request.targetAgent, taskType: request.taskType, title: request.title, workspace: request.workspace, visibility: request.visibility, startedAt: at, updatedAt: at });
 
   /** 组请求：任务说明加前言、主 Agent 取自可信上下文（配置里没有时借目标端占位，核心会按 not_primary_agent 阻断）。请求里自报的 primaryAgent / 证据字段一律不看。 */
@@ -294,8 +306,8 @@ export function createDispatchEntry({
       try { prepared = await pending; } finally { preparing.delete(pending); }
       const { dispatchId } = prepared.request;
       if (closing) return entryBlocked('entry_closed', '派发入口正在收尾，不再接受新的派发：任务没有发出', { request: prepared.request });
-      // 与 start 同一套去重（路由给自己的说明也不重复给）：同一 ID 在跑或已有记录就不往下走
-      if (taken(dispatchId)) return entryBlocked('duplicate_dispatch', `派发 ${dispatchId} 已经存在：同一任务不自动重发（发送状态未知），先用 get_dispatch_status 查它`, { request: prepared.request });
+      // 与 start 同一套去重（路由给自己的说明也不重复给）：同一 ID 在跑或已有记录就不往下走。拒绝只作为本次调用的返回值，不碰原记录
+      if (taken(dispatchId)) return duplicateBlocked(prepared.request, store.get(dispatchId));
       if (prepared.request.targetAgent === prepared.request.primaryAgent) return launch(prepared, { onProgress, signal });
       const controller = new AbortController();
       running.set(dispatchId, controller);

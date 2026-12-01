@@ -63,7 +63,7 @@
     antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切。',
     codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置。',
     zcode: '派发脚本会按这里的模型与推理强度给被派发的 ZCode 会话指定（走 ZCode 自带的应用协议）；协议不可用或这个模型在 ZCode 里不可选时，沿用 ZCode 自己的默认模型。',
-    gemini: '派发走 Gemini.app 内置 agy 的 ACP 协议建原生会话；但看板当前没有可信的 Gemini 桌面侧会话列表，client-required 把任务派给 Gemini 会在发送前阻断、任务不发出（把这一步改由主 Agent 自己执行）；未指定模型则用 Gemini 的默认模型',
+    gemini: '派发设计上走 Gemini.app 内置 agy 的 ACP 协议建原生会话（只用假协议验证过，真实环境未验收）；但看板当前没有可信的 Gemini 桌面侧会话列表，client-required 把任务派给 Gemini 会在发送前阻断、任务不发出（把这一步改由主 Agent 自己执行，或切换给 Codex / ZCode）；未指定模型则用 Gemini 的默认模型',
   };
   const AGENT_KEYS = Object.keys(AGENT_META);
 
@@ -1055,10 +1055,18 @@
     card.append(actions);
   };
 
-  /** 一端的接入卡片：状态 → 生效的文件 → 说明 → 需要时一颗按钮。各端走同一套状态与按钮。 */
+  /** 一端的接入卡片：状态 → 生效的文件 → 说明 → 需要时一颗按钮。各端走同一套状态与按钮。
+   *  Gemini 例外：它没有「全局指令文件」那一套接入（服务端的 agents 里没有它，看板也不为它写任何文件），只单独展示它当主 Agent 时的派发入口。 */
   function agentCard(kind) {
     const card = el('article', 'cfg__card');
     card.dataset.agent = kind;
+    // 放在「状态未知」的判断之前：Gemini 不在 state.config.agents 里，按通用路径会一直显示「请重新检测」，后面的 MCP 说明永远到不了
+    if (kind === 'gemini') {
+      card.append(cardHead(kind, '未验证', 'blocked'));
+      card.append(note('看板不为 Gemini 写任何配置：它是否读取 ~/.gemini/GEMINI.md 里的共享记忆约定待验收。下面只说明它与看板有关的派发入口。', 'blocked'));
+      card.append(mcpBlock());
+      return card;
+    }
     const agent = state.config.agents?.[kind];
     if (!agent) {
       card.append(cardHead(kind, '状态未知', 'error'), note('这一端的接入状态没有检测出来，请点「重新检测」。', 'error'));
@@ -1118,7 +1126,6 @@
     }
     if (kind === 'zcode') card.append(note('全局文件对 ZCode 的所有项目生效，通常用这一个就够了；需要按项目写入时见「7. 按项目接入」。'));
     if (kind === 'claude') card.append(note('Claude Code 把这个文件当作全局指令，对所有项目生效。它只在这里接入约定：不能选作主 Agent，也不参与分工与派发；看板不监控它的会话，首页没有它的列。'));
-    if (kind === 'gemini') card.append(mcpBlock());
     if (pending?.kind === 'global' && pending.target === kind) card.append(globalConfirm(pending, kind));
     return card;
   }

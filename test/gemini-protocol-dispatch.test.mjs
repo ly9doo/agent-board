@@ -216,6 +216,16 @@ test('capabilities：没有 Gemini.app / 不是 macOS / 没有执行权限 → c
   }
 });
 
+test('能力结果里的下一步不把看板可见模式当可用方案：真实 agy 的 ACP 下能否建会话并执行没有验收过，优先建议主 Agent 自己做或切换给已支持的目标', () => {
+  const { nextStep, supported, reason } = DESKTOP_INDEX_STATUS;
+  assert.deepEqual([supported, reason], [false, 'desktop_index_unavailable']);
+  assert.match(nextStep, /改由主 Agent 自己执行/);
+  assert.match(nextStep, /切换给已支持的目标（Codex \/ ZCode）/);
+  assert.match(nextStep, /没有验收过|未经真实验收/);
+  assert.match(nextStep, /没有列表可见的保证/);
+  assert.doesNotMatch(nextStep, /会话会在|建出来并执行|明确改用看板可见模式/, '不承诺看板可见模式一定能建会话并执行，也不把它列为并列选项');
+});
+
 test('client-required 的真实默认路径：没有可信的桌面侧会话列表 → 发送前阻断，连 ACP 进程都不起；能力结果里写明原因，统一核心也在建会话前拦下', async () => {
   const spawn = fakeSpawn({ acp: acpServer });
   const logs = [];

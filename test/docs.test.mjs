@@ -29,6 +29,16 @@ test('README：四个 Agent 的主 Agent 规则——四端同级、都能当主
   assert.match(readme, /^\| Gemini \| 是 \| [^\n]*派给它的任务会在发送前阻断/m);
   assert.match(readme, /四端都能当主 Agent/);
   assert.equal(readme.includes('三端都能当主 Agent'), false, '措辞不再停留在三端');
+  // 首页栏数、「首页展示」复选框、hiddenAgents 的合法值、接入卡片与断点说明都按四端写，不残留旧的三端枚举
+  for (const stale of ['**三栏**：Antigravity', '三个带 Agent 标识的复选框', '这三个 Agent 的名字', '四张卡片（Antigravity、Codex、ZCode、Claude Code）', '为三栏 + 底部记忆区']) {
+    assert.equal(readme.includes(stale), false, `README 残留旧措辞：${stale}`);
+  }
+  assert.match(readme, /\*\*四栏\*\*：Antigravity ｜ Codex ｜ ZCode（智谱）｜ Gemini/);
+  assert.match(readme, /四个带 Agent 标识的复选框（Antigravity、Codex、ZCode、Gemini）/);
+  assert.match(readme, /或不是这四个 Agent 的名字/);
+  // 第 5 步的 Gemini 卡片：不涉及文件，状态如实「未验证」
+  assert.match(readme, /五张卡片（Antigravity、Codex、ZCode、Gemini、Claude Code）/);
+  assert.match(readme, /Gemini 的卡片不涉及文件：标题状态如实写「未验证」/);
 });
 
 test('README：原生会话可见性缺省 client-required——两层状态、发送前阻断、普通 CLI 不满足强保证', () => {
@@ -40,6 +50,11 @@ test('README：原生会话可见性缺省 client-required——两层状态、�
   }
   assert.match(readme, /\*\*普通 CLI 不满足强保证\*\*/);
   assert.match(readme, /不调用普通 CLI 回退/);
+  // Codex 的本机证据要目录行与 hosts 行都说本机；Gemini 不建议用看板可见模式绕过（真实 ACP 未验收）
+  assert.match(readme, /`host_kind = local`，缺 hosts 行不算/);
+  assert.match(readme, /目录行不属于本机（Codex 的 hosts 行缺失或 `host_kind` 不是 local）/);
+  assert.match(readme, /派给 Gemini 不建议用它绕过/);
+  assert.doesNotMatch(readme, /会话会在 Gemini 的 ACP 服务里建出来并执行/);
 });
 
 test('README：Gemini 与 Antigravity 的独立额度不合并，Gemini 用量如实写未提供', () => {

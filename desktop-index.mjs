@@ -78,7 +78,8 @@ const CODEX_TABLE = 'local_thread_catalog';
 const CODEX_HOSTS_TABLE = 'local_thread_catalog_hosts';
 const CODEX_COLUMNS = Object.freeze(['host_id', 'thread_id', 'cwd', 'source_kind', 'missing_candidate', 'thread_source']);
 const CODEX_HOST_COLUMNS = Object.freeze(['host_id', 'host_kind']);
-/** SQL 里就限定本机 host：主键是 (host_id, thread_id)，这样最多只有一行，同 ID 的远端行遮不住本机行。 */
+/** SQL 里就限定本机 host：主键是 (host_id, thread_id)，这样最多只有一行，同 ID 的远端行遮不住本机行。
+ *  hosts 表用 LEFT JOIN 取 host_kind：目录行说自己是 local 还不够，hosts 行也得说它是 local 才算本机证据（judge 里核对）。 */
 const CODEX_SELECT = `SELECT c.host_id, c.source_kind, c.thread_source, c.missing_candidate, c.cwd, h.host_kind FROM ${CODEX_TABLE} AS c LEFT JOIN ${CODEX_HOSTS_TABLE} AS h ON h.host_id = c.host_id WHERE c.thread_id = ? AND c.host_id = 'local'`;
 const CODEX_STATE_TABLE = 'threads';
 const CODEX_STATE_COLUMNS = Object.freeze(['id', 'cwd', 'archived', 'thread_source', 'attached_thread_parent_id']);
@@ -267,6 +268,9 @@ export function createCodexDesktopIndex(options = {}) {
       // SQL 已限定本机 host，主键 (host_id, thread_id) 决定最多一行——不取任意一行下结论
       const row = Array.isArray(rows) && rows.length === 1 ? rows[0] : null;
       if (!row) return ['absent', 'not_indexed'];
+      // 目录行的 host_id 写着 local，还要 hosts 行也认它是 local：没有对应的 hosts 行（LEFT JOIN 得到 null）、remote、
+      // 不认识的值都证明不了「这一条属于本机的列表」，不能凭目录行自己的一句话就确认
+      if (row.host_kind !== 'local') return ['absent', 'not_local_host'];
       if (flagged(row.missing_candidate)) return ['absent', 'marked_missing'];
       if (typeof row.source_kind !== 'string' || !CODEX_LISTED_SOURCE_KINDS.has(row.source_kind)) return ['absent', 'source_not_listed'];
       if (CODEX_HIDDEN_THREAD_SOURCES.has(row.thread_source)) return ['absent', 'hidden_source'];

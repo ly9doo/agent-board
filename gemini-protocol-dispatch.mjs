@@ -12,7 +12,8 @@
  *  - Gemini 当前版本没有看板能只读核对的桌面侧会话列表（看板不读 Gemini.app 的数据目录）。真实默认路径下 client-required
  *    一律在发送前阻断、连会话都不建、连进程都不起，能力结果里 clientRequired.supported=false 写明原因（见 DESKTOP_INDEX_STATUS）；
  *    适配器没有「注入一个桌面索引」的旁路——生产环境不能从调用请求里拿到「已确认」；
- *  - board-visible：不等确认，建会话、发任务，如实报告 unconfirmed。
+ *  - board-visible：不等确认，按同一套 ACP 流程建会话、发任务，如实报告 unconfirmed。这套流程只用假的 ACP 服务验证过：
+ *    真实 agy 的 ACP 下能否建成会话并执行没有验收过，所以能力结果里的下一步不把它当可用方案推荐。
  *
  * 只读任务（access 不是 write）：服务端报出 plan / 只读模式并确认切换生效之后才发任务；报不出模式、没有只读选项、
  * 切换被拒、切换后没确认，一律阻断。改动类工具的权限请求一律拒绝（双保险）。
@@ -50,7 +51,7 @@ export const DESKTOP_INDEX_STATUS = Object.freeze({
   supported: false,
   reason: 'desktop_index_unavailable',
   detail: 'Gemini 当前版本没有看板能只读核对的桌面侧会话列表：agy conversations list 只是 CLI 自己的会话库，不能证明会话出现在 Gemini 客户端的列表里；client-required 模式下不向 Gemini 派发',
-  nextStep: '把这一步改由主 Agent 自己执行；或明确改用看板可见模式（会话会在 Gemini 的 ACP 服务里建出来并执行，但不保证进 Gemini 客户端的列表）',
+  nextStep: '把这一步改由主 Agent 自己执行，或把这一步切换给已支持的目标（Codex / ZCode）。看板可见模式只是不等客户端确认、没有列表可见的保证；真实 agy 的 ACP 下能否建会话并执行也没有验收过（只用假协议验证），不推荐用它绕过',
 });
 const ACP_ARGS = Object.freeze(['acp', '--stdio']);
 const PROBE_ARGS = Object.freeze(['acp', '--help']);

@@ -95,7 +95,12 @@ test('config-panel.js：首页展示 / 标识 / 生效说明覆盖全部 Agent�
   assert.deepEqual(keysOf(block('AGENT_META')), [...AGENT_KEYS, 'claude']);
   assert.deepEqual(keysOf(block('AGENT_EFFECT')), [...AGENT_KEYS]);
   // MCP 说明块：只给文本（JSON 经 textContent 写进 <pre>），不替任何客户端写配置；注册与额度归属都如实为未验证
-  assert.match(panel, /if \(kind === 'gemini'\) card\.append\(mcpBlock\(\)\)/);
+  // Gemini 卡片走独立分支，而且排在「状态未知」的通用判断之前：服务端的 agents 里没有 gemini，按通用路径会一直显示「请重新检测」，MCP 说明永远到不了
+  const card = panel.slice(panel.indexOf('function agentCard(kind)'), panel.indexOf('function mcpBlock()'));
+  assert.ok(card.indexOf("if (kind === 'gemini') {") < card.indexOf('const agent = state.config.agents?.[kind];'), 'Gemini 分支要在通用判断之前');
+  assert.match(card, /if \(kind === 'gemini'\) \{\s*card\.append\(cardHead\(kind, '未验证', 'blocked'\)\);\s*card\.append\(note\('看板不为 Gemini 写任何配置/);
+  assert.match(card, /card\.append\(mcpBlock\(\)\);\s*return card;/);
+  assert.equal((card.match(/mcpBlock\(\)/g) ?? []).length, 1, 'MCP 说明只在 Gemini 分支里出现一次');
   const mcp = panel.slice(panel.indexOf('function mcpBlock()'));
   assert.match(mcp, /'Gemini 桌面端注册', '未验证', 'blocked'/);
   assert.match(mcp, /'额度归属', '未验证', 'blocked'/);
@@ -104,9 +109,38 @@ test('config-panel.js：首页展示 / 标识 / 生效说明覆盖全部 Agent�
   assert.match(mcp, /mcp\.registration\.detail/, '未验证的结论取自服务端，不在页面里自己推断');
   assert.match(stripComments(panel), /四端都能当主 Agent/);
   assert.doesNotMatch(stripComments(panel), /三端都能当主 Agent/, '措辞不再停留在三端');
+  // Gemini 的说明不承诺「看板可见模式一定能建会话并执行」：真实 ACP 只用假协议验证过
+  assert.doesNotMatch(stripComments(panel), /会话会在 Gemini 的 ACP 服务里建出来并执行/);
+  assert.match(panel, /gemini: '派发设计上走 Gemini\.app 内置 agy 的 ACP 协议建原生会话（只用假协议验证过，真实环境未验收）/);
   assert.match(stripComments(panel), /agent\.dispatch\.entry === 'mcp'\) parts\.push\(`通过本地 MCP 工具派发（注册未验证/);
   assert.match(css, /\.cfg__mcp\s*\{/);
   assert.match(css, /\.cfg__fact dd\[data-tone="blocked"\]/);
+});
+
+test('config-panel.js：真的跑一遍 agentCard("gemini")——走独立分支，渲染「未验证」标题与 MCP 说明块，不再落到「状态未知，请重新检测」', () => {
+  // 不起浏览器：把 agentCard 的源码取出来，配上极简的节点与依赖桩（Gemini 分支只用到 el / cardHead / note / mcpBlock）
+  const start = panel.indexOf('  function agentCard(kind) {');
+  assert.ok(start >= 0);
+  const source = panel.slice(start, panel.indexOf('\n  }\n', start) + 4);
+  const calls = [];
+  const node = (tag, cls) => ({ tag, cls, children: [], dataset: {}, append(...kids) { this.children.push(...kids); } });
+  const stub = (name) => (...args) => { calls.push([name, ...args]); return node('stub', name); };
+  const agentCard = new Function('el', 'cardHead', 'note', 'mcpBlock', 'state', 'CONNECTED', 'fileLine', 'PLUGIN_UPDATE', 'addAction', 'confirmBlock', 'send', 'render', 'ACTION', 'hintFor', 'globalConfirm', `${source}\nreturn agentCard;`)(
+    (tag, cls) => node(tag, cls), stub('cardHead'), stub('note'), stub('mcpBlock'),
+    { config: { agents: { antigravity: {}, codex: {}, zcode: {}, claude: {} } } }, {}, () => {}, {}, () => {}, () => {}, () => {}, () => {}, () => {}, {}, () => {}, () => {});
+  const card = agentCard('gemini');
+  assert.equal(card.dataset.agent, 'gemini');
+  assert.deepEqual(calls.map(([name]) => name), ['cardHead', 'note', 'mcpBlock']);
+  assert.deepEqual(calls[0].slice(1), ['gemini', '未验证', 'blocked']);
+  assert.match(calls[1][1], /看板不为 Gemini 写任何配置/);
+  assert.equal(calls.some(([, text]) => /状态未知|重新检测/.test(String(text ?? ''))), false, 'Gemini 卡片不再显示「状态未知，请重新检测」');
+  // 对照：不在服务端 agents 里的端照旧走通用路径（状态未知 → 请重新检测），Gemini 是唯一走独立分支的
+  calls.length = 0;
+  agentCard('nope');
+  assert.deepEqual(calls.map(([name]) => name), ['cardHead', 'note'], '通用路径：标题之后只有一条「请重新检测」提示');
+  assert.deepEqual(calls[0].slice(1), ['nope', '状态未知', 'error']);
+  assert.deepEqual(calls[1].slice(1, 2), ['这一端的接入状态没有检测出来，请点「重新检测」。']);
+  assert.equal(calls[1][2], 'error');
 });
 
 test('style.css：每一端都有标识色（深浅两套）、data-agent 规则与首页展示的隐藏规则', () => {
