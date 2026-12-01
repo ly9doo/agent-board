@@ -97,7 +97,7 @@ export function createJsonRpcClient(child, {
       return false;
     }
   };
-  child.stdin?.on('error', stdinFailed);
+  child.stdin?.on?.('error', stdinFailed);
   child.stdout.setEncoding('utf8');
   child.stdout.on('data', (chunk) => {
     buffer += chunk;
@@ -151,6 +151,8 @@ export function createJsonRpcClient(child, {
       nextId += 1;
       const reply = new Promise((resolve, reject) => {
         const settle = (message) => {
+          // 本地产生的传输层错误原样抛出（保留 timedOut / transport 标记）；服务端的错误只取码与我们自己的方法名
+          if (message.error instanceof Error) { reject(message.error); return; }
           if (message.error) {
             const detail = message.error && typeof message.error === 'object' ? message.error : {};
             reject(protocolError(detail.code, typeof detail.message === 'string' ? detail.message : `协议错误：${method}`, { method }));
