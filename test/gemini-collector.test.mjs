@@ -10,6 +10,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createGeminiCollector } from '../gemini-collector.mjs';
 import { createLocator } from '../locate.mjs';
+import { DESKTOP_INDEX_STATUS } from '../gemini-protocol-dispatch.mjs';
 
 const created = [];
 process.on('exit', () => { for (const dir of created) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -150,4 +151,23 @@ test('gemini-collector: 应用包与内置命令行 agy 只记录存在性与路
   const locator = createLocator({ home, env: {}, platform: 'darwin', appRoots: [path.join(home, 'Apps')] });
   const result = createGeminiCollector({ home, platform: 'darwin', locator }).collect();
   assert.deepEqual([result.client.app, result.client.cli], [{ path: app, exists: true }, { path: agy, source: 'bundle', ready: true }]);
+});
+
+test('gemini-collector: 「作为派发目标」的结论与适配器同一份常量：没有桌面侧会话列表，client-required 在发送前阻断——无论装没装、是不是 macOS 都如实给出', () => {
+  const home = tempDir('agent-board-gemini-');
+  const expected = {
+    protocol: 'gemini-acp', sessionKind: 'conversation',
+    clientRequired: { supported: DESKTOP_INDEX_STATUS.supported, reason: DESKTOP_INDEX_STATUS.reason, detail: DESKTOP_INDEX_STATUS.detail, nextStep: DESKTOP_INDEX_STATUS.nextStep },
+  };
+  assert.equal(DESKTOP_INDEX_STATUS.supported, false, '当前版本没有可只读核对的 Gemini 桌面侧会话列表');
+  const darwin = createGeminiCollector({ home, platform: 'darwin', locator: noApps(home) }).collect();
+  const other = createGeminiCollector({ home, platform: 'win32', locator: createLocator({ home, env: {}, platform: 'win32', appRoots: [] }) }).collect();
+  for (const result of [darwin, other]) {
+    assert.deepEqual(result.target, expected);
+    assert.equal(Object.isFrozen(result.target), true, '结论是静态常量，页面与适配器不会各说各话');
+    assert.match(result.target.clientRequired.reason, /desktop_index_unavailable/);
+    assert.match(result.target.clientRequired.detail, /发送前阻断|不向 Gemini 派发/);
+    assert.match(result.target.clientRequired.nextStep, /主 Agent 自己执行/);
+  }
+  assert.equal(darwin.target, other.target, '两端返回同一个冻结对象');
 });

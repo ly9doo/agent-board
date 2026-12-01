@@ -2052,7 +2052,7 @@ function memoryConfigPayload(projects) {
 const geminiCollector = createGeminiCollector({ home: HOME, locator, readRange, statSafe, readdirSafe, readGuard: assertSafeToRead });
 function collectGemini() {
   const result = geminiCollector.collect();
-  return finishAgent('gemini', result.items, { total: result.total, client: result.client, note: result.note });
+  return finishAgent('gemini', result.items, { total: result.total, client: result.client, target: result.target, note: result.note });
 }
 
 const COLLECTORS = { memory: collectMemory, zcode: collectZCode, codex: collectCodex, antigravity: collectAntigravity, gemini: collectGemini };

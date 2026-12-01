@@ -74,6 +74,9 @@
   --hue-codex-soft: rgba(125, 211, 252, 0.14);
   --hue-zcode: #4ADE80;
   --hue-zcode-soft: rgba(74, 222, 128, 0.14);
+  /* Gemini（粉色标识：与 Antigravity 的紫、Codex 的蓝、ZCode 的绿在深浅两套主题里都分得开；浅色主题用同一色相的深色变体保证对比度） */
+  --hue-gemini: #F9A8D4;
+  --hue-gemini-soft: rgba(249, 168, 212, 0.14);
   /* Claude Code（陶土橙的浅色变体：深色底上与其余三个标识同一档亮度） */
   --hue-claude: #F0A585;
   --hue-claude-soft: rgba(240, 165, 133, 0.14);
@@ -126,6 +129,8 @@
   --hue-codex-soft: rgba(3, 105, 161, 0.1);
   --hue-zcode: #166534;
   --hue-zcode-soft: rgba(22, 101, 52, 0.1);
+  --hue-gemini: #9D174D;
+  --hue-gemini-soft: rgba(157, 23, 77, 0.1);
   --hue-claude: #9A3412;
   --hue-claude-soft: rgba(154, 52, 18, 0.1);
 }
@@ -319,10 +324,11 @@ code { font-family: var(--font-mono); }
 .layout { display: grid; gap: var(--sp-4); padding: var(--sp-4); grid-template-columns: minmax(0, 1fr); }
 .board { display: grid; gap: var(--sp-4); grid-template-columns: minmax(0, 1fr); min-width: 0; }
 /* 首页展示设置（「记忆配置 → 5. Agent 接入」）：隐藏的列不占位，剩下的几列平分宽度。
-   app.js 在首屏绘制前把上次保存的值写到 <html> 上，正文一出来就是对的，不会先画三列再收起 */
+   app.js 在首屏绘制前把上次保存的值写到 <html> 上，正文一出来就是对的，不会先画四列再收起 */
 html[data-hidden-agents~="antigravity"] #col-antigravity,
 html[data-hidden-agents~="codex"] #col-codex,
-html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
+html[data-hidden-agents~="zcode"] #col-zcode,
+html[data-hidden-agents~="gemini"] #col-gemini { display: none; }
 .col { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; scroll-margin-top: calc(var(--topbar-real) + var(--sp-2)); }
 .memory {
   display: flex;
@@ -358,7 +364,7 @@ html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
   .clock .icon { display: none; }
 }
 @media (min-width: 900px) {
-  /* auto-fit：隐藏的列（display: none）空出的轨道自动收起，剩下的列平分整行；240px 保证 900px 宽时仍排得下三列 */
+  /* auto-fit：隐藏的列（display: none）空出的轨道自动收起，剩下的列平分整行；240px 保证 900px 宽时仍排得下三列，四列时自动折成 3 + 1 */
   .board { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
   /* 只剩一列时不铺满整行（两列时每列约 616px，再宽的卡片一行字太长不好读）：640px 以内与两列时一样宽 */
   .col { max-width: 640px; }
@@ -423,6 +429,7 @@ html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
 [data-agent="antigravity"] { --hue: var(--hue-antigravity); --hue-soft: var(--hue-antigravity-soft); }
 [data-agent="codex"] { --hue: var(--hue-codex); --hue-soft: var(--hue-codex-soft); }
 [data-agent="zcode"] { --hue: var(--hue-zcode); --hue-soft: var(--hue-zcode-soft); }
+[data-agent="gemini"] { --hue: var(--hue-gemini); --hue-soft: var(--hue-gemini-soft); }
 [data-agent="claude"] { --hue: var(--hue-claude); --hue-soft: var(--hue-claude-soft); }
 .agent-mark {
   display: grid;
@@ -537,6 +544,7 @@ html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
   }
   .col:nth-child(2) { --flow-col: 1; }
   .col:nth-child(3) { --flow-col: 2; }
+  .col:nth-child(4) { --flow-col: 3; }
   .flow .card[data-status="running"]:nth-child(3n+2) { --flow-row: 1; }
   .flow .card[data-status="running"]:nth-child(3n+3) { --flow-row: 2; }
 }
@@ -590,6 +598,38 @@ html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
   font-size: var(--fs-13);
   text-align: center;
 }
+
+/* ---- 客户端活动块（Gemini 列）：没有会话卡片的一端，只列活动元数据与派发结论 ----------------- */
+.activity {
+  display: grid;
+  gap: var(--sp-2);
+  min-width: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+  background: var(--surface);
+  box-shadow: inset 3px 0 0 var(--hue);
+}
+.activity__note { margin: 0; font-size: var(--fs-13); line-height: 1.5; color: var(--fg-muted); overflow-wrap: anywhere; }
+.activity__facts { display: grid; gap: 4px; margin: 0; min-width: 0; }
+/* 名称在左、数值靠右；数值太长时整行换行到名称下面，不挤坏名称（与记忆配置里的检测行同一套） */
+.activity__row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 var(--sp-2);
+  min-width: 0;
+  font-size: var(--fs-12);
+  line-height: 1.5;
+}
+.activity__row dt { flex: none; color: var(--fg-muted); }
+.activity__row dd { flex: 0 1 auto; max-width: 100%; margin: 0; min-width: 0; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.activity__row[data-tone="blocked"] dd { color: var(--blocked); }
+.activity__row[data-tone="error"] dd { color: var(--error); }
+.activity__row[data-tone="muted"] dd { color: var(--fg-muted); font-weight: 500; }
+.activity__detail { margin: 0; font-size: var(--fs-12); line-height: 1.55; color: var(--fg-muted); overflow-wrap: anywhere; }
+.activity__detail--error { color: var(--error); }
 
 .row--meta { display: flex; align-items: flex-start; gap: 6px; font-size: var(--fs-12); line-height: 1.5; color: var(--fg-muted); }
 .row__icon { display: inline-flex; flex: none; margin-top: 2px; color: var(--fg-muted); }
@@ -1030,7 +1070,12 @@ html.modal-open { overflow: hidden; }
 .cfg__fact dd { flex: 0 1 auto; max-width: 100%; margin: 0; min-width: 0; font-weight: 600; overflow-wrap: anywhere; }
 .cfg__fact dd[data-tone="ok"] { color: var(--running); }
 .cfg__fact dd[data-tone="off"] { color: var(--fg-muted); font-weight: 500; }
+/* 「未验证」一类的结论（Gemini 桌面端能否注册本地 MCP、额度归属）：琥珀色，与「需更新」同一档，不是出错 */
+.cfg__fact dd[data-tone="blocked"] { color: var(--blocked); }
 .cfg__meta { font-size: var(--fs-12); line-height: 1.5; color: var(--fg-muted); overflow-wrap: anywhere; }
+/* Gemini 卡片里的派发入口块：检测行 + 未验证说明 + 可审阅的启动配置（默认收起） */
+.cfg__mcp { display: grid; gap: var(--sp-2); min-width: 0; padding-top: var(--sp-2); border-top: 1px dashed var(--border-soft); }
+.cfg__mcp .cfg__title { font-size: var(--fs-13); }
 
 .cfg__choices { display: grid; gap: var(--sp-2); grid-template-columns: minmax(0, 1fr); }
 .cfg__choice {
@@ -1271,6 +1316,17 @@ html.modal-open { overflow: hidden; }
 .uagent__title { display: flex; align-items: center; gap: var(--sp-2); margin: 0; font-size: var(--fs-14); font-weight: 700; }
 .uagent__stats, .umd__stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--sp-3); }
 .uagent__error { margin: 0; color: var(--error); font-size: var(--fs-12); overflow-wrap: anywhere; }
+/* 没有用量数据源的一端（Gemini）：说明为什么「未提供」 */
+.uagent__note {
+  margin: 0;
+  padding: var(--sp-1) var(--sp-2);
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  color: var(--fg-muted);
+  font-size: var(--fs-12);
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
 .uagent__quota {
   display: flex;
   flex-wrap: wrap;
@@ -1468,6 +1524,7 @@ html.modal-open { overflow: hidden; }
 .splash__dot--ag { background: #818cf8; animation-delay: 0s; }
 .splash__dot--codex { background: #34d399; animation-delay: 0.18s; }
 .splash__dot--zcode { background: #fbbf24; animation-delay: 0.36s; }
+.splash__dot--gemini { background: #f9a8d4; animation-delay: 0.54s; }
 
 @media (prefers-reduced-motion: reduce) {
   .splash { display: none !important; }

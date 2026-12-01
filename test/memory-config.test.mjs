@@ -274,6 +274,10 @@ test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字
   assert.equal(config.apply({ action: 'set-hidden-agents', agents: ['codex'] })[0].outcome, 'unchanged');
   assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: ['zcode', 'codex', 'zcode'] }).map((item) => [item.outcome, item.message]), [['updated', '首页已隐藏 2 个 Agent']]);
   assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode'], '按固定顺序去重');
+  // Gemini 是首页的第四列：可以隐藏（提交的是完整清单），按注册表顺序固定排在最后
+  assert.deepEqual(config.apply({ action: 'set-hidden-agents', agents: ['zcode', 'gemini', 'codex'] }).map((item) => item.outcome), ['updated']);
+  assert.deepEqual(config.hiddenAgents(), ['codex', 'zcode', 'gemini']);
+  assert.equal(config.apply({ action: 'set-hidden-agents', agents: ['codex', 'zcode'] })[0].outcome, 'updated');
   const reloaded = setup(home, boardDir).config;
   assert.deepEqual([reloaded.hiddenAgents(), reloaded.inspect().hiddenAgentsError, reloaded.inspect().settingsError], [['codex', 'zcode'], null, null], '重新打开还在');
 

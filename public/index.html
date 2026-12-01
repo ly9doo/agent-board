@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark light">
-  <meta name="description" content="本机 Antigravity / Codex / ZCode（智谱）多 Agent 实时进度监控看板">
+  <meta name="description" content="本机 Antigravity / Codex / ZCode（智谱）/ Gemini 多 Agent 实时进度监控看板">
   <title>Agent Board · 多 Agent 实时进度</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%2322C55E'/%3E%3Cpath d='M8 10h7v12H8zM17 10h7v5h-7zM17 17h7v5h-7z' fill='%230F172A'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/style.css">
@@ -45,7 +45,7 @@
         <span class="brand__mark" aria-hidden="true"><svg class="icon"><use href="#i-board"/></svg></span>
         <div class="brand__text">
           <h1 class="brand__title">Agent Board</h1>
-          <p class="brand__sub">Antigravity · Codex · ZCode（智谱）实时进度</p>
+          <p class="brand__sub">Antigravity · Codex · ZCode（智谱）· Gemini 实时进度</p>
         </div>
       </div>
       <div class="statusbar" role="group" aria-label="服务状态">
@@ -79,6 +79,7 @@
       <a class="jump__link" href="#col-antigravity" data-agent="antigravity"><span class="jump__dot" aria-hidden="true"></span>Antigravity<span class="jump__count" data-count="antigravity" hidden>0</span></a>
       <a class="jump__link" href="#col-codex" data-agent="codex"><span class="jump__dot" aria-hidden="true"></span>Codex<span class="jump__count" data-count="codex" hidden>0</span></a>
       <a class="jump__link" href="#col-zcode" data-agent="zcode"><span class="jump__dot" aria-hidden="true"></span>ZCode（智谱）<span class="jump__count" data-count="zcode" hidden>0</span></a>
+      <a class="jump__link" href="#col-gemini" data-agent="gemini"><span class="jump__dot" aria-hidden="true"></span>Gemini<span class="jump__count" data-count="gemini" hidden>0</span></a>
       <a class="jump__link" href="#memory"><svg class="icon" aria-hidden="true"><use href="#i-book"/></svg>共享记忆</a>
     </nav>
   </header>
@@ -155,6 +156,22 @@
         <ol class="cards" id="cards-zcode"></ol>
         <div class="empty" id="empty-zcode" hidden>暂无记录</div>
       </section>
+
+      <!-- Gemini：会话在它自己的本地数据库里，看板不读，所以这一列没有会话卡片；只显示诊断日志里的活动元数据与「作为派发目标」的真实结论（不伪造任务与额度） -->
+      <section class="col" id="col-gemini" aria-labelledby="h-gemini">
+        <header class="col__head">
+          <h2 class="col__title" id="h-gemini"><span class="agent-mark" data-agent="gemini" aria-hidden="true">G</span>Gemini <small>客户端活动</small></h2>
+          <div class="chips" id="chips-gemini"></div>
+          <p class="col__source" id="src-gemini" data-ok="true">
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>只读</span>
+            <code id="src-path-gemini"></code>
+            <span class="col__error" id="src-err-gemini" hidden></span>
+          </p>
+        </header>
+        <ol class="cards" id="cards-gemini"></ol>
+        <div class="activity" id="activity-gemini" hidden></div>
+        <div class="empty" id="empty-gemini" hidden>暂无记录</div>
+      </section>
     </section>
 
     <aside class="memory" id="memory" aria-labelledby="h-memory">
@@ -204,11 +221,12 @@
         <svg class="splash__icon"><use href="#i-board"/></svg>
       </div>
       <div class="splash__title">Agent Board</div>
-      <div class="splash__sub">Antigravity · Codex · ZCode</div>
+      <div class="splash__sub">Antigravity · Codex · ZCode · Gemini</div>
       <div class="splash__dots" aria-hidden="true">
         <span class="splash__dot splash__dot--ag"></span>
         <span class="splash__dot splash__dot--codex"></span>
         <span class="splash__dot splash__dot--zcode"></span>
+        <span class="splash__dot splash__dot--gemini"></span>
       </div>
     </div>
   </div>

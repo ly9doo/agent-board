@@ -12,6 +12,22 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { DESKTOP_INDEX_STATUS, PROTOCOL } from './gemini-protocol-dispatch.mjs';
+
+/**
+ * Gemini 作为派发目标的静态结论（给首页「能力提示」用）：协议上能建原生会话，但 client-required 要的桌面侧会话列表当前没有，
+ * 所以在发送前阻断。与适配器用的是同一份常量（DESKTOP_INDEX_STATUS），页面不会说出和适配器不一样的话。
+ */
+const TARGET = Object.freeze({
+  protocol: PROTOCOL,
+  sessionKind: 'conversation',
+  clientRequired: Object.freeze({
+    supported: DESKTOP_INDEX_STATUS.supported,
+    reason: DESKTOP_INDEX_STATUS.reason,
+    detail: DESKTOP_INDEX_STATUS.detail,
+    nextStep: DESKTOP_INDEX_STATUS.nextStep,
+  }),
+});
 
 /** 一次最多扫几个日志文件、每个文件只读尾部多少字节、总共读多少字节。读不全时如实标注 partial。 */
 const MAX_FILES = 8;
@@ -161,7 +177,7 @@ export function createGeminiCollector({ home, platform = process.platform, locat
       logs: null,
       events: null,
     };
-    if (!supported) return { key: 'gemini', items: [], total: 0, updatedMs: 0, client, note: NOTE };
+    if (!supported) return { key: 'gemini', items: [], total: 0, updatedMs: 0, client, target: TARGET, note: NOTE };
     const scanned = scanLogs();
     if (scanned) {
       client.logs = scanned.logs;
@@ -174,6 +190,7 @@ export function createGeminiCollector({ home, platform = process.platform, locat
       total: 0,
       updatedMs: scanned?.logs.lastEventMs ?? scanned?.logs.updatedAtMs ?? 0,
       client,
+      target: TARGET,
       note: NOTE,
     };
   }

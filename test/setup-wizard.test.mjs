@@ -11,6 +11,7 @@ import path from 'node:path';
 import { createLocator } from '../locate.mjs';
 import { createMemoryConfig } from '../memory-config.mjs';
 import { createSetupWizard } from '../setup-wizard.mjs';
+import { TOOL_NAMES } from '../agent-board-mcp.mjs';
 
 const created = [];
 process.on('exit', () => { for (const dir of created) fs.rmSync(dir, { recursive: true, force: true }); });
@@ -118,6 +119,9 @@ test('向导：全新机器上各端都未安装——不给推荐、没有模�
   assert.deepEqual(info.dispatchPlan, {});
   assert.ok(info.plan.notes.some((note) => /还没有模型使用记录/.test(note)));
   assert.equal(info.home, home);
+  // 本地 MCP 入口：还没选主 Agent、也没有推荐时，启动参数里不带 --primary（面板会提示先选主 Agent）；注册状态的结论照常给出
+  assert.deepEqual([info.mcp.primary, info.mcp.args, info.mcp.command], [null, [info.mcp.file], info.node.path]);
+  assert.equal(info.mcp.registration.geminiDesktop, 'unverified');
 });
 
 test('向导：装了三个 Agent 且派发技能齐全——推荐 Antigravity 当主 Agent，分工把实现和评审分给两个命令行', () => {
@@ -484,7 +488,7 @@ test('向导：Codex / ZCode 也能当派发方——派发技能装在 Codex / 
   assert.ok(info.recommended.reasons.some((reason) => reason.startsWith('Antigravity 装有派发技能')), info.recommended.reasons.join('|'));
 });
 
-test('向导：Gemini 装了（应用包内置 agy）就能被派发，可被派发的对象里有它；它当派发方走本地 MCP 工具——注册状态看板不读，如实标为待确认', () => {
+test('向导：Gemini 装了（应用包内置 agy）就能被派发，可被派发的对象里有它；它当派发方走本地 MCP 工具——桌面端能否注册没有可靠依据，如实标为「未验证」并给可审阅的启动方式', () => {
   const home = tempDir('agent-board-wizard-');
   const { wizard, paths, apps } = build({ home, primaryAgent: 'antigravity' });
   installAntigravity(paths);
@@ -509,8 +513,22 @@ test('向导：Gemini 装了（应用包内置 agy）就能被派发，可被派
   assert.deepEqual([asPrimary.planFor, asPrimary.dispatchBlocked], ['gemini', null]);
   // 两个目标都没有模型记录：实现给排在前面的 Codex，查问题与评审给 ZCode
   assert.deepEqual(asPrimary.plan.dispatch.map((row) => [row.agentKey, row.canChangeAgent]), [['gemini', false], ['codex', true], ['zcode', true], ['zcode', true]]);
-  assert.ok(asPrimary.plan.dispatch.slice(1).every((row) => /Gemini 的本地 MCP 工具注册还没确认：在「Agent 接入」里按提示注册并确认后生效/.test(row.why)), JSON.stringify(asPrimary.plan.dispatch));
+  assert.ok(asPrimary.plan.dispatch.slice(1).every((row) => /Gemini 的本地 MCP 工具在它的客户端里注册与否未验证：见「5\. Agent 接入」里 Gemini 卡片的说明，确认后生效/.test(row.why)), JSON.stringify(asPrimary.plan.dispatch));
   assert.ok(!asPrimary.plan.dispatch.slice(1).some((row) => /派发技能包还没装/.test(row.why)), 'Gemini 不装技能包');
+  // 本地 MCP 入口：只给用户审阅的启动方式（主 Agent 身份固定在 --primary），注册状态如实为「未验证」，看板不读也不改 Gemini 的配置
+  const mcp = asPrimary.mcp;
+  assert.equal(mcp.name, 'agent-board');
+  assert.deepEqual(mcp.tools, [...TOOL_NAMES], '与 agent-board-mcp.mjs 实际暴露的工具一致');
+  assert.deepEqual(mcp.command, asPrimary.node.path);
+  assert.deepEqual(mcp.args, [mcp.file, '--primary', 'gemini']);
+  assert.equal(mcp.primary, 'gemini');
+  assert.ok(fs.existsSync(mcp.file) && mcp.file.endsWith('agent-board-mcp.mjs'), '启动参数指向仓库里真实存在的入口文件');
+  assert.deepEqual([mcp.registration.geminiDesktop, mcp.registration.agyMcp], ['unverified', 'antigravity-cli']);
+  assert.match(mcp.registration.detail, /agy mcp add.*Antigravity CLI.*不能据此宣称已注册到 Gemini 桌面/s);
+  assert.match(mcp.registration.quota, /不等于任务用的是 Gemini 桌面端的额度.*未验证/);
+  // 主 Agent 是别的端时：--primary 跟着当前主 Agent（或推荐）走；还没选主 Agent 也没有推荐时不带 --primary
+  assert.deepEqual(info.mcp.args, [info.mcp.file, '--primary', 'antigravity']);
+  assert.equal(info.mcp.primary, 'antigravity');
 
   // 推荐：Gemini 与 Codex 都装了——Gemini 能派给 Codex，原因里写明走 MCP、注册状态需确认
   const duoHome = tempDir('agent-board-wizard-');
@@ -522,7 +540,7 @@ test('向导：Gemini 装了（应用包内置 agy）就能被派发，可被派
   writeFile(path.join(duo.paths.geminiLogDir, 'diagnostic.log'), 'x');
   const recommended = duo.wizard.recommendPrimary(duo.wizard.scanAgents({ skills: skillsMissing }));
   assert.equal(recommended.key, 'gemini');
-  assert.deepEqual(recommended.reasons, ['Gemini 通过本地 MCP 工具派发（注册状态看板无法确认，需在「Agent 接入」里确认）；注册后可以把任务直接派给 Codex 的命令行', '这台机器上用过（有历史会话）', '已安装桌面应用']);
+  assert.deepEqual(recommended.reasons, ['Gemini 通过本地 MCP 工具派发（注册未验证：Gemini 桌面端能否注册本地 MCP 没有可靠依据，见「5. Agent 接入」里 Gemini 卡片的说明）；注册后可以把任务直接派给 Codex 的命令行', '这台机器上用过（有历史会话）', '已安装桌面应用']);
 
   // 用过 Gemini（数据目录在）但找不到 Gemini.app 里的 agy：不能被派发，提示里写明入口与指定的环境变量
   const missingHome = tempDir('agent-board-wizard-');

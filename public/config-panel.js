@@ -52,8 +52,8 @@
     gemini: { mark: 'G', name: 'Gemini' },
     claude: { mark: 'Cl', name: 'Claude Code' },
   };
-  /** 首页上各有一列的 Agent（与服务端一致）。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
-  const HOME_AGENTS = ['antigravity', 'codex', 'zcode'];
+  /** 首页上各有一列的 Agent（与服务端一致；Gemini 那一列只有客户端活动元数据，没有会话卡片）。Claude Code 只接入约定：看板不监控它的会话，首页没有它的列。 */
+  const HOME_AGENTS = ['antigravity', 'codex', 'zcode', 'gemini'];
   const MAX_PROJECTS = 20;
   /** 与服务端一致（服务端仍是最终判定）：可按任务调配的三个任务；不带某一步提交 = 该步恢复默认推荐。 */
   const DISPATCH_TASKS = ['implement', 'debug', 'review'];
@@ -63,6 +63,7 @@
     antigravity: '由主 Agent 亲自执行；模型需在 Antigravity 界面切换，看板无法代切。',
     codex: '派发脚本将通过 -m <模型>（选了推理强度则追加 -c model_reasoning_effort=<档位>）执行；未指定则沿用 Codex 默认配置。',
     zcode: '派发脚本会按这里的模型与推理强度给被派发的 ZCode 会话指定（走 ZCode 自带的应用协议）；协议不可用或这个模型在 ZCode 里不可选时，沿用 ZCode 自己的默认模型。',
+    gemini: '派发走 Gemini.app 内置 agy 的 ACP 协议建原生会话；但看板当前没有可信的 Gemini 桌面侧会话列表，client-required 把任务派给 Gemini 会在发送前阻断、任务不发出（把这一步改由主 Agent 自己执行）；未指定模型则用 Gemini 的默认模型',
   };
   const AGENT_KEYS = Object.keys(AGENT_META);
 
@@ -312,18 +313,22 @@
     return list;
   }
 
-  /** 这一端在协作里能扮演的角色。四端都能当派发方；Antigravity 没有命令行，只能当派发方、不能被派发；Gemini 当派发方走本地 MCP 工具（注册状态看板不读）。 */
+  /** 这一端在协作里能扮演的角色。四端都能当派发方；Antigravity 没有命令行，只能当派发方、不能被派发；Gemini 当派发方走本地 MCP 工具（桌面端能否注册没有可靠依据，如实标「未验证」），
+   *  作为派发目标时缺省的 client-required 模式没有桌面侧会话列表可核对，会在发送前阻断。 */
   function scanRole(agent) {
     const parts = [];
     if (agent.dispatch) {
       const targets = agent.dispatch.targets.map((key) => AGENT_META[key].name).join('、');
       if (!targets) parts.push('其它 Agent 的命令行都不可用，暂时没有可派发的对象');
-      else if (agent.dispatch.entry === 'mcp') parts.push(`通过本地 MCP 工具派发（注册状态看板不确认，需在「Agent 接入」里确认）：注册后可以把任务派给 ${targets} 的命令行`);
+      else if (agent.dispatch.entry === 'mcp') parts.push(`通过本地 MCP 工具派发（注册未验证：Gemini 桌面端能否注册本地 MCP 没有可靠依据，见「5. Agent 接入」里 Gemini 卡片的说明）：注册后可以把任务派给 ${targets} 的命令行`);
       else if (agent.dispatch.skillsInstalled) parts.push(`装有派发技能：可以把任务派给 ${targets} 的命令行`);
       else parts.push(`支持安装派发技能：装上后可以把任务派给 ${targets} 的命令行`);
     }
-    if (agent.canReceiveDispatch) parts.push('命令行可被派发任务');
-    else if (agent.installed && agent.cli === null) parts.push('没有命令行，不能被派发（只能当派发方，或手动打开使用）');
+    if (agent.canReceiveDispatch) {
+      parts.push(agent.key === 'gemini'
+        ? '可作为派发目标，但缺省的 client-required 模式没有桌面侧会话列表可核对，会在发送前阻断（首页 Gemini 列有说明）'
+        : '命令行可被派发任务');
+    } else if (agent.installed && agent.cli === null) parts.push('没有命令行，不能被派发（只能当派发方，或手动打开使用）');
     return parts.length ? `${parts.join('；')}。` : '只能手动打开使用：不能派发任务，也不能被派发。';
   }
 
@@ -414,7 +419,7 @@
     }
     const badge = primaryStatus();
     sectionHead(section, 'cpu', 'cfg-h-primary', '2. 选择主 Agent', chip(badge.label, badge.tone));
-    section.append(note('主 Agent 负责理解需求、拆分任务、验收结果，并把进展写回共享记忆；它可以把任务直接派给其它 Agent 的命令行。三端都能当主 Agent，装好派发技能后即可派发（Antigravity 没有命令行，只能当派发方、不能被派发）；派发只允许一层，被派发出去的会话是执行者，不能再派发。推荐只是按本机情况给出的建议，由你决定，随时可以改。'));
+    section.append(note('主 Agent 负责理解需求、拆分任务、验收结果，并把进展写回共享记忆；它可以把任务直接派给其它 Agent 的命令行。四端都能当主 Agent：Antigravity、Codex、ZCode 装好派发技能后即可派发；Gemini 走本地 MCP 工具，Gemini 桌面端能否注册没有可靠依据（未验证，见「5. Agent 接入」里 Gemini 卡片的说明）。Antigravity 没有命令行，只能当派发方、不能被派发；派发只允许一层，被派发出去的会话是执行者，不能再派发。推荐只是按本机情况给出的建议，由你决定，随时可以改。'));
     const installed = wizard.agents.filter((agent) => agent.installed);
     if (!installed.length) {
       section.append(note('没有检测到任何 Agent。装好任意一端后点「重新检测」。', 'error'));
@@ -1113,8 +1118,40 @@
     }
     if (kind === 'zcode') card.append(note('全局文件对 ZCode 的所有项目生效，通常用这一个就够了；需要按项目写入时见「7. 按项目接入」。'));
     if (kind === 'claude') card.append(note('Claude Code 把这个文件当作全局指令，对所有项目生效。它只在这里接入约定：不能选作主 Agent，也不参与分工与派发；看板不监控它的会话，首页没有它的列。'));
+    if (kind === 'gemini') card.append(mcpBlock());
     if (pending?.kind === 'global' && pending.target === kind) card.append(globalConfirm(pending, kind));
     return card;
+  }
+
+  /** Gemini 当主 Agent 时的派发入口：Agent Board 的本地 stdio MCP 服务。注册状态如实标「未验证」——看板不读、不改 Gemini 的任何配置，
+   *  只给一段可审阅的启动方式（与 agent-board-mcp.mjs 的用法一致）。结论来自服务端的 inspect()，不在这里自己推断。 */
+  function mcpBlock() {
+    const block = el('div', 'cfg__mcp');
+    block.append(titled('h4', 'cfg__title', 'bolt', '派发入口：本地 MCP 工具'));
+    const mcp = wizardOf()?.mcp;
+    if (!mcp) {
+      block.append(note('本地 MCP 入口的启动方式没有检测出来（当前运行的服务端较旧）：重启服务后点「重新检测」。', 'blocked'));
+      return block;
+    }
+    const rows = [
+      ['MCP 服务', mcp.name, 'off'],
+      ['工具', mcp.tools.join('、'), 'off'],
+      ['Gemini 桌面端注册', '未验证', 'blocked'],
+      ['额度归属', '未验证', 'blocked'],
+    ];
+    if (!mcp.primary) rows.push(['主 Agent', '尚未选择：先到「2. 选择主 Agent」里选好，启动参数才完整', 'blocked']);
+    block.append(factList(rows));
+    block.append(note(mcp.registration.detail, 'blocked'));
+    block.append(note(`额度归属：${mcp.registration.quota}。`, 'blocked'));
+    // 可审阅的启动配置：只是给用户看的文本，看板不会写进任何客户端
+    const details = el('details', 'cfg__preview');
+    const summary = el('summary');
+    summary.append(icon('chev'), text('span', '', '审阅 MCP 启动配置（看板不会自动写入任何客户端）'));
+    const config = { mcpServers: { [mcp.name]: { command: mcp.command, args: mcp.args } } };
+    details.append(summary, text('pre', 'cfg__pre', JSON.stringify(config, null, 2)));
+    block.append(details);
+    block.append(note('主 Agent 身份由启动参数 --primary 固定在入口上下文，并与分工路由核对；工具参数里自报的主 Agent 不作为授权。是否注册、如何注册由你在 Gemini 客户端里确认。'));
+    return block;
   }
 
   /** 写入全局指令文件前的确认：说明只动标记之间的内容、先备份。backTo 是取消后焦点回到的那颗按钮。 */
@@ -1312,7 +1349,7 @@
     }
 
     section.append(
-      text('p', 'cfg__desc', '把共享记忆规则、同步技能和 Codex / ZCode 派发技能装进 Antigravity 的插件目录；两个派发技能同时装进 Codex 与 ZCode 读取技能的用户级技能目录，这样无论主 Agent 选哪一端，都能把任务直接派给其它 Agent 的命令行。派发只允许一层：被派发出去的会话是执行者，不能再派发（派发脚本会拒绝）。换机或重装时不用手动配置。Codex 与 ZCode 不装共享记忆规则和同步技能：它们靠各自的全局指令文件遵循共享记忆（见「Agent 接入」）。'),
+      text('p', 'cfg__desc', '把共享记忆规则、同步技能和 Codex / ZCode 派发技能装进 Antigravity 的插件目录；两个派发技能同时装进 Codex 与 ZCode 读取技能的用户级技能目录，这样无论主 Agent 选哪一端，都能把任务直接派给其它 Agent 的命令行。派发只允许一层：被派发出去的会话是执行者，不能再派发（派发脚本会拒绝）。换机或重装时不用手动配置。Codex 与 ZCode 不装共享记忆规则和同步技能：它们靠各自的全局指令文件遵循共享记忆（见「Agent 接入」）。Gemini 不装技能包：它当主 Agent 时走本地 MCP 工具，桌面端能否注册未验证（见「5. Agent 接入」里 Gemini 卡片的说明）。'),
       fileLine('folder', skills.pluginDir, 'Antigravity 插件目录：'),
     );
     if (skills.agentsDir) section.append(fileLine('folder', skills.agentsDir, 'Codex / ZCode 技能目录：'));
