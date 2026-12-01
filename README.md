@@ -1,6 +1,6 @@
 # Agent Board · 多 Agent 实时进度监控看板
 
-本机轻量看板：把 **Antigravity / Codex / ZCode（智谱）** 三个 Agent 的任务进度与 `~/.ai-memory` 共享记忆聚合到一个页面，SSE 秒级推送。
+本机轻量看板：把 **Antigravity / Codex / ZCode（智谱）/ Gemini** 四个 Agent 的任务进度与 `~/.ai-memory` 共享记忆聚合到一个页面，SSE 秒级推送（Gemini 那一列目前只有客户端活动元数据，没有会话卡片；四端都可以当主 Agent，见「四个 Agent 的主 Agent 规则」）。
 每张运行中的卡片顶部实时显示它此刻在做什么（正在思考 / 正在修改文件 / 正在执行命令 / 等待用户输入 …）、这一阶段已经持续了多久、日志最近一次写入是多久之前，耗时过长会提醒，见「实时阶段」。
 纯 Node.js 内置模块 + 原生 HTML/CSS/JS，**零第三方 npm 依赖**；监控用到的数据源**始终只读**。
 
@@ -94,7 +94,7 @@ node server.mjs
 | 步骤 | 做什么 | 依据（全部只读） |
 | :--- | :--- | :--- |
 | **1. 环境扫描** | 各端一张卡片：数据目录、桌面应用（仅 macOS）、命令行入口、有没有历史会话；并写明这一端能把任务派给谁、能不能被派发；装了但找不到命令行的端，卡片下方写明怎么让它能被找到（按这台机器的平台：装在哪、用哪个环境变量指定） | 目录与文件的存在性检查。可执行文件按「环境变量指定 → 应用包内置 → 用户目录 → `PATH`」查找（Windows 上 Codex 在 `PATH` 之后还补查 npm 全局目录与 WinGet 的 Links 目录），找不到如实显示「未找到」 |
-| **2. 选择主 Agent** | 推荐一个主 Agent 并列出理由，也可以自己选；点「保存为主 Agent」生效，随时可改 | 上一步的结果：能不能派发、可派发的对象有几个、用过没有、有没有桌面应用。三端都能当主 Agent；Antigravity 可派发的对象最多（它自己没有命令行，不能被派发），所以通常推荐它 |
+| **2. 选择主 Agent** | 推荐一个主 Agent 并列出理由，也可以自己选；点「保存为主 Agent」生效，随时可改 | 上一步的结果：能不能派发、可派发的对象有几个、用过没有、有没有桌面应用。四端（Antigravity、Codex、ZCode、Gemini）都能当主 Agent；Antigravity 可派发的对象最多（它自己没有可调用的原生建会话协议，不能被派发），所以通常推荐它；Gemini 当主 Agent 走本地 MCP 工具，桌面端能否注册未验证 |
 | **3. 模型与分工** | 顶部徽章显示「使用默认推荐」或「已自定义分工（N 项）」。四张任务步骤卡片：①理解需求 · 拆分任务 · 验收结果 · 写回共享记忆——固定由主 Agent 执行（虚线卡片，不能换执行 Agent，但用的模型与推理强度可以自己选，选的写进分工路由供主 Agent 参考）；②实现类任务；③查问题 · 解决 bug；④只读排查 · 代码评审——后三步各有「执行 Agent / 使用模型 / 推理强度」三个下拉，可按任务调配：执行 Agent 可选主 Agent 亲自执行或可被派发的目标（不可选的原因分三种写明：本机没有可派发的对象、这一端没有命令行不能被派发、这一端的命令行不可用，后两种附「怎么让命令行能被找到」的办法），模型随所选端联动（近期用过的带速度 / 次数 / 强度元数据，目录里没有的单独标注），推理强度只在模型有多个档位时出现。改完点「保存分工配置」；与默认推荐不同的步骤标「已调配」并可单独「恢复默认」 | 各 Agent 自带的模型目录，加上本机日志里出现过的模型元数据：模型名、推理强度、次数、速度、最近使用时间（见下方「模型清单是怎么来的」）；默认推荐按固定规则计算并写明依据 |
 | **4. 建立共享记忆** | 检测记忆目录（默认 `~/.ai-memory`：`MEMORY.md` + `projects/`）是否就绪，缺了点「初始化标准模板」；也可以改成主目录内的其它目录 | 目录存在性 |
 | **5. Agent 接入** | 四张卡片（Antigravity、Codex、ZCode、Claude Code）同一种样式：状态 → 生效的文件 → 需要你做的事。按钮只有四种：写入约定 / 追加托管块 / 更新托管块 / 更新规则文件。Claude Code 只在这一步接入约定：全局指令文件是 `~/.claude/CLAUDE.md`，没有这个文件时显示「未接入」；它不能选作主 Agent，也不参与分工与派发，看板不监控它的会话。卡片下方的「首页展示」用来勾选哪些 Agent 在首页占一栏（至少留一个）：只改看板自己的 `config.json`，点「保存首页展示」即生效，不需要确认 | 指令文件里有没有约定、托管块与当前模板是否一致；Antigravity 另看技能包里的规则文件；Claude Code 只看 `~/.claude/CLAUDE.md` 这一个文件，`~/.claude` 下的其它文件不读 |
@@ -136,7 +136,7 @@ node server.mjs
 
 「3. 模型与分工」里按任务调配并保存后（`set-dispatch-plan`，存在看板 `config.json` 的 `dispatchPlan` 字段，只含调配过的任务）：向导把已保存且当前主 Agent 下合法可用的调配套用到对应步骤上（标记「已调配」），目标 CLI 不可用或主 Agent 换成不可派发端时安全回退到默认推荐并写明原因；与默认推荐一致的步骤不写入（等于恢复默认推荐）。装了技能包时，看板还会把路由镜像到各安装位置：Antigravity 插件根目录一份 `dispatch-plan.json`，`~/.agents/skills/` 里每个派发技能包的 `scripts/` 下各一份（只有主 Agent 与各任务派给哪端、用什么模型，绝无凭据）。派发脚本先找脚本同目录的那份，没有再找插件根：Codex 派发脚本带 `--task <implement|debug|review>` 时按它选模型与推理强度（`-m` / `-c model_reasoning_effort=…`），ZCode 的派发脚本带 `--task` 时由派发助手按同一路由给被派发的会话指定模型与推理强度（ZCode 命令行本身没有指定模型的参数，走的是 ZCode 自带的应用协议，见下方「按路由给 ZCode 会话指定模型」）。没有可派发的对象时（其它 Agent 未安装或命令行不可用），三个任务的 Agent 下拉禁用（由主 Agent 自己执行），但仍可调配它用的模型；Antigravity 没有命令行，只能当派发方，不会出现在执行 Agent 的可选项里。
 
-三端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从用户级技能目录 `~/.agents/skills/` 读取，所以两个派发技能在两处各装一份。
+四端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从用户级技能目录 `~/.agents/skills/` 读取，所以两个派发技能在两处各装一份；Gemini 走 Agent Board 的本地 stdio MCP 服务（`agent-board-mcp.mjs`，见「四个 Agent 的主 Agent 规则」）。
 
 **从 Codex 里派发**：Codex 默认的沙箱（只读，或工作区可写但不联网）不允许被派发的命令行联网、也不允许它写自己的会话目录（`~/.zcode` / `~/.codex`），派生命令会被拦（实测报错是 `Operation not permitted` 与 `can't create temp file for here document`）。这时需要在 Codex 里批准这一条命令在沙箱外运行，或以允许联网与写入的权限启动 Codex；派发技能说明里写了让主 Agent 这样申请。
 
@@ -160,6 +160,38 @@ node server.mjs
 **防循环派发**：派发只在「主 Agent → 执行者」这一层生效。派发脚本启动被派发的会话时设置环境变量 `AGENT_BOARD_DISPATCHED`（值是调用方经 `--primary` 声明、并已与分工路由核对过的入口身份）与 `AGENT_BOARD_DISPATCH_DEPTH`，并在任务说明前加一段「你是被派发的执行者，只完成本任务，不要再派发」的前言；环境里已经有 `AGENT_BOARD_DISPATCHED` 的会话再调用任何派发脚本都会被直接拒绝（只读的 `list-*` 除外）。技能说明与共享记忆规则里也写明「只有主 Agent 发起派发」。 PowerShell 版派发脚本（仅 Windows 安装）同样有这道拦截与环境标记；前言在 Windows 上对单行的任务说明用空格接上、多行的空一行。PowerShell 版已在 Windows 上用假的 `codex` / `node` 桩验证通过（Windows 10、Windows PowerShell 5.1）；真实的派发仍没有在 Windows 上跑过。
 
 **入口身份 `--primary`（必填）**：派发脚本（Codex / ZCode 两个技能包，bash 与 PowerShell 版一样）都必须带 `--primary <codex|zcode|gemini|antigravity>`，按**调用方当前所在的客户端**固定填写——从 Codex 里调用填 `codex`，从 ZCode 里填 `zcode`，从 Gemini 里填 `gemini`，从 Antigravity 里填 `antigravity`；技能说明里的示例也是这么写的。脚本把它原样透传给统一入口（`native-dispatch-cli.mjs dispatch --primary …`）或派发助手（`zcode-dispatch.mjs … --primary …`），由入口与分工路由里的 `primaryAgent` 核对，一致才发出。身份**不从路由文件里读、不由任务说明自报、也不从 Agent Board MCP 的工具参数里接收**——同一个技能包可以由不同的主 Agent 读取，只有调用方自己知道自己在哪一端；Agent Board 的 MCP 服务（`agent-board-mcp.mjs`）同理，注册命令里固定带 `--primary <身份>`，缺失或不合法时服务不起。缺失或不合法 → 参数错误（退出码 2），什么都不启动（ZCode 版在这之前也不建入口软链接、不写 `~/.zcode`）；与路由里的主 Agent 不一致 → 阻断（退出码 6），任务不发出。显式 `--board-visible` 的旧无头方式不经过入口，脚本自己核对：路由文件读不到或没选主 Agent 时同样阻断（退出码 6），不再静默回落。这是本机的编排约定，不是操作系统级鉴权：它约束的是本机路由与「只派一层」，不是对调用方的系统级认证。
+
+**四个 Agent 的主 Agent 规则**：Agent 注册表里四端 `antigravity | codex | zcode | gemini` 完全同级，都可以在「2. 选择主 Agent」里选为主 Agent，没有给 Gemini 单独定的规则；差别只在「能不能作为派发目标」和「当主 Agent 时从哪个入口派发」：
+
+| Agent | 能当主 Agent | 能被派发 | 原生会话协议（会话类型） | 当主 Agent 时的派发入口 |
+| --- | --- | --- | --- | --- |
+| Antigravity | 是 | **否**（没有可调用的原生建会话协议，不能被虚构成已满足 `client-required` 的目标端） | — | 插件目录里的派发技能 |
+| Codex | 是 | 是 | Codex 自带的 `app-server`（thread） | `~/.agents/skills/` 里的派发技能 |
+| ZCode | 是 | 是 | ZCode 自带的 `app-server --stdio`（session） | `~/.agents/skills/` 里的派发技能 |
+| Gemini | 是 | 协议上可以（Gemini.app 内置 `agy` 的 ACP，conversation），但 `client-required` 要的桌面侧会话列表当前没有，派给它的任务会在发送前阻断 | 同左 | Agent Board 的本地 stdio MCP 服务 `agent-board-mcp.mjs`（工具 `dispatch_agent` / `get_dispatch_status` / `get_dispatch_result`）；Gemini 桌面端能否注册本地 MCP **未验证** |
+
+主 Agent 负责理解需求、拆分任务、按 `effective` 分工派发、跟踪与汇总；规划、派发说明、状态跟踪和汇总消耗的是**主 Agent 自己的额度**，目标 Agent 执行任务消耗的是**目标 Agent 自己的额度**；Agent Board 的本地路由、MCP 通信和会话 ID 传递本身不产生模型 Token。防循环规则对四端一样：只有根会话里的主 Agent 能发起派发，被派发出来的会话只是执行者（`AGENT_BOARD_DISPATCHED`）。所有入口都要带调用方固定的入口身份 `--primary`（见上一段），这是本机的编排约定，不是操作系统级鉴权。
+
+**入口命令**（都要求 `--primary`，缺失 / 不合法 → 退出码 2，什么都不启动）：
+
+- Codex / ZCode 当主 Agent：`~/.agents/skills/delegate-to-<目标>/scripts/<目标>-dispatch.sh exec --primary <你的身份> [--task implement|debug|review] [--cwd DIR] [--write] [--out FILE] [PROMPT|-]`（Windows 是同名 `.ps1`；技能说明里的示例按你所在的客户端填好了身份）。
+- 统一派发入口（技能脚本内部转到的就是它）：`node native-dispatch-cli.mjs dispatch --primary <身份> --target <codex|zcode|gemini> --task <implement|debug|review> --prompt-file FILE [--workspace DIR] [--model 模型] [--effort 档位] [--json]`，以及 `status` / `result --dispatch-id ID`。任务说明只走 `--prompt-file` 或标准输入，不进命令行参数。
+- Gemini 当主 Agent：`node agent-board-mcp.mjs --primary gemini`（stdio MCP；缺 `--primary` 时服务不起）。看板只给一段可审阅的启动配置，不读、不改 Gemini 的任何配置；`agy mcp add` 管理的是 Antigravity CLI 的配置，不能据此说已注册到 Gemini 桌面。
+
+**原生会话可见性（缺省 `client-required`）**：一次派发只有在目标端**原生创建出持久会话、拿到原生会话 ID，并在目标客户端自己的列表里确认收录**之后才算成功。状态分两层：`clientVisibility` 取 `created`（协议已返回会话 ID）/ `confirmed`（客户端列表里确认到了）/ `unconfirmed`（建了但当前版本确认不了列表，只能展示为「待客户端确认」，不能报成功）；派发结果 `status` 取 `created` / `running` / `completed` / `blocked` / `failed`。各端「客户端列表」的可信依据只读结构列、不读标题与正文：Codex 是 `~/.codex/sqlite/codex.db` 的 `local_thread_catalog` 加 `~/.codex/state_5.sqlite` 的 `threads`（未归档、没有父线程、来源在桌面列表范围内、工作区一致），ZCode 是 `~/.zcode/v2/tasks-index.sqlite` 的 `tasks`（未归档、未删除、工作区一致）；Gemini 当前没有可信的桌面侧列表（Gemini.app 的本地数据库含账号信息，看板不读）。库不存在、结构不认识、ID 不在列表里，一律按「确认不了」处理。
+
+阻断（退出码 6，任务不发出、不回退）的原因码是封闭集合，页面与 MCP 按码给下一步提示：`request_invalid` 请求不合法 · `not_primary_agent` 不是主 Agent 或已在被派发的会话里 · `adapter_missing` 没有这一端的适配器 · `cli_missing` 目标端的命令行或应用包不存在 · `protocol_unsupported` 原生协议不可用 · `auth_unavailable` 目标端未登录 · `model_unavailable` 指定模型不可选 · `conversation_not_persisted` 原生会话没有进入目标客户端的会话列表 · `native_session_missing` 适配器没有返回原生会话 ID · `client_visibility_unconfirmed` 无法确认出现在目标客户端的列表里（桌面索引库不存在、结构不兼容、读不了等）· `dispatch_failed` 任务发送或执行失败 · `timeout` 等待超时 · `cancelled` 被中止 · `adapter_error` 适配器内部错误。此外：派发记录目录写不进去、路由给自己的任务（不创建派发，由主 Agent自己做）、派给 Antigravity（它不是派发目标）也都在发送前拦下。
+
+**普通 CLI 不满足强保证**：`codex exec` 建的线程、ZCode 无头命令行的 rollout、Agent Board 的看板卡片、临时 Markdown 文件，都只证明「命令行 / 看板看得见」，不等于任务进了目标客户端的会话列表；app-server 自己的 `thread/list` / `session/list` 也只证明它自己的存储。所以 `client-required` 下这些路径不能作为成功回退：原生协议不可用、拿不到原生会话 ID、确认不了客户端列表，都在发送前阻断。只有显式选择看板可见模式（派发脚本加 `--board-visible`，统一入口 `--visibility board-visible`）才用旧的命令行方式，并明确不确认客户端列表。
+
+**Gemini 与 Antigravity 的独立额度**：两端即使显示同名模型，`agent` 维度与额度统计也各自独立、不合并——Gemini 首版只读 Gemini.app 诊断日志里的元数据（额度 / 会话相关组件的事件次数、日志文件个数与时间），不产生会话卡片；诊断日志里没有稳定的 token 用量与额度数值，所以用量面板的 Gemini 一栏如实标「用量未提供」、不计入速率样本，不拿 0 冒充统计结果。Antigravity 只在触发过「额度用尽」时显示触发与预计重置时刻；中转 / 自定义提供方查不到余量时标「未提供」。Gemini.app 内置 `agy` 跑了任务，不等于用的是 Gemini 桌面端的额度，归属**未验证**。
+
+**已实现 / 未确认 / 阻断范围**（自动化测试只用假的原生协议服务器，不启动真实 Agent 会话）：
+
+- 已实现（假协议下回归通过）：四端注册表与统一派发接口；Codex / ZCode / Gemini 适配器都能解析原生会话 ID；缺原生会话 ID、协议不可用、模型不可用、认证不可用均阻断；`client-required` 不调用普通 CLI 回退；MCP 工具返回统一结果；Gemini 与 Antigravity 的额度与状态不合并；所有入口的 `--primary` 身份与防循环。
+- 未确认（需要你用一次可丢弃的任务在真实客户端里验收，步骤见 [`docs/superpowers/acceptance/native-client-visibility.md`](docs/superpowers/acceptance/native-client-visibility.md)）：Codex app-server 建的线程是否在当前桌面版本的历史 / 任务列表里即时可见；ZCode 桌面端任务列表是否出现派发的会话；Gemini 的 ACP 会话是否会持久化到 Gemini 客户端列表、Gemini 桌面端能否注册本地 stdio MCP、`agy` 任务的额度归属；各客户端升级后原生协议字段是否变化。
+- 当前确定阻断：派给 Gemini（没有可信的桌面侧列表）；派给 Antigravity（不是派发目标）；目标端的桌面索引库不存在 / 结构不兼容 / ID 不在列表 / 已归档 / 子线程 / 工作区不一致；记录目录不可写；不是主 Agent 或已在被派发的会话里；路由给自己的任务。
+- 只传必要的上下文：适配器发给目标端的是任务说明加一段执行者前言（指向共享记忆文件的路径，不复制日志）；持久会话的历史上下文会让目标端后续轮次的输入 Token 变多。
 
 切换执行 Agent 时，模型下拉会自动预选该端在这一任务下的推荐模型（服务端按「实现取最快、查问题取推理最强、评审取用得最多」计算），可继续改选。旧版按 Agent 勾选的「派发偏好」（`dispatchModels`）仍被读取：默认推荐里的模型按偏好给出（实现用偏好里最快的、查问题用推理最强的、评审与主 Agent 自己执行用默认的），并继续镜像到各派发技能包的 `scripts/dispatch-models.json`。
 
@@ -278,7 +310,7 @@ node server.mjs
   - **tab 上的状态行**：每个 tab 标题下有一行该步的状态（「已安装 N/3」「当前：X / 尚未选择」「使用默认推荐 / 已自定义分工（N 项）」「已接入 N/4」「命令行依赖 N/3 就绪」等），与区块标题上的徽章是同一份文字和颜色，不点进去也能看到哪一步还差什么。
   - **键盘**：Tab 键进入 tab 列表后只有当前 tab 一个停靠点；↑ ↓ ← → 在 tab 间移动并直接选中，Home / End 跳到首尾，焦点跟着走；再按 Tab 进入右侧内容。
   - **1. 环境扫描**：各端一张卡片（数据目录、桌面应用、命令行、历史记录），下面写明这一端能把任务派给谁、能不能被派发；另写明看板与派发脚本用的 Node 在哪。
-  - **2. 选择主 Agent**：三张单选卡片，推荐的带「推荐」徽章并列出理由；选定后点「保存为主 Agent」。
+  - **2. 选择主 Agent**：每台检测到的 Agent 一张单选卡片（最多四张：Antigravity、Codex、ZCode、Gemini），推荐的带「推荐」徽章并列出理由；选定后点「保存为主 Agent」。
   - **3. 模型与分工**：顶部徽章显示「使用默认推荐」或「已自定义分工（N 项）」。四张任务步骤卡片：第 1 步「理解需求 · 拆分任务 · 验收结果 · 写回共享记忆」固定由主 Agent 执行（虚线卡片 +「主 Agent 固定」徽章：没有执行 Agent 的下拉，但有「使用模型 / 推理强度」下拉；选的存进分工配置的 `orchestrate` 并镜像到分工路由，供主 Agent 做统筹时参考——看板无法代切模型）；第 2–4 步（实现类任务 / 查问题 · 解决 bug / 只读排查 · 代码评审）顶行是标题、状态标签（「默认推荐」或「已调配」）与行内「恢复默认」按钮，下面是「执行 Agent / 使用模型 / 推理强度」三个下拉：执行 Agent 可选主 Agent 亲自执行或可被派发的目标（推荐项带「推荐」，不可用的端禁用并写明原因，没有命令行的 Antigravity 显示「没有命令行，不能被派发」；没有可派发的对象时整个下拉禁用、由主 Agent 自己执行，并写明真实原因）；模型随所选端联动，近期用过的带速度 / 次数 / 推理强度元数据，已选但不在目录的单独一组防止静默丢失；推理强度只在模型有多个可选档位时出现。修改后卡片带高亮边框、重新渲染时焦点回到触发变更的下拉；底部「保存分工配置 / 恢复全部默认 / 撤销未保存修改」。原先占满屏幕的三张「各 Agent 可用的模型」复选框卡片改为默认折叠的参考区（各端可用模型概览、「哪些模型适合做什么」、近期用过的模型与统计口径）。
   - **4. 建立共享记忆**：检测目录、`MEMORY.md`、`projects/` 是否就绪；缺什么可点「初始化标准模板」补齐，已有文件不会被覆盖。可改为自定义目录（须在主目录内、不在敏感路径下），保存后立即按新目录重新检测。
   - **5. Agent 接入**：各端用同一种卡片——状态 → 生效的文件 → 需要你做的事，同一种状态在各端的含义和颜色都一样。按钮随状态变化：「写入约定」（文件不存在）、「追加托管块」（文件里已有手写的约定，原文保留，只在末尾追加）、「更新托管块」（托管块过期，只替换两个标记之间的内容）；Antigravity 经技能包接入时是「更新规则文件」。卡片下方的折叠面板解释「什么是托管块」，再往下的折叠块可预览将写入的约定（标记块内容）。第四张卡片是 Claude Code（全局指令文件 `~/.claude/CLAUDE.md`，本机没有这个文件时显示「未接入」，点「写入约定」并确认后新建；它只在这里接入约定，不能选作主 Agent，也不参与分工与派发，看板不监控它的会话）。卡片下方的「首页展示」是三个带 Agent 标识的复选框（Antigravity、Codex、ZCode）加「保存首页展示」：勾选的端在首页各占一栏，取消勾选的从任务看板、快捷跳转与用量看板里摘掉，至少留一个；状态行写明已保存的是什么、保存后会变成什么，全部勾选或与已保存的一致时按钮禁用。它只改看板自己的 `config.json`，不走确认块。
@@ -357,7 +389,7 @@ node server.mjs
     - ZCode 的提示词只能经参数传给 `zcode.cjs`：Windows 命令行有约 32K 字符的上限，超过时脚本直接报错；`AGENT_BOARD_NODE` 指向 `.cmd` / `.bat` 包装的 Node（例如 ZCode 自己的 node-fallback）而任务说明又有多行时，同样会被 `cmd.exe` 在换行处截断，脚本直接报错而不是让任务悄悄丢掉——这时请把 `AGENT_BOARD_NODE` 指向 `node.exe`。
     - Antigravity 在 Windows 上用 PowerShell 执行命令（依据是其程序文件里只有 `powershell.exe` / `pwsh.exe` / `COMSPEC` 的字符串、没有 bash；没有在真实派发中验证）。
     - 派发技能在 Windows 上能否被 Antigravity 读到插件目录 `~/.gemini/config/plugins`：这个目录是 Antigravity 自己在首次运行时创建的，与 macOS 相同，但没有验证它是否加载了其中的技能。
-  - 三端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从 `~/.agents/skills/` 读取。共享记忆规则与同步技能只有 Antigravity 的版本，Codex 与 ZCode 靠各自的全局指令文件遵循共享记忆。Antigravity 没有命令行，只能当派发方。派发只允许一层（见「防循环派发」）。
+  - 四端都能当主 Agent 发起派发：Antigravity 从插件目录读取派发技能，Codex 与 ZCode 从 `~/.agents/skills/` 读取，Gemini 走本地 MCP 服务 `agent-board-mcp.mjs`（桌面端能否注册未验证）。共享记忆规则与同步技能只有 Antigravity 的版本，Codex 与 ZCode 靠各自的全局指令文件遵循共享记忆。Antigravity 没有命令行，只能当派发方。派发只允许一层（见「防循环派发」）。
   - 刚启动或重启后，今天的使用次数与速度要等用量采集读完当天日志才补全，期间页面会提示「用量登记还在读取」。
 - **「刚启动」占位卡片靠进程名识别**：ZCode CLI 一启动会把进程名改成 `zcode-cli`（旧版不改名的按入口脚本名识别）。被派发的 CLI 会话因此能在约 2 秒内出现在看板上，不用等第一条模型调用结束；卡片上写明「CLI 进程已启动，等待第一条模型调用记录」。ZCode 桌面端自己托管的会话、以及用别的方式启动的进程不在识别范围内，仍要等日志里出现记录。
 - **用量面板是「日志里有什么就显示什么」**，不查询提供方接口，由此带来几点限制：
@@ -368,4 +400,5 @@ node server.mjs
   - ZCode 单条记录超过 4MB 时跳过，不计入统计（实测单条不超过几 MB）。
 - 从 v1.0.0 升级到带更新提示条的版本时，已打开的旧页面不会出现提示条，需要手动刷新一次。
 - 从 v1.5.0 及更早的版本升级到 v1.6.0：已装过派发技能包的机器，需要在「记忆配置 → 6. 安装技能包」勾选「覆盖已有自定义文件」重装一次——技能说明与派发脚本都换了新版，Codex / ZCode 当主 Agent 时用的那一份要装进新位置 `~/.agents/skills/`。v1.6.1 的共享记忆规则多了一句「统筹阶段建议用第 1 步选的模型」，已装过的机器同样要覆盖重装一次；v1.6.2 的两个派发技能说明多了一条「在受限沙箱里怎么办」，也要重装一次。v1.6.4 让派出去的会话真的用面板上配的模型：ZCode 派发技能包多了一个派发助手 `zcode-dispatch.mjs`，两个派发脚本都改成按 `effective`（含默认推荐）取模型——升级后同样要在「6. 安装技能包」勾选覆盖重装（两个派发技能都变了），路由文件里的 `effective` 在重启后自动补上。v1.6.3 让主 Agent 按分工自动派发：托管块多了一条「按分工路由派活」，两个派发技能说明与 Antigravity 的共享记忆规则也换了——升级后到「5. Agent 接入」对 Codex、ZCode 点「更新托管块」（Claude 可选；Antigravity 经插件接入，走第 6 步），再到「6. 安装技能包」勾选覆盖重装；路由文件里的 `effective` 在看板重启后 15 秒内自动补上，不用手动操作。
+- 升级到带多主 Agent 原生派发的版本：派发脚本与两个派发技能的说明都换了新版（入口身份 `--primary` 必填，缺省走目标端的原生会话协议），已装过派发技能包的机器同样要在「记忆配置 → 6. 安装技能包」勾选「覆盖已有自定义文件」重装一次，否则新的技能说明会配着旧脚本（旧脚本不认 `--primary`）；显式 `--board-visible` 的旧方式在分工路由读不到或没选主 Agent 时改为阻断（退出码 6），不再静默回落。给 Gemini 注册过本地 MCP 服务的，注册命令里要补上 `--primary gemini`（缺失时服务不起）。
 - 后台托管与「添加到程序坞」都没有代为安装：`./start.sh --install-launchd` 会写入 `~/Library/LaunchAgents/`，是否启用由你决定。
