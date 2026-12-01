@@ -13,10 +13,14 @@
  *  3. 有效可见性在调用适配器之前就固定为两者中更严的那个：client-required 下适配器必须在发送任务之前执行闸门，不能先发出再改口。
  *  4. client-required：没有原生会话 ID（只有 rollout 文件、临时 Markdown、看板卡片 ID 的「伪会话」）= 阻断；会话已创建但没法在
  *     目标客户端的列表里确认 = 「待客户端确认」（blocked + pendingClientConfirmation）。confirmed 必须写明依据的是哪一个桌面侧
- *     会话列表（visibilitySource）：目标端自己的 CLI / app-server 会话库（agy conversations list、thread/list、session/list）不算证据。
+ *     会话来源（visibilitySource），而且只能是 DESKTOP_SOURCES 里这一端受控的那一个（目标客户端自己的桌面索引）；
+ *     各端自己的 CLI / app-server 会话库（agy conversations list、thread/list、session/list）不是证据，请求里也带不进来 confirmed。
  *     任何一种情况都不得静默改用普通 CLI 回退。
- *  5. 结果绑定原请求：派发 ID / 目标 Agent / 工作区以请求为准，适配器冒认别的派发时结果不采信。
- *  6. 错误说明只用受控的原因码与静态文字：协议 / 进程的原始报错、调用栈、输入的原始字段内容都不进结果；疑似凭据一律隐去。
+ *  5. 结果绑定原请求：派发 ID / 目标 Agent / 工作区以请求为准，适配器冒认别的派发时结果不采信。进度回调与最终结果走同一套
+ *     规范化：适配器给什么字段都只按白名单重建后才交给调用方，任务说明与疑似凭据不会顺着进度 / 结果外传。
+ *  6. 错误说明只用受控的原因码与静态文字：协议 / 进程的原始报错、调用栈、输入的原始字段内容、未知的自定义错误字段都不进结果；
+ *     阶段名只认 DISPATCH_STAGES 里的，否则用固定的「执行派发」。
+ *  7. 发送状态未知按「可能已经发出」处理：适配器抛出的异常只有明确写 taskSent === false 才算没发；超时一律不算安全重发。
  * 错误说明统一写成「目标 · 阶段：原因（细节）。下一步：…」。
  */
 import path from 'node:path';
@@ -29,7 +33,26 @@ export const VISIBILITY_MODES = Object.freeze([CLIENT_REQUIRED, BOARD_VISIBLE]);
 
 export const RESULT_STATUS = Object.freeze(['created', 'running', 'completed', 'blocked', 'failed']);
 const FAILED_STATUS = new Set(['blocked', 'failed']);
+/** 中间状态：会话已建 / 正在执行。进度里的这类记录不是成功声明，不按可见性闸门改写；最终结果仍要过闸门。 */
+const TRANSIENT_STATUS = new Set(['created', 'running']);
 export const CLIENT_VISIBILITY = Object.freeze(['created', 'confirmed', 'unconfirmed']);
+
+/**
+ * 结果与进度里允许出现的阶段名（闭集）。适配器抛出的错误 / 能力结果里带的阶段名只有在这里才被采用，否则一律按固定的
+ * 「执行派发」/「能力探测」——任意自定义字段不进结果。
+ */
+export const DISPATCH_STAGES = Object.freeze(['能力探测', '调用方校验', '启动协议进程', '建立会话', '设置执行模式', '设置模型', '发送前校验', '执行派发', '等待结果', '结果校验']);
+
+/**
+ * 目标端受控的桌面侧会话来源（client-required 下 confirmed 的唯一证据类型），键是目标 Agent：
+ *  - codex：Codex 桌面端自己的会话目录表 ~/.codex/sqlite/codex.db 的 local_thread_catalog（只读、按本次 ID 精确查）；
+ *  - zcode：ZCode 桌面端自己的任务索引 ~/.zcode/v2/tasks-index.sqlite 的 tasks（只读、按本次 ID 精确查）；
+ *  - gemini / antigravity：没有可信的桌面侧来源（null），client-required 一律阻断。
+ * 各端自己的 CLI / app-server 会话列表（agy conversations list、thread/list、session/list）不在这里，永远不能当证据。
+ */
+export const DESKTOP_SOURCES = Object.freeze({ antigravity: null, codex: 'codex-desktop-catalog', zcode: 'zcode-desktop-index', gemini: null });
+/** 某一端受控的桌面侧来源；没有就返回 null。 */
+export const desktopSourceFor = (targetAgent) => DESKTOP_SOURCES[normalizeAgentKey(targetAgent)] ?? null;
 
 const ACCESS_LEVELS = Object.freeze(['read-only', 'write']);
 const MAX_TITLE = 200;
@@ -85,12 +108,19 @@ export const DEFAULT_NEXT_STEPS = Object.freeze({
 
 /** 派发请求或结果不合法（代码问题或调用方传错），code 固定为 request_invalid；适配器抛出的运行期错误沿用同样的形状。 */
 export class DispatchError extends Error {
-  constructor(code, message, { stage = null, nextStep = null } = {}) {
+  /**
+   * @param {string} code 原因码（ERROR_CODES 之一；不是就按 adapter_error）
+   * @param {string} message 给看日志的人的说明（不进结果）
+   * @param {object} [options] stage：出错的阶段（DISPATCH_STAGES 之一才会被采用）；nextStep：下一步；taskSent：任务是否已经发出
+   *   （只有明确写 false 才算没发；不写按「可能已经发出」处理；超时一律按发过算）
+   */
+  constructor(code, message, { stage = null, nextStep = null, taskSent = undefined } = {}) {
     super(message);
     this.name = 'DispatchError';
     this.code = Object.hasOwn(ERROR_CODES, code) ? code : 'adapter_error';
     this.stage = stage;
     this.nextStep = nextStep;
+    this.taskSent = taskSent;
   }
 }
 
@@ -128,6 +158,12 @@ function newDispatchId(now, random) {
 }
 
 /**
+ * 派发请求能带的字段（白名单）。客户端可见性、桌面来源、任务是否已发出这类「证据」只能由适配器在结果里给，
+ * 请求里带了既不采信也不静默忽略，直接按不合法处理——调用方自己报的 confirmed 不能当成桌面列表证据。
+ */
+const REQUEST_FIELDS = Object.freeze(['dispatchId', 'primaryAgent', 'targetAgent', 'taskType', 'title', 'prompt', 'workspace', 'model', 'effort', 'visibility', 'access']);
+
+/**
  * 规范化并校验一次派发请求，返回冻结的 DispatchRequest。
  *  - 主 Agent 派给自己是合法请求（由 dispatchWithAdapter 判定为「自己执行、不派发」）；
  *  - access 缺省 read-only：只有明确的 access: 'write' 才授权写入，不按任务类型推断；
@@ -135,6 +171,8 @@ function newDispatchId(now, random) {
  */
 export function createDispatchRequest(input, { now = Date.now(), random = Math.random } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw invalid('派发请求必须是一个对象');
+  const unknown = Object.keys(input).filter((key) => !REQUEST_FIELDS.includes(key));
+  if (unknown.length) throw invalid(`派发请求里有 ${unknown.length} 个不认识的字段：请求只能带 ${REQUEST_FIELDS.join('、')}，客户端可见性与桌面来源这类证据不能由请求自带`);
   const known = Object.keys(AGENT_LABELS).join('、');
   const primaryAgent = normalizeAgentKey(input.primaryAgent);
   if (!primaryAgent) throw invalid(`不认识主 Agent（可用：${known}）`);
@@ -207,6 +245,11 @@ export function createDispatchResult(input) {
   const clientVisibility = input.clientVisibility == null ? null : input.clientVisibility;
   if (clientVisibility !== null && !CLIENT_VISIBILITY.includes(clientVisibility)) throw invalid(`客户端可见性不认识（收到 ${describe(input.clientVisibility)}）`);
   if (nativeSessionId === null && clientVisibility !== null) throw invalid('有客户端可见性却没有会话 ID');
+  // confirmed 只能依据这一端受控的桌面侧来源：别的一律不合法（各端自己的 CLI 会话列表、请求自报、随便一个字符串都不行）
+  const desktopSource = desktopSourceFor(targetAgent);
+  if (clientVisibility === 'confirmed' && (desktopSource === null || input.visibilitySource !== desktopSource)) {
+    throw invalid(`已确认的客户端可见性必须说明依据的是这一端受控的桌面侧来源（${desktopSource ?? `${AGENT_LABELS[targetAgent]} 没有可信的桌面侧来源`}）`);
+  }
 
   let errorCode = null;
   let errorMessage = null;
@@ -228,7 +271,7 @@ export function createDispatchResult(input) {
     nativeSessionKind,
     clientVisibility,
     dispatched: typeof input.dispatched === 'boolean' ? input.dispatched : status !== 'blocked',
-    taskSent: input.taskSent === true,
+    taskSent: typeof input.taskSent === 'boolean' ? input.taskSent : false,
     pendingClientConfirmation: input.pendingClientConfirmation === true || (errorCode === 'client_visibility_unconfirmed' && nativeSessionId !== null),
   };
   if (errorCode !== null) {
@@ -238,6 +281,8 @@ export function createDispatchResult(input) {
   for (const [field, max] of Object.entries(OPTIONAL_TEXT)) {
     const value = input[field];
     if (value == null || value === '') continue;
+    // 桌面来源只在 confirmed 时有意义；别的可见性下适配器就算给了也不带出去
+    if (field === 'visibilitySource' && clientVisibility !== 'confirmed') continue;
     result[field] = safeText(value, field, max);
   }
   for (const field of ['startedAt', 'finishedAt']) {
@@ -281,7 +326,8 @@ function failedResult(request, code, { stage = '执行派发', detail = null, ne
 /**
  * 发送任务前的闸门（适配器在拿到原生会话 ID、做完桌面侧列表确认之后、发任务之前调用）：
  * 返回 { ok: true } 或 { ok: false, errorCode, errorStage, errorMessage, nextStep }。看板可见模式一律放行。
- * client-required 下 confirmed 必须带 visibilitySource（依据的是哪一个桌面侧会话列表）；只报一个 confirmed 不算证据。
+ * client-required 下 confirmed 必须带 visibilitySource，且只能是这一端受控的桌面侧来源（DESKTOP_SOURCES）；只报一个 confirmed、
+ * 或者依据的是别的什么列表（各端自己的 CLI 会话列表、随便一个字符串），都不算证据。
  */
 export function visibilityGate(partial, visibility = CLIENT_REQUIRED) {
   if (!VISIBILITY_MODES.includes(visibility)) throw invalid(`可见性模式必须是 client-required / board-visible（收到 ${describe(visibility)}）`);
@@ -289,6 +335,7 @@ export function visibilityGate(partial, visibility = CLIENT_REQUIRED) {
   const targetAgent = normalizeAgentKey(partial?.targetAgent) ?? 'antigravity';
   const label = AGENT_LABELS[targetAgent];
   const sent = partial?.taskSent === true;
+  const checkStep = `打开 ${label} 客户端查看会话 ${partial?.nativeSessionId} 是否在列表里；确认前不报告为成功`;
   if (!partial?.nativeSessionId) {
     return {
       ok: false, ...composeError(targetAgent, '发送前校验', 'native_session_missing', {
@@ -301,15 +348,18 @@ export function visibilityGate(partial, visibility = CLIENT_REQUIRED) {
     return {
       ok: false, ...composeError(targetAgent, '发送前校验', 'client_visibility_unconfirmed', {
         detail: `会话 ${partial.nativeSessionId}，${sent ? '任务已经发出' : '按 client-required 规则任务没有发出'}`,
-        nextStep: `打开 ${label} 客户端查看会话 ${partial.nativeSessionId} 是否在列表里；确认前不报告为成功`,
+        nextStep: checkStep,
       }),
     };
   }
-  if (typeof partial.visibilitySource !== 'string' || partial.visibilitySource.trim() === '') {
+  const source = desktopSourceFor(targetAgent);
+  if (source === null || partial.visibilitySource !== source) {
     return {
       ok: false, ...composeError(targetAgent, '发送前校验', 'client_visibility_unconfirmed', {
-        detail: `会话 ${partial.nativeSessionId}：适配器报了已确认，但没有说明依据的是哪一个桌面侧会话列表，不能当作证据`,
-        nextStep: `打开 ${label} 客户端查看会话 ${partial.nativeSessionId} 是否在列表里；确认前不报告为成功`,
+        detail: source === null
+          ? `会话 ${partial.nativeSessionId}：${label} 没有受控的桌面侧会话来源，适配器报的「已确认」没有依据，不能当作证据`
+          : `会话 ${partial.nativeSessionId}：适配器报了已确认，但依据的不是 ${label} 桌面端自己的会话索引（${source}），不能当作证据`,
+        nextStep: `${checkStep}，也不要改用普通 CLI 代替`,
       }),
     };
   }
@@ -318,11 +368,10 @@ export function visibilityGate(partial, visibility = CLIENT_REQUIRED) {
 
 /**
  * 对最终结果再过一遍闸门（安全网：适配器若违反发送前闸门，结果也不能被报告为成功）。
- * 已是 blocked / failed 的结果原样返回；需要改写时保留会话 ID 与可见性，方便人工到客户端核对。
+ * 已是 blocked / failed 的结果原样返回；需要改写时保留会话 ID 供人工到客户端核对，但「已确认」的说法不保留（它本来就不成立）。
  */
-export function applyVisibilityGate(result, visibility = CLIENT_REQUIRED) {
-  const gate = visibilityGate(result, visibility);
-  if (gate.ok || FAILED_STATUS.has(result.status)) return result;
+/** 可见性闸门不通过：改写成 blocked（说明指向目标客户端），会话 ID 留着供人工核对，「已确认」的说法不保留。 */
+function gateBlocked(result, gate) {
   const sent = result.taskSent === true;
   return createDispatchResult({
     ...result,
@@ -332,7 +381,15 @@ export function applyVisibilityGate(result, visibility = CLIENT_REQUIRED) {
     errorStage: '结果校验',
     nextStep: gate.nextStep,
     dispatched: gate.errorCode === 'native_session_missing' ? sent : true,
+    clientVisibility: result.clientVisibility === 'confirmed' ? 'unconfirmed' : result.clientVisibility,
+    visibilitySource: null,
   });
+}
+
+export function applyVisibilityGate(result, visibility = CLIENT_REQUIRED) {
+  const gate = visibilityGate(result, visibility);
+  if (gate.ok || FAILED_STATUS.has(result.status)) return result;
+  return gateBlocked(result, gate);
 }
 
 /** 路由给主 Agent 自己：不是一次派发，没有状态与原生会话，只有一个说明。 */
@@ -369,8 +426,11 @@ export function checkDispatchTrust(request, trust) {
   }
   const entry = trust.entryAgent == null ? null : normalizeAgentKey(trust.entryAgent);
   if (trust.entryAgent != null && !entry) return fail('调用入口固定的主 Agent 不在注册表里');
+  // 路由配置读不出来 / 不是 JSON / 没选主 Agent：即使 primaryAgent 另有来源（比如后一份旧镜像）也不放行——配置本身有问题就不猜
+  const problem = typeof trust.problem === 'string' ? trust.problem.trim() : '';
+  if (problem) return fail(problem);
   const routing = trust.primaryAgent == null ? null : normalizeAgentKey(trust.primaryAgent);
-  if (trust.primaryAgent == null) return fail(typeof trust.problem === 'string' && trust.problem.trim() ? trust.problem.trim() : '分工路由配置里没有当前主 Agent（或读不到配置）');
+  if (trust.primaryAgent == null) return fail('分工路由配置里没有当前主 Agent（或读不到配置）');
   if (!routing) return fail('分工路由配置里的主 Agent 不在注册表里');
   if (entry && entry !== routing) return fail(`调用入口固定的主 Agent（${AGENT_LABELS[entry]}）与分工路由配置里的（${AGENT_LABELS[routing]}）不一致`);
   if (request.primaryAgent !== routing) {
@@ -385,20 +445,79 @@ function effectiveVisibility(requested, override) {
   return override === CLIENT_REQUIRED || requested === CLIENT_REQUIRED ? CLIENT_REQUIRED : BOARD_VISIBLE;
 }
 
-/** 适配器抛出的运行期错误 → 原因码（只认集合里的、且不是 request_invalid 的）；其余归 adapter_error。报错正文一律不带。 */
+/** 适配器抛出的运行期错误 → failed 结果。只认闭集里的原因码；阶段名只采信本模块 DispatchError 带的、且在 DISPATCH_STAGES 里的，
+ *  其它（任意自定义错误字段、原始 message、调用栈）一律不用。发送状态未知按「可能已经发出」处理：只有明确写 taskSent === false 才算没发；
+ *  超时一律按发过算——同一任务至多执行一次，不自动重发。 */
 function failedFromError(request, err) {
-  const code = err && typeof err.code === 'string' && Object.hasOwn(ERROR_CODES, err.code) && err.code !== 'request_invalid' ? err.code : 'adapter_error';
-  const stage = typeof err?.stage === 'string' && err.stage.trim() ? err.stage.trim() : '执行派发';
-  return failedResult(request, code, { stage, taskSent: err?.taskSent === true });
+  const own = err instanceof DispatchError;
+  const code = typeof err?.code === 'string' && Object.hasOwn(ERROR_CODES, err.code) && err.code !== 'request_invalid' ? err.code : 'adapter_error';
+  const stage = own && DISPATCH_STAGES.includes(err.stage) ? err.stage : '执行派发';
+  const taskSent = code === 'timeout' ? true : err?.taskSent !== false;
+  return failedResult(request, code, { stage, taskSent });
 }
 
 /**
- * 这次派发能不能原样重发：只有任务确实没有发出（blocked / failed 且 taskSent 不为 true）、也不存在等待客户端确认的会话时才可以。
- * 发出过一次（含发送超时、结果冒认）就不自动重发——同一任务至多执行一次。
+ * 这次派发能不能原样重发：只有任务确实没有发出（blocked / failed 且明确 taskSent === false）、也不是超时、也没有等待客户端确认的会话时才可以。
+ * 发出过一次（含发送超时、结果冒认、发送状态未知）就不自动重发——同一任务至多执行一次。
  */
 export function resendSafe(result) {
-  return Boolean(result) && FAILED_STATUS.has(result.status) && result.taskSent !== true && result.pendingClientConfirmation !== true;
+  return Boolean(result) && FAILED_STATUS.has(result.status) && result.taskSent === false && result.pendingClientConfirmation !== true && result.errorCode !== 'timeout';
 }
+
+/** 结果 / 进度里会外传的文字字段：拿来核对有没有夹带任务说明。 */
+const TEXT_FIELDS = Object.freeze(['errorMessage', 'detail', 'nextStep', 'errorStage', 'visibilitySource', 'protocol', 'nativeTurnId', 'model', 'effort']);
+
+/** 适配器给的文字里是否夹带了任务说明（整段，或其中 ≥ 12 字的片段）：有就不外传。任务说明短于 16 字时不核对（太容易误伤）。 */
+function leaksPrompt(result, prompt) {
+  if (typeof prompt !== 'string' || prompt.length < 16) return { texts: false, session: false };
+  const hits = (value, min) => {
+    const text = typeof value === 'string' ? value.trim() : '';
+    return text.length >= min && (text.includes(prompt) || prompt.includes(text));
+  };
+  return { texts: TEXT_FIELDS.some((field) => hits(result[field], 12)), session: hits(result.nativeSessionId, 24) };
+}
+
+/**
+ * 把适配器给的（或进度里的）一条记录收敛成统一结果：身份绑定原请求；阻断 / 失败里 taskSent 不是明确的布尔值就按发过算；
+ * 文字里夹带任务说明的，换成静态文字（状态与是否发出不变）。「已确认」却说不清依据哪一个是受控的桌面侧来源的：
+ * client-required 下按同一道闸门改写成 blocked（说明里保留「依据不受控」这个原因），看板可见模式下不拦但「已确认」的说法不保留。
+ * 记录本身不合法时返回 null，由调用方决定怎么处理。
+ */
+function normalizeResult(request, raw, visibility = CLIENT_REQUIRED) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const base = { dispatchId: request.dispatchId, targetAgent: request.targetAgent, workspace: request.workspace };
+  const taskSent = FAILED_STATUS.has(raw.status) && typeof raw.taskSent !== 'boolean' ? true : raw.taskSent;
+  const unproven = raw.clientVisibility === 'confirmed' && raw.visibilitySource !== desktopSourceFor(request.targetAgent);
+  let result;
+  try {
+    result = createDispatchResult({ ...raw, ...base, taskSent, ...(unproven ? { clientVisibility: 'unconfirmed', visibilitySource: null } : {}) });
+  } catch {
+    return null;
+  }
+  const leak = leaksPrompt(result, request.prompt);
+  if (leak.texts || leak.session) {
+    const code = result.errorCode ?? null;
+    try {
+      result = createDispatchResult({
+        ...result, ...base,
+        detail: null, nativeTurnId: null, protocol: null,
+        ...(leak.session ? { nativeSessionId: null, nativeSessionKind: null, clientVisibility: null, visibilitySource: null } : {}),
+        ...(code ? composeError(request.targetAgent, '结果校验', code, { detail: '适配器返回的说明文字里夹带了任务说明的内容，已换成这句静态说明' }) : {}),
+      });
+    } catch {
+      return null;
+    }
+  }
+  if (unproven && visibility === CLIENT_REQUIRED && !FAILED_STATUS.has(result.status) && !TRANSIENT_STATUS.has(result.status)) {
+    const gate = visibilityGate({ ...result, clientVisibility: 'confirmed', visibilitySource: raw.visibilitySource }, CLIENT_REQUIRED);
+    if (!gate.ok) result = gateBlocked(result, gate);
+  }
+  return result;
+}
+
+/** 阶段名只认闭集里的；别的一律用 fallback。 */
+const safeStage = (stage, fallback) => (DISPATCH_STAGES.includes(stage) ? stage : fallback);
+const textOr = (value, fallback) => (typeof value === 'string' && value.trim() ? value : fallback);
 
 /**
  * 走统一流程：校验请求 → 固定有效可见性 → 校验可信调用上下文 → 主 Agent 自己执行则不派发 → 能力探测 → 调用目标适配器
@@ -406,6 +525,8 @@ export function resendSafe(result) {
  * adapters：{ [agentKey]: { capabilities?(): { available, errorCode?, errorStage?, detail?, nextStep?, clientRequired?: { supported, reason?, detail?, nextStep? } } | null,
  *                                  dispatch(request, { onProgress, signal }): 结果 } }。
  * options.trust：可信调用上下文（见 dispatch-trust.mjs），缺了就不派发；options.visibility：按次收紧（只能更严，不能放宽）。
+ * options.onProgress：进度消费者，拿到的每一条都是按结果契约重建过的（身份 = 这次请求，字段只有白名单里的，疑似凭据已隐去，
+ * 夹带任务说明的文字已换掉，可见性按同一道闸门校验）——适配器给什么对象都不会原样传出去；消费者自己抛错不影响派发。
  * 永不向外抛适配器的运行期错误（统一变成 failed）；只有请求本身不合法才抛 DispatchError。
  */
 export async function dispatchWithAdapter(input, adapters = {}, { visibility = null, trust = null, onProgress = null, signal = null } = {}) {
@@ -428,40 +549,55 @@ export async function dispatchWithAdapter(input, adapters = {}, { visibility = n
   } catch (err) {
     return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: `能力探测时出错（${errorName(err)}）` });
   }
-  const known = caps && typeof caps === 'object' && !Array.isArray(caps) ? caps : null;
-  if (known && known.available === false) {
-    return blockedResult(request, known.errorCode ?? 'protocol_unsupported', { stage: known.errorStage ?? '能力探测', detail: known.detail ?? known.reason ?? known.errorMessage ?? null, nextStep: known.nextStep ?? null });
+  // 能力结果只认几个受控字段：原因码要在闭集里，阶段名要在闭集里，细节 / 下一步只能是字符串；available 必须明确是 true
+  if (caps !== null && caps !== undefined && (typeof caps !== 'object' || Array.isArray(caps))) {
+    return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（不是一个对象），什么都没有执行' });
+  }
+  const known = caps && typeof caps === 'object' ? caps : null;
+  if (known && known.available !== true) {
+    if (known.available === false) {
+      return blockedResult(request, Object.hasOwn(ERROR_CODES, known.errorCode) ? known.errorCode : 'protocol_unsupported', {
+        stage: safeStage(known.errorStage, '能力探测'), detail: textOr(known.detail, null), nextStep: textOr(known.nextStep, null),
+      });
+    }
+    return blockedResult(request, 'protocol_unsupported', { stage: '能力探测', detail: '能力探测的结果不合法（没有明确说可用），什么都没有执行' });
   }
   // client-required 但目标端没有可信的桌面侧会话列表：建会话之前就阻断，不调用 dispatch
   const desktop = known?.clientRequired;
   if (mode === CLIENT_REQUIRED && desktop && typeof desktop === 'object' && desktop.supported === false) {
+    const label = AGENT_LABELS[request.targetAgent];
     return blockedResult(request, 'client_visibility_unconfirmed', {
       stage: '能力探测',
-      detail: desktop.detail ?? desktop.reason ?? '目标端没有可信的桌面侧会话列表，无法在发送前确认会话可见',
-      nextStep: desktop.nextStep ?? null,
+      detail: textOr(desktop.detail, `${label} 没有可信的桌面侧会话列表，无法在发送前确认会话可见`),
+      nextStep: textOr(desktop.nextStep, `打开 ${label} 客户端确认会话是否在列表里；确认前不报告为成功，也不要改用普通 CLI 代替`),
     });
   }
 
+  // 进度回调：适配器拿到的不是调用方给的函数，而是这里的包装——每一条都按结果契约重建、绑定这次请求、过同一道可见性闸门
+  const progressSink = typeof onProgress === 'function' ? (row) => {
+    if (!row || typeof row !== 'object' || Array.isArray(row)) return;
+    const normalized = normalizeResult(request, { ...row, status: row.status ?? 'running' }, mode);
+    // 中间状态（已建会话 / 正在执行）照常透出；声称成功（completed）的进度行与最终结果走同一道闸门
+    if (!normalized) return;
+    try { onProgress(TRANSIENT_STATUS.has(normalized.status) ? normalized : applyVisibilityGate(normalized, mode)); } catch { /* 进度消费者出错不影响派发 */ }
+  } : null;
+
   let raw;
   try {
-    raw = await adapter.dispatch(request, { onProgress, signal });
+    raw = await adapter.dispatch(request, { onProgress: progressSink, signal });
   } catch (err) {
     return applyVisibilityGate(failedFromError(request, err), mode);
   }
-  let result;
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.dispatchId !== request.dispatchId || normalizeAgentKey(raw.targetAgent) !== request.targetAgent || raw.workspace !== request.workspace) {
     // 冒认别的派发（或根本不是对象）：不采信它的内容；任务是否已经发出无法确认，按发出过处理，不要直接重发
-    result = failedResult(request, 'adapter_error', {
+    return failedResult(request, 'adapter_error', {
       stage: '结果校验', taskSent: true,
       detail: '适配器返回的结果与这次派发对不上（派发 ID、目标 Agent 或工作区不一致，或不是对象）：不采信它的内容；任务是否已经发出无法确认，不要直接重发',
       nextStep: '打开目标客户端核对有没有多出来的会话，再决定是否重新发起；并把这个错误反馈给 Agent Board 的维护者',
     });
-  } else {
-    try {
-      result = createDispatchResult({ ...raw, dispatchId: request.dispatchId, targetAgent: request.targetAgent, workspace: request.workspace });
-    } catch (err) {
-      result = failedResult(request, 'adapter_error', { stage: '结果校验', detail: '适配器返回的结果没有通过校验', taskSent: raw.taskSent === true });
-    }
   }
-  return applyVisibilityGate(result, mode);
+  const result = normalizeResult(request, raw, mode);
+  if (result) return applyVisibilityGate(result, mode);
+  // 身份对得上、但字段不合法：发送状态按它说的算（没明确说没发就按发过）
+  return failedResult(request, 'adapter_error', { stage: '结果校验', detail: '适配器返回的结果没有通过校验', taskSent: raw.taskSent !== false });
 }

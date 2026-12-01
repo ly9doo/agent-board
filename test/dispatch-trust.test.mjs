@@ -75,7 +75,11 @@ test('dispatch-trust: 没有插件根时用技能包里的镜像；一份都没�
     assert.match((await loadDispatchTrust({ home: h.home, env: {} })).problem, /不在注册表里/);
 
     const denied = await loadDispatchTrust({ home: h.home, env: {}, readFile: async () => { throw Object.assign(new Error('EACCES'), { code: 'EACCES' }); } });
-    assert.deepEqual([denied.primaryAgent, denied.problem], [null, '分工路由配置读不出来']);
+    assert.deepEqual([denied.primaryAgent, denied.planPath, denied.problem], [null, path.join(h.dirs.plugin, 'dispatch-plan.json'), '分工路由配置读不出来（EACCES）：停在查找顺序里第一份存在的文件，不去读后面的镜像']);
+    assert.equal(String(denied.problem).includes('EACCES: permission denied'), false, '只有错误码，没有原始报错正文');
+    const unnamed = await loadDispatchTrust({ home: h.home, env: {}, readFile: async () => { throw new Error('boom'); } });
+    assert.match(unnamed.problem, /读不出来（未知错误）/, '没有错误码的异常也算读不出来');
+    assert.equal(unnamed.problem.includes('boom'), false);
     const injected = await loadDispatchTrust({ home: h.home, env: {}, paths: ['/fake/plan.json'], readFile: async (file) => (file === '/fake/plan.json' ? JSON.stringify(plan('gemini')) : Promise.reject(Object.assign(new Error('ENOENT'), { code: 'ENOENT' }))) });
     assert.deepEqual([injected.primaryAgent, injected.planPath, injected.problem], ['gemini', '/fake/plan.json', null]);
   } finally {
@@ -90,7 +94,7 @@ test('dispatch-trust: 接上统一核心——被派发出来的会话、入口�
     const calls = { dispatch: 0, capabilities: 0 };
     const adapter = {
       capabilities: () => { calls.capabilities += 1; return { available: true }; },
-      dispatch: async (req) => { calls.dispatch += 1; return { dispatchId: req.dispatchId, targetAgent: req.targetAgent, workspace: req.workspace, status: 'completed', nativeSessionId: 's-1', nativeSessionKind: 'session', clientVisibility: 'confirmed', visibilitySource: 'fake-desktop-index', taskSent: true }; },
+      dispatch: async (req) => { calls.dispatch += 1; return { dispatchId: req.dispatchId, targetAgent: req.targetAgent, workspace: req.workspace, status: 'completed', nativeSessionId: 's-1', nativeSessionKind: 'session', clientVisibility: 'confirmed', visibilitySource: 'zcode-desktop-index', taskSent: true }; },
     };
     const input = { primaryAgent: 'codex', targetAgent: 'zcode', taskType: 'implement', title: '加接口', prompt: '在 server.mjs 里加一个 /api/ping', workspace: '/tmp/board-ws' };
     const dispatched = await dispatchWithAdapter(input, { zcode: adapter }, { trust: await loadDispatchTrust({ home: h.home, env: { AGENT_BOARD_DISPATCHED: 'codex' } }) });
@@ -103,6 +107,39 @@ test('dispatch-trust: 接上统一核心——被派发出来的会话、入口�
 
     const ok = await dispatchWithAdapter(input, { zcode: adapter }, { trust: await loadDispatchTrust({ home: h.home, env: {}, entryAgent: 'codex' }) });
     assert.deepEqual([ok.status, ok.nativeSessionId, calls], ['completed', 's-1', { dispatch: 1, capabilities: 1 }]);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test('dispatch-trust: 第一份存在的路由文件读不出来（权限、是目录、I/O 错误）就立即停下——不回退去读后面可能过期的镜像；核心拒绝 problem 非空的上下文', async () => {
+  const h = fakeHome();
+  try {
+    h.write('plugin', plan('codex'));
+    h.write('codex', plan('zcode', { staleMirror: true }));
+    h.write('zcode', plan('zcode'));
+    // 只让插件根那一份读不出来：后面的镜像明明可读，也不能拿它当依据
+    const realRead = (file) => fs.readFileSync(file, 'utf8');
+    for (const code of ['EACCES', 'EISDIR', 'EIO']) {
+      const trust = await loadDispatchTrust({ home: h.home, env: {}, readFile: async (file) => { if (file === path.join(h.dirs.plugin, 'dispatch-plan.json')) throw Object.assign(new Error(`secret ${code}`), { code }); return realRead(file); } });
+      assert.deepEqual([trust.primaryAgent, trust.planPath, trust.problem], [null, path.join(h.dirs.plugin, 'dispatch-plan.json'), `分工路由配置读不出来（${code}）：停在查找顺序里第一份存在的文件，不去读后面的镜像`], code);
+      assert.equal(trust.problem.includes('secret'), false);
+      // 接上核心：即使请求自报的主 Agent 与后一份镜像里的相同，也阻断
+      const calls = { dispatch: 0 };
+      const adapter = { dispatch: async () => { calls.dispatch += 1; return null; } };
+      const result = await dispatchWithAdapter({ primaryAgent: 'zcode', targetAgent: 'codex', taskType: 'implement', title: '加接口', prompt: '在 server.mjs 里加一个 /api/ping', workspace: '/tmp/board-ws' }, { codex: adapter }, { trust: { ...trust, entryAgent: 'zcode' } });
+      assert.deepEqual([result.status, result.errorCode, result.errorStage, calls.dispatch], ['blocked', 'not_primary_agent', '调用方校验', 0], code);
+      assert.match(result.errorMessage, new RegExp(`分工路由配置读不出来（${code}）`));
+    }
+    // 路由文件所在的位置是一个目录：真实文件系统读目录报 EISDIR，同样停下
+    fs.rmSync(path.join(h.dirs.plugin, 'dispatch-plan.json'));
+    fs.mkdirSync(path.join(h.dirs.plugin, 'dispatch-plan.json'));
+    const isDir = await loadDispatchTrust({ home: h.home, env: {} });
+    assert.deepEqual([isDir.primaryAgent, isDir.problem], [null, '分工路由配置读不出来（EISDIR）：停在查找顺序里第一份存在的文件，不去读后面的镜像']);
+    // 确实不存在（ENOENT）才看下一份
+    fs.rmdirSync(path.join(h.dirs.plugin, 'dispatch-plan.json'));
+    const mirror = await loadDispatchTrust({ home: h.home, env: {} });
+    assert.deepEqual([mirror.primaryAgent, mirror.planPath, mirror.problem], ['zcode', path.join(h.dirs.codex, 'dispatch-plan.json'), null]);
   } finally {
     h.cleanup();
   }

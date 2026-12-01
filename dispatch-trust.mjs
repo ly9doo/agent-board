@@ -6,13 +6,17 @@
  * 请求里自报的 primaryAgent 不参与判断，只有这里从磁盘和环境里读到的才算数。
  *
  * 查找顺序与派发脚本一致：Antigravity 插件根（看板先写这里）→ Codex / ZCode 技能包里的镜像（内容相同）。
- * 第一份存在的文件说了算：读不出来、不是 JSON、没选主 Agent、主 Agent 不认识，都如实报成 problem，由核心阻断——不猜。
+ * 第一份存在的文件说了算：只有「不存在」（ENOENT）才去看下一份；第一份存在却读不出来、不是 JSON、没选主 Agent、主 Agent 不认识，
+ * 都立即停下并如实报成 problem（primaryAgent 一律置空），由核心阻断——绝不回退去读后一份可能过期的镜像，也不猜。
  * 这个文件只读这几处路由文件，不读任何凭据，不执行命令；home / env / readFile / paths 都可以注入（测试用假 HOME）。
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { normalizeAgentKey } from './agent-registry.mjs';
+
+/** 读文件失败时的错误码（只认大写字母与下划线，如 EACCES / EISDIR），只用来区分「不存在」和「读不出来」；原文不进结果。 */
+const errno = (err) => (typeof err?.code === 'string' && /^[A-Z_]{2,24}$/.test(err.code) ? err.code : '未知错误');
 
 /** 被派发出来的会话带的环境标记（由 skills-installer 生成的派发脚本写入）：非空 = 当前进程是执行者，不得再派发。 */
 export const DISPATCHED_ENV = 'AGENT_BOARD_DISPATCHED';
@@ -46,8 +50,11 @@ export async function loadDispatchTrust({
     try {
       text = await readFile(file);
     } catch (err) {
-      if (err?.code !== 'ENOENT') { planPath = file; problem = '分工路由配置读不出来'; }
-      continue;
+      // 只有确实不存在才看下一份；存在却读不出来（权限、是目录、I/O 错误…）就停在这一份，不回退到后面的旧镜像
+      if (err?.code === 'ENOENT') continue;
+      planPath = file;
+      problem = `分工路由配置读不出来（${errno(err)}）：停在查找顺序里第一份存在的文件，不去读后面的镜像`;
+      return finish(planPath, null, problem, env, entryAgent);
     }
     planPath = file;
     let plan = null;
@@ -59,6 +66,11 @@ export async function loadDispatchTrust({
     break;
   }
   if (!planPath && !problem) problem = '没有找到分工路由配置（dispatch-plan.json）：无法确认调用方是不是主 Agent';
+  return finish(planPath, primaryAgent, problem, env, entryAgent);
+}
+
+/** 环境里的派发标记 + 路由结论 → 冻结的可信上下文。 */
+function finish(planPath, primaryAgent, problem, env, entryAgent) {
   const rawBy = typeof env?.[DISPATCHED_ENV] === 'string' ? env[DISPATCHED_ENV].trim() : '';
   const dispatchedBy = rawBy || null;
   const depth = Number.parseInt(typeof env?.[DEPTH_ENV] === 'string' ? env[DEPTH_ENV].trim() : '', 10);
