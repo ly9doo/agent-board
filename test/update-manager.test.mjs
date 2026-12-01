@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   compareVersions,
+  fetchLatestRelease,
   parseRelease,
   selectReleaseAsset,
   verifyAssetDigest,
@@ -67,4 +68,23 @@ test('更新包有 sha256 摘要时必须校验文件内容', async () => {
   await assert.doesNotReject(() => verifyAssetDigest(file, 'sha256:21d39a9b1d5f5a523550260a6182fe66c6f74fd261cc00ccd7f04c22de600364'));
   await assert.rejects(() => verifyAssetDigest(file, 'sha256:0000000000000000000000000000000000000000000000000000000000000000'), /校验失败/);
   await fs.rm(dir, { recursive: true, force: true });
+});
+
+test('匿名访问私有仓库得到 404、本机也没有可用的 gh 登录态：错误里写明原因和办法，而不是只报一个状态码', async () => {
+  // PATH 指到一个不存在的目录，让 gh 找不到（装了 gh 并登录的机器上这一步会直接成功），并清掉可能存在的令牌
+  const saved = { path: process.env.PATH, board: process.env.AGENT_BOARD_GITHUB_TOKEN, gh: process.env.GH_TOKEN, fetch: globalThis.fetch };
+  process.env.PATH = path.join(os.tmpdir(), 'agent-board-no-such-dir');
+  delete process.env.AGENT_BOARD_GITHUB_TOKEN;
+  delete process.env.GH_TOKEN;
+  globalThis.fetch = async () => new Response('{"message":"Not Found"}', { status: 404 });
+  try {
+    await assert.rejects(() => fetchLatestRelease(), (error) => /HTTP 404/.test(error.message) && /私有/.test(error.message) && /AGENT_BOARD_GITHUB_TOKEN/.test(error.message));
+  } finally {
+    process.env.PATH = saved.path;
+    globalThis.fetch = saved.fetch;
+    for (const [key, value] of [['AGENT_BOARD_GITHUB_TOKEN', saved.board], ['GH_TOKEN', saved.gh]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
 });

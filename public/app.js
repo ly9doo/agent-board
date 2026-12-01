@@ -554,6 +554,7 @@
       releaseText: $('releaseText'),
       installUpdateBtn: $('installUpdateBtn'),
       releaseLink: $('releaseLink'),
+      releaseClose: $('releaseClose'),
       jumpLinks: AGENTS.map((key) => document.querySelector(`.jump__link[data-agent="${key}"]`)),
       jumpCounts: AGENTS.map((key) => document.querySelector(`.jump__count[data-count="${key}"]`)),
       cols: Object.fromEntries(AGENTS.map((key) => [key, {
@@ -624,9 +625,20 @@
       return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN');
     }
 
-    function renderReleaseCheck(result = state.releaseCheck) {
+    /** 不需要用户动手的提示（检查失败、已是最新）显示一会儿就收起，不留成一条永远在的红条；「发现新版本」带着按钮，
+     *  留到用户处理或手动关闭为止。结果本身一直留在内存里，不受提示栏收起的影响。 */
+    const RELEASE_NOTICE_MS = 12_000;
+    let releaseHideTimer = 0;
+
+    /** 顶栏的版本号。每秒的总渲染只调用它：提示栏（renderReleaseCheck）不归总渲染管，否则它的收起会被下一秒的渲染撤销。 */
+    function renderVersion() {
       const current = state.snapshot?.server?.version;
       setText(refs.versionLabel, current ? `v${current}` : 'v—');
+    }
+
+    function renderReleaseCheck(result = state.releaseCheck) {
+      renderVersion();
+      clearTimeout(releaseHideTimer);
       if (!result) {
         refs.releaseBar.hidden = true;
         return;
@@ -635,17 +647,23 @@
       refs.installUpdateBtn.hidden = true;
       refs.releaseLink.hidden = true;
       setData(refs.releaseBar, 'tone', result.error ? 'error' : null);
+      // 「正在检查…」是调用时临时传进来的对象，不是 state.releaseCheck 本身，不会被当成结果自动收起
+      const isFinal = result === state.releaseCheck && !result.installing;
+      const hideSoon = () => { if (isFinal) releaseHideTimer = setTimeout(() => { refs.releaseBar.hidden = true; }, RELEASE_NOTICE_MS); };
       if (result.error) {
         setText(refs.releaseText, result.error);
+        hideSoon();
         return;
       }
       const release = result.release;
       if (!release) {
         setText(refs.releaseText, '没有读到 GitHub Release 信息');
+        hideSoon();
         return;
       }
       if (!result.available) {
         setText(refs.releaseText, `当前已是最新版本 v${current ?? release.version}`);
+        hideSoon();
       } else {
         const date = releaseDate(release.publishedAt);
         const summary = String(release.body ?? '').replace(/\s+/g, ' ').trim();
@@ -781,6 +799,11 @@
 
     refs.checkUpdateBtn.addEventListener('click', checkLatestRelease);
     refs.installUpdateBtn.addEventListener('click', installLatestRelease);
+    refs.releaseClose.addEventListener('click', () => {
+      // 只收起提示条：结果留在内存里（「立即更新」需要的状态不受影响），再点「检查更新」会重新显示
+      clearTimeout(releaseHideTimer);
+      refs.releaseBar.hidden = true;
+    });
 
     function setConn(next) {
       if (state.conn === next) return;
@@ -1131,7 +1154,7 @@
       renderJump(agents);
       renderMemory(snapshot.memory ?? { available: false, projects: [], recentHandoffs: [] });
       renderUpdate(snapshot.update);
-      renderReleaseCheck();
+      renderVersion();
       syncTopbar();
       measureClamps(document.querySelectorAll('.clamp[data-dirty]'));
       renderUsage();

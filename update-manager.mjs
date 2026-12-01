@@ -100,7 +100,9 @@ export async function fetchLatestRelease({ fetchImpl = globalThis.fetch, timeout
       try {
         const { stdout } = await execFileAsync('gh', ['api', `repos/${UPDATE_REPOSITORY}/releases/latest`, '--header', 'Accept: application/vnd.github+json'], { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024 });
         return parseRelease(JSON.parse(stdout));
-      } catch { /* 没有 gh 登录态时继续给出原始 HTTP 错误 */ }
+      } catch { /* 没有 gh 登录态时在下面给出带办法的提示 */ }
+      // 私有仓库对未登录的请求就返回 404：把原因和办法写进错误里，而不是只报一个状态码
+      throw new Error(`HTTP ${response.status}：这个仓库是私有的，匿名访问不到。给看板一个有读取权限的 GitHub 令牌（环境变量 AGENT_BOARD_GITHUB_TOKEN 或 GH_TOKEN），或者安装 gh 并登录`);
     }
     if (!response.ok) throw new Error(`GitHub 返回 HTTP ${response.status}`);
     return parseRelease(await response.json());
