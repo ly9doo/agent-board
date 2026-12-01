@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { AGENT_CAPABILITIES, AGENT_KEYS } from './agent-registry.mjs';
 import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 
 export class SkillsError extends Error {}
@@ -16,23 +17,31 @@ const HELPER_NAME = 'zcode-dispatch.mjs';
 let HELPER_SOURCE = '';
 try { HELPER_SOURCE = fs.readFileSync(new URL('./zcode-protocol-dispatch.mjs', import.meta.url), 'utf8'); } catch { /* 见上 */ }
 
-export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', 'delegate-to-codex', 'delegate-to-zcode']);
+/**
+ * 走派发技能包的目标：注册表里派发入口为 skills 的一端（Codex / ZCode），包名 delegate-to-<agent>。
+ * Gemini 走本地 MCP 工具（agent-board-mcp.mjs，见 AGENT_CAPABILITIES.gemini.entry），不装技能包；Antigravity 只当派发方。
+ */
+const SKILL_TARGETS = Object.freeze(AGENT_KEYS.filter((key) => AGENT_CAPABILITIES[key].entry === 'skills'));
+const packageOf = (key) => `delegate-to-${key}`;
+const byTarget = (render) => Object.freeze(Object.fromEntries(SKILL_TARGETS.map((key) => [key, render(key)])));
+
+export const SKILL_IDS = Object.freeze(['shared-memory-rule', 'sync-memory', ...SKILL_TARGETS.map(packageOf)]);
 
 /** 派发技能包与被派发的一端一一对应；用户的派发偏好镜像在各自包的 scripts/ 下，派发技能运行时读它。 */
-const DISPATCH_AGENT_OF = Object.freeze({ 'delegate-to-codex': 'codex', 'delegate-to-zcode': 'zcode' });
-const DISPATCH_PACKAGE_OF = Object.freeze({ codex: 'delegate-to-codex', zcode: 'delegate-to-zcode' });
+const DISPATCH_AGENT_OF = Object.freeze(Object.fromEntries(SKILL_TARGETS.map((key) => [packageOf(key), key])));
+const DISPATCH_PACKAGE_OF = byTarget(packageOf);
 /**
  * 两个安装位置：plugin = Antigravity 的插件目录（包在 skills/<包名>/ 下）；agents = 用户级技能目录 ~/.agents/skills
  * （Codex 与 ZCode 都从这里读取技能，包在 <包名>/ 下）。两个派发技能包在两处各装一份，这样无论主 Agent 选哪一端都能派发。
  */
 const PREF_REL = Object.freeze({
-  plugin: Object.freeze({ codex: 'skills/delegate-to-codex/scripts/dispatch-models.json', zcode: 'skills/delegate-to-zcode/scripts/dispatch-models.json' }),
-  agents: Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-models.json', zcode: 'delegate-to-zcode/scripts/dispatch-models.json' }),
+  plugin: byTarget((key) => `skills/${packageOf(key)}/scripts/dispatch-models.json`),
+  agents: byTarget((key) => `${packageOf(key)}/scripts/dispatch-models.json`),
 });
-/** 用户级技能目录里只允许写两个派发技能包自己的文件夹。 */
-const AGENTS_ROOT_ALLOWED = Object.freeze(['delegate-to-codex/', 'delegate-to-zcode/']);
+/** 用户级技能目录里只允许写派发技能包自己的文件夹。 */
+const AGENTS_ROOT_ALLOWED = Object.freeze(SKILL_TARGETS.map((key) => `${packageOf(key)}/`));
 /** 用户级技能目录里，分工路由跟着每个派发脚本走（脚本同目录）。 */
-const PACKAGE_PLAN_REL = Object.freeze({ codex: 'delegate-to-codex/scripts/dispatch-plan.json', zcode: 'delegate-to-zcode/scripts/dispatch-plan.json' });
+const PACKAGE_PLAN_REL = byTarget((key) => `${packageOf(key)}/scripts/dispatch-plan.json`);
 const ROOT_LABEL = Object.freeze({ plugin: 'Antigravity 插件目录', agents: 'Codex / ZCode 技能目录' });
 const PREF_OWNER = 'agent-board';
 
