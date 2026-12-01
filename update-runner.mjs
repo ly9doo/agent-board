@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 function arg(name) {
   const index = process.argv.indexOf(name);
@@ -57,6 +58,12 @@ async function extract(tempDir) {
 }
 async function replaceAndLaunch(extracted) {
   ensureTarget();
+  const boardPath = platform === 'darwin' ? path.join('Contents', 'Resources', 'board') : '';
+  try {
+    await fsp.copyFile(path.join(target, boardPath, 'config.json'), path.join(extracted, boardPath, 'config.json'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+  }
   const backup = `${target}.old-${Date.now()}`;
   await fsp.rename(target, backup);
   try {
@@ -92,4 +99,10 @@ try {
 } finally {
   await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => {});
   await fsp.rm(archive, { force: true }).catch(() => {});
+  const self = fileURLToPath(import.meta.url);
+  if (/^agent-board-update-\d+-\d+\.zip\.mjs$/.test(path.basename(self))) {
+    try {
+      if (await fsp.realpath(self) === await fsp.realpath(`${archive}.mjs`)) await fsp.rm(self, { force: true });
+    } catch { /* 只清理本次下载旁的启动器副本 */ }
+  }
 }

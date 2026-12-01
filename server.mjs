@@ -48,7 +48,7 @@ import {
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.6.4';
+const VERSION = '1.6.5';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -2073,18 +2073,31 @@ async function checkForUpdate() {
   return updateResult(release, updateTarget());
 }
 
-function spawnUpdateRunner(archive, target) {
+async function spawnUpdateRunner(archive, target) {
   if (!fs.existsSync(UPDATE_RUNNER)) throw new Error('当前安装包没有内置更新程序，请先下载完整安装包');
+  // Windows 不能替换被更新器自身或其工作目录占用的安装目录。
+  const stagedRunner = `${archive}.mjs`;
+  fs.copyFileSync(UPDATE_RUNNER, stagedRunner, fs.constants.COPYFILE_EXCL);
   fs.mkdirSync(LOG_DIR, { recursive: true });
   const logFd = fs.openSync(path.join(LOG_DIR, 'updater.log'), 'a');
-  const child = spawn(process.execPath, [UPDATE_RUNNER, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid)], {
-    detached: true,
-    stdio: ['ignore', logFd, logFd],
-    cwd: BOARD_DIR,
-    env: { ...process.env, AGENT_BOARD_UPDATE_PARENT: String(process.pid) },
-  });
-  fs.closeSync(logFd);
-  child.unref();
+  try {
+    const child = spawn(process.execPath, [stagedRunner, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid)], {
+      detached: true,
+      stdio: ['ignore', logFd, logFd],
+      cwd: path.dirname(archive),
+      env: { ...process.env, AGENT_BOARD_UPDATE_PARENT: String(process.pid) },
+    });
+    await new Promise((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    child.unref();
+  } catch (error) {
+    fs.rmSync(stagedRunner, { force: true });
+    throw error;
+  } finally {
+    fs.closeSync(logFd);
+  }
 }
 
 async function applyUpdate(res) {
@@ -2099,7 +2112,7 @@ async function applyUpdate(res) {
     if (!result.asset) return sendJson(res, 409, { error: result.assetError ?? '没有适用于当前平台的更新包', result });
     archive = path.join(os.tmpdir(), `agent-board-update-${process.pid}-${Date.now()}.zip`);
     await downloadReleaseAsset(result.asset, archive);
-    spawnUpdateRunner(archive, target);
+    await spawnUpdateRunner(archive, target);
     sendJson(res, 202, { accepted: true, result });
     setTimeout(() => shutdown(true), 250).unref();
   } finally {
