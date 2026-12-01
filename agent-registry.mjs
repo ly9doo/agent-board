@@ -36,15 +36,15 @@ export const AGENT_CAPABILITIES = Object.freeze({
   }),
   codex: Object.freeze({
     label: AGENT_LABELS.codex, primary: true, target: true, protocol: 'codex-app-server', sessionKind: 'thread', entry: 'skills', probe: false,
-    note: '通过 Codex app-server 协议原生建线程（thread）；线程是否即时出现在桌面端的历史列表由适配器用 thread/list 确认',
+    note: '通过 Codex app-server 协议原生建线程（thread）；thread/list 只证明 app-server 自己的存储，桌面端列表要另有可信依据，否则 client-required 在发送前阻断',
   }),
   zcode: Object.freeze({
     label: AGENT_LABELS.zcode, primary: true, target: true, protocol: 'zcode-app-server', sessionKind: 'session', entry: 'skills', probe: false,
-    note: '通过 ZCode app-server --stdio 协议原生建会话（session）；会话是否出现在桌面端列表由适配器查任务索引确认',
+    note: '通过 ZCode app-server --stdio 协议原生建会话（session）；session/list 只证明 app-server 自己的存储，桌面端列表要另有可信依据，否则 client-required 在发送前阻断',
   }),
   gemini: Object.freeze({
     label: AGENT_LABELS.gemini, primary: true, target: true, protocol: 'gemini-acp', sessionKind: 'conversation', entry: 'mcp', probe: true,
-    note: '通过 Gemini.app 内置 agy 的 ACP 建会话；ACP 会话是否进入 Gemini 客户端的会话列表每次派发前都要探测，探测不出结论就阻断，任务不发出',
+    note: '通过 Gemini.app 内置 agy 的 ACP 建会话；agy conversations list 只是 CLI 自己的会话库，不能证明会话进了 Gemini 客户端的列表——没有可信的桌面侧列表时 client-required 一律在发送前阻断，任务不发出',
   }),
 });
 
@@ -54,6 +54,7 @@ export const AGENT_CAPABILITIES = Object.freeze({
  */
 export const ERROR_CODES = Object.freeze({
   request_invalid: '派发请求不合法',
+  not_primary_agent: '当前调用方不是主 Agent，或已在被派发的会话里，不允许派发',
   adapter_missing: 'Agent Board 没有这一端的原生会话适配器',
   cli_missing: '目标 Agent 的命令行或应用包不存在',
   protocol_unsupported: '目标端的原生会话协议不可用',
@@ -61,9 +62,10 @@ export const ERROR_CODES = Object.freeze({
   model_unavailable: '指定的模型在目标端不可选',
   conversation_not_persisted: '原生会话没有进入目标客户端的会话列表',
   native_session_missing: '适配器没有返回原生会话 ID',
-  client_visibility_unconfirmed: '会话已创建，但无法确认它出现在目标客户端的列表里',
+  client_visibility_unconfirmed: '无法确认原生会话出现在目标客户端的列表里',
   dispatch_failed: '任务发送或执行失败',
   timeout: '等待目标端响应超时',
+  cancelled: '这次派发被调用方中止',
   adapter_error: '原生会话适配器内部错误',
 });
 
