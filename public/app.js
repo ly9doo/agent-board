@@ -669,6 +669,8 @@
         return;
       }
       if (!result.available) {
+        // 服务端回报的当前版本优先（提示栏不归每秒的总渲染管，不能依赖那一刻的快照）
+        const current = result.currentVersion ?? state.snapshot?.server?.version;
         setText(refs.releaseText, `当前已是最新版本 v${current ?? release.version}`);
         hideSoon();
       } else {
