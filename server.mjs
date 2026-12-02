@@ -43,6 +43,7 @@ import {
   isNewerVersion,
   selectReleaseAsset,
   downloadReleaseAsset,
+  githubTokenReason,
 } from './update-manager.mjs';
 
 // ---------------------------------------------------------------------------
@@ -2069,7 +2070,8 @@ function updateResult(release, target) {
 }
 
 async function checkForUpdate() {
-  const release = await fetchLatestRelease();
+  // 令牌：环境变量优先，其次「记忆配置 → 检查更新的令牌」里保存在 config.json 的
+  const release = await fetchLatestRelease({ token: memoryConfig.githubToken() });
   return updateResult(release, updateTarget());
 }
 
@@ -2112,7 +2114,7 @@ async function applyUpdate(res) {
     if (!result.available) return sendJson(res, 409, { error: `当前已经是最新版本 v${VERSION}`, result });
     if (!result.asset) return sendJson(res, 409, { error: result.assetError ?? '没有适用于当前平台的更新包', result });
     archive = path.join(os.tmpdir(), `agent-board-update-${process.pid}-${Date.now()}.zip`);
-    await downloadReleaseAsset(result.asset, archive);
+    await downloadReleaseAsset(result.asset, archive, { token: memoryConfig.githubToken() });
     await spawnUpdateRunner(archive, target);
     sendJson(res, 202, { accepted: true, result });
     setTimeout(() => shutdown(true), 250).unref();
@@ -2229,8 +2231,14 @@ async function handleWrite(req, res, run) {
   }
   if (body?.nonce !== WRITE_NONCE) return sendJson(res, 403, { error: '写入令牌无效，请刷新页面后重试' });
   try { return await run(body); } catch (err) {
-    return sendJson(res, err instanceof UserError ? 400 : 500, { error: redact(err?.message ?? String(err)) });
+    return sendJson(res, err instanceof UserError ? 400 : 500, failureBody(err));
   }
+}
+
+/** 失败响应：GitHub 认证这一类的问题（没给令牌 / 令牌被拒）附带原因码，页面据此给出「去设置令牌」的入口；其它错误不带这个字段。 */
+function failureBody(err) {
+  const reason = githubTokenReason(err);
+  return { error: redact(err?.message ?? String(err)), ...(reason ? { reason } : {}) };
 }
 
 function sendJson(res, status, body) {
@@ -2284,7 +2292,7 @@ const server = http.createServer((req, res) => {
     return sendJson(res, 200, { name: 'agent-board', ok: true, version: VERSION, managed: MANAGED ? 'launchd' : 'standalone', uptimeSec: Math.round((now() - STARTED_AT) / 1000), clients: sseClients.size, sources: Object.fromEntries(health) });
   }
   if (method === 'GET' && pathname === '/api/update/check') {
-    return checkForUpdate().then((result) => sendJson(res, 200, result)).catch((err) => sendJson(res, 502, { error: redact(err?.message ?? String(err)), currentVersion: VERSION }));
+    return checkForUpdate().then((result) => sendJson(res, 200, result)).catch((err) => sendJson(res, 502, { ...failureBody(err), currentVersion: VERSION }));
   }
   if (method === 'GET' && pathname === '/api/memory-config') {
     // ?project=<绝对路径>：把手动输入的项目一并检测（只读；路径同样走白名单校验）

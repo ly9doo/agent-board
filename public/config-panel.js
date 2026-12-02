@@ -1,9 +1,11 @@
 /*
  * 「记忆配置」弹窗：在一台新机器上按 1 → 7 把多 Agent 协作配起来。
  *  1 环境扫描 → 2 选择主 Agent → 3 模型与分工建议 → 4 建立共享记忆 → 5 Agent 接入 → 6 安装技能包（可选）→ 7 按项目接入（可选）
- * - 七个功能区块各是一个 tab（见 TABS）：宽屏 tab 竖排在左、内容在右，窄屏 tab 排在上方；一次只渲染当前 tab 的区块；
+ *  → 8 检查更新的令牌（可选：仓库是私有时才需要）
+ * - 八个功能区块各是一个 tab（见 TABS）：宽屏 tab 竖排在左、内容在右，窄屏 tab 排在上方；一次只渲染当前 tab 的区块；
  * - 写入前在弹窗内二次确认（不使用原生 confirm；确认块出现后又改了它依赖的选项即作废），结果留在发起操作的那个 tab 里即时反馈；
  * - 「5. Agent 接入 → 首页展示」只改看板自己的 config.json（不碰任何 Agent 的文件）：勾选后点保存即可，不需要确认块；
+ * - 「8. 检查更新的令牌」同样只改 config.json：令牌只进不出，保存后立刻用它检查一次更新并就地显示结果；
  * - 动态内容一律通过 textContent 写入、不拼接 innerHTML（严格 CSP）；
  * - 布局小工具由 app.js 暴露的 window.AgentBoard.ui 提供。
  */
@@ -41,8 +43,8 @@
     refused: { label: '不改动', tone: 'idle' },
   };
   const CLI_SOURCE = { env: '环境变量指定的位置', bundle: '应用包内置', path: 'PATH 上的命令', installed: '常见安装位置', home: '用户目录' };
-  const OUTCOME = { created: '已新建', updated: '已更新', unchanged: '无需改动', skipped: '已跳过', failed: '未写入' };
-  const OUTCOME_TONE = { created: 'ok', updated: 'ok', unchanged: '', skipped: 'warn', failed: 'error' };
+  const OUTCOME = { created: '已新建', updated: '已更新', unchanged: '无需改动', skipped: '已跳过', failed: '未写入', unverified: '已保存，但 GitHub 不认' };
+  const OUTCOME_TONE = { created: 'ok', updated: 'ok', unchanged: '', skipped: 'warn', failed: 'error', unverified: 'warn' };
   const SOURCE = { recentProjects: '最近项目', session: '最近会话', tasks: '任务索引', manual: '手动添加' };
   const FILE_NAMES = { agents: 'AGENTS.md', claude: 'CLAUDE.md' };
   const AGENT_META = {
@@ -84,6 +86,10 @@
     planDraft: null, planNotesOpen: false,
     /** 当前显示的功能区块（TABS 里的 id）；结果块跟着发起操作的那个区块走。 */
     tab: 'scan', resultsTab: null,
+    /** 「检查更新的令牌」输入框里的草稿（切走再切回来还在）；保存成功后清空，令牌不再留在页面里。 */
+    tokenDraft: '',
+    /** 打开弹窗后要把焦点放到的区块内元素（选择器），例如从顶栏提示条过来时直接落在令牌输入框上；渲染到它为止。 */
+    focusTarget: null,
     /** 各区块自己的滚动位置：切回来还在上次看到的地方。 */
     tabScroll: {},
     /** 为 true 时渲染后把焦点放回当前 tab（点选或方向键切换之后）。 */
@@ -153,6 +159,13 @@
     const hit = expandHome(value).split('/').find((part) => SENSITIVE_PARTS.has(part));
     if (hit) return `不能指向敏感目录：${hit}`;
     return '';
+  };
+
+  /** 与服务端一致（服务端仍是最终判定）：GitHub 令牌只含字母、数字和下划线，20–255 位。 */
+  const checkGithubToken = (value) => {
+    const token = value.trim();
+    if (!token) return '请粘贴 GitHub 令牌';
+    return /^[A-Za-z0-9_]{20,255}$/.test(token) ? '' : '令牌格式不对：只含字母、数字和下划线（例如 ghp_… 或 github_pat_…），请检查是否复制完整';
   };
 
   /** 标签 + 输入框 + 说明 + 行内错误（失焦时校验，错误紧挨输入框）。 */
@@ -1441,6 +1454,75 @@
     return section;
   }
 
+  const githubTokenInfo = () => state.config?.githubToken ?? { saved: false, source: null, envName: null };
+
+  function githubStatus() {
+    const info = githubTokenInfo();
+    if (info.source === 'env') return { label: '已由环境变量提供', tone: 'running' };
+    return info.source === 'config' ? { label: '已设置', tone: 'running' } : { label: '未设置', tone: 'idle' };
+  }
+
+  /** 「检查更新的令牌」：仓库是私有时，看板检查 / 下载更新都要带一个有读取权限的 GitHub 令牌。只写看板自己的 config.json，不走确认块；
+   *  令牌只进不出（接口只回报有没有、从哪来），保存后立刻用它检查一次更新，结果就显示在这里。 */
+  function sectionGithub() {
+    const info = githubTokenInfo();
+    const section = el('section', 'cfg__sec');
+    const badge = githubStatus();
+    sectionHead(section, 'download', 'cfg-h-github', '8. 检查更新的令牌', chip(badge.label, badge.tone));
+    section.append(text('p', 'cfg__desc', '仓库是私有时，看板的「检查更新」「立即更新」都要带一个有读取权限的 GitHub 令牌。在 GitHub 的 Settings → Developer settings → Personal access tokens 里建一个 Fine-grained token：Repository access 只选 ly9doo/agent-board，Permissions 只给 Contents（Read-only）。'));
+    if (info.source === 'env') {
+      section.append(note(`当前由环境变量 ${info.envName} 提供令牌，它优先于这里保存的。${info.saved ? '下面保存的令牌现在不生效，可以清除。' : '不需要在这里再填。'}`, 'idle'));
+    } else if (info.source === 'config') {
+      section.append(note(`已保存一个令牌：只在这台机器的 ${shortPath(state.config.settingsFile)} 里，保存后不再显示。`, 'ok'));
+    } else {
+      section.append(note('还没有设置：公开仓库不需要；私有仓库不设置的话，检查更新会返回 HTTP 404。', 'idle'));
+    }
+
+    const form = el('form', 'cfg__form');
+    form.noValidate = true;
+    const tokenField = field({ id: 'cfgGithubToken', label: 'GitHub 令牌', value: state.tokenDraft, placeholder: 'github_pat_… 或 ghp_…', help: '粘贴进来即可，首尾的空格会去掉。保存后输入框清空，令牌不会再显示；想换一个就重新粘贴保存。', validate: checkGithubToken });
+    tokenField.input.type = 'password';
+    // 别让浏览器的自动填充往里塞已保存的网站密码
+    tokenField.input.autocomplete = 'new-password';
+    tokenField.input.addEventListener('input', () => { state.tokenDraft = tokenField.input.value; });
+    const reveal = button('显示', null, null, null);
+    reveal.setAttribute('aria-pressed', 'false');
+    reveal.addEventListener('click', () => {
+      const show = tokenField.input.type === 'password';
+      tokenField.input.type = show ? 'text' : 'password';
+      setText(reveal, show ? '隐藏' : '显示');
+      reveal.setAttribute('aria-pressed', String(show));
+    });
+    // button() 统一生成 type="button"，需显式触发 submit 才能走同一条校验路径
+    const save = button('保存并检查更新', 'btn--primary', 'check', 'set-github-token');
+    save.addEventListener('click', () => form.requestSubmit());
+    const row = el('div', 'cfg__row');
+    row.append(tokenField.wrap, reveal);
+    const clear = button('清除已保存的令牌', null, null, 'clear-github-token');
+    clear.disabled = state.busy || !info.saved;
+    clear.addEventListener('click', () => send({ action: 'clear-github-token' }));
+    const actions = el('div', 'cfg__actions');
+    actions.append(save, clear);
+    form.append(row, actions);
+    form.addEventListener('submit', (event) => {
+      event.preventDefault();
+      state.tokenDraft = tokenField.input.value;
+      if (!tokenField.validate()) { tokenField.input.focus(); return; }
+      const token = state.tokenDraft.trim();
+      state.tokenDraft = '';
+      send({ action: 'set-github-token', token }, async (results) => {
+        // 保存成功后立刻用新令牌检查一次更新：GitHub 认不认，当场就知道（环境变量里有令牌时它优先，验证的是那一个）
+        if (results.some((result) => result.outcome === 'failed')) return;
+        const check = await window.AgentBoard.checkUpdate?.();
+        if (!check) return;
+        if (check.error) results.push({ outcome: 'unverified', message: check.error.replace(/^更新检查失败：/, '') });
+        else results.push({ outcome: 'updated', message: check.available ? `令牌可用：发现新版本 v${check.release.version}，可在顶栏点「立即更新」` : `令牌可用：当前已是最新版本 v${check.currentVersion}` });
+      });
+    });
+    section.append(form);
+    return section;
+  }
+
   function sectionPreview() {
     const details = el('details', 'cfg__preview');
     if (state.previewOpen) details.open = true;
@@ -1456,7 +1538,7 @@
     box.tabIndex = -1;
     box.setAttribute('aria-label', '操作结果');
     const outcomes = state.results.map((result) => result.outcome);
-    const tone = outcomes.includes('failed') ? 'error' : outcomes.includes('skipped') ? 'warn' : 'ok';
+    const tone = outcomes.includes('failed') ? 'error' : outcomes.some((outcome) => outcome === 'skipped' || outcome === 'unverified') ? 'warn' : 'ok';
     setData(box, 'tone', tone);
     const headline = tone === 'error' ? '未完成' : tone === 'warn' ? '部分完成' : '已完成';
     box.append(text('h3', 'cfg__title', `操作结果 · ${headline}`));
@@ -1481,7 +1563,7 @@
   const summaryOf = (results) => {
     const count = (outcome) => results.filter((result) => result.outcome === outcome).length;
     const parts = [];
-    for (const outcome of ['created', 'updated', 'unchanged', 'skipped', 'failed']) if (count(outcome)) parts.push(`${OUTCOME[outcome]} ${count(outcome)} 项`);
+    for (const outcome of ['created', 'updated', 'unchanged', 'skipped', 'unverified', 'failed']) if (count(outcome)) parts.push(`${OUTCOME[outcome]} ${count(outcome)} 项`);
     return parts.join('，');
   };
 
@@ -1539,7 +1621,8 @@
     return { label: count ? `可选项目 ${count} 个` : '暂无可选项目', tone: 'idle' };
   }
 
-  /** 一个功能区块一个 tab，顺序仍是 1 → 7；status 对应区块标题上的徽章。 */
+  /** 一个功能区块一个 tab，顺序仍是 1 → 7（第 8 个与接入流程无关，是看板自己检查更新用的）；status 对应区块标题上的徽章；
+   *  focus：从别处直接打开到这个区块时，焦点落在哪个元素上。 */
   const TABS = [
     { id: 'scan', icon: 'users', label: '1. 环境扫描', render: sectionScan, status: scanStatus },
     { id: 'primary', icon: 'cpu', label: '2. 选择主 Agent', render: sectionPrimary, status: primaryStatus },
@@ -1548,6 +1631,7 @@
     { id: 'agents', icon: 'shield', label: '5. Agent 接入', render: sectionAgents, status: agentsStatus },
     { id: 'skills', icon: 'layers', label: '6. 安装技能包', optional: true, render: sectionSkills, status: skillsStatus },
     { id: 'projects', icon: 'folder', label: '7. 按项目接入', optional: true, render: sectionProjects, status: projectsStatus },
+    { id: 'github', icon: 'download', label: '8. 检查更新的令牌', optional: true, render: sectionGithub, status: githubStatus, focus: '#cfgGithubToken' },
   ];
 
   /** 宽屏 tab 竖排在左，窄屏排在上方：与样式表里的断点一致。 */
@@ -1638,6 +1722,11 @@
     refs.body.setAttribute('aria-busy', state.busy ? 'true' : 'false');
     panel.scrollTop = state.tabScroll[current.id] ?? 0;
     if (focusTab) list.querySelector('[aria-selected="true"]')?.focus({ preventScroll: true });
+    // 从别处（顶栏提示条的「设置令牌」）过来时直接落到目标元素上；它还没渲染出来就留着，下一次渲染再落
+    if (state.focusTarget) {
+      const target = panel.querySelector(state.focusTarget);
+      if (target) { state.focusTarget = null; target.focus(); }
+    }
     refs.reload.disabled = state.busy;
   }
 
@@ -1669,7 +1758,8 @@
     if (dropped) announce('重新检测完成；选项可能有变，确认块已撤销，请重新点一次要做的操作');
   }
 
-  async function send(payload) {
+  /** 发起一次写入。after：请求成功、重新检测之后接着做的事（保存 GitHub 令牌后立刻验证一次），可以直接往 results 里追加结果。 */
+  async function send(payload, after) {
     state.busy = true;
     state.pending = null;
     state.results = null;
@@ -1695,6 +1785,7 @@
         state.loadError = `重新检测失败：${error.message}`;
       }
       pruneSelection();
+      if (after) await after(state.results);
     } catch (error) {
       state.results = [{ outcome: 'failed', message: error.message }];
     } finally {
@@ -1708,18 +1799,32 @@
   }
 
   // ---- 弹窗开关 --------------------------------------------------------------
-  function open() {
-    if (!refs.dialog || refs.dialog.open) return;
-    refs.dialog.showModal();
-    document.documentElement.classList.add('modal-open');
-    refs.title.focus();
-    refresh();
+  /** 打开弹窗；tab 给了合法的区块 id 时直接落到那个区块（例如检查更新缺令牌 → 「检查更新的令牌」），焦点跟着落到它的输入框上。 */
+  function open(tab) {
+    if (!refs.dialog) return;
+    // 顶栏按钮直接把它当 click 监听器用，传进来的是事件对象：不是区块 id 就按原样打开
+    const target = TABS.find((item) => item.id === tab) ?? null;
+    if (target) {
+      state.tab = target.id;
+      state.resultsTab = target.id;
+      state.focusTarget = target.focus ?? null;
+    }
+    if (refs.dialog.open) {
+      if (target && !state.busy) render();
+    } else {
+      refs.dialog.showModal();
+      document.documentElement.classList.add('modal-open');
+      refs.title.focus();
+      refresh();
+    }
   }
 
   function init() {
     const tools = window.AgentBoard?.ui;
     if (!tools) return;
     ({ el, icon, setText, setData, shortPath, announce, home } = tools);
+    // 给 app.js 用：顶栏提示条上的「设置令牌」直接打开到「检查更新的令牌」
+    if (window.AgentBoard) window.AgentBoard.configPanel = { open };
     refs.dialog = document.getElementById('configModal');
     refs.body = document.getElementById('configBody');
     refs.title = document.getElementById('configTitle');
@@ -1739,6 +1844,7 @@
     refs.dialog.addEventListener('close', () => {
       document.documentElement.classList.remove('modal-open');
       state.pending = null;
+      state.focusTarget = null;
       refs.trigger.focus();
     });
   }

@@ -296,6 +296,63 @@ test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字
   assert.match(allHidden.hiddenAgentsError, /已回退到全部展示/);
 });
 
+test('set-github-token：保存到 config.json，接口只回报「有没有、从哪来」而绝不带令牌；环境变量优先；可清除；坏的值拒绝或静默丢弃', () => {
+  const home = sandbox();
+  const boardDir = tempDir('agent-board-board-');
+  const saved = { board: process.env.AGENT_BOARD_GITHUB_TOKEN, gh: process.env.GH_TOKEN };
+  delete process.env.AGENT_BOARD_GITHUB_TOKEN;
+  delete process.env.GH_TOKEN;
+  try {
+    const config = setup(home, boardDir).config;
+    const TOKEN = `ghp_${'a1B2'.repeat(9)}`;
+    const settingsFile = path.join(boardDir, 'config.json');
+    const stored = () => JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+    assert.deepEqual([config.githubToken(), config.inspect().githubToken], ['', { saved: false, source: null, envName: null }], '没保存过');
+
+    const [result] = config.apply({ action: 'set-github-token', token: `  ${TOKEN}\n` });
+    assert.deepEqual([result.outcome, result.file, result.message], ['updated', settingsFile, '已保存 GitHub 令牌']);
+    assert.equal(JSON.stringify(result).includes(TOKEN), false, '结果里不回显令牌');
+    assert.equal(config.githubToken(), TOKEN, '首尾空白去掉后交给更新器');
+    assert.deepEqual(config.inspect().githubToken, { saved: true, source: 'config', envName: null });
+    assert.equal(JSON.stringify(config.inspect()).includes(TOKEN), false, '检测结果（就是接口回给页面的内容）里没有令牌');
+    assert.equal(stored().githubToken, TOKEN, '令牌确实保存在看板自己的 config.json 里');
+    if (process.platform !== 'win32') assert.equal(fs.statSync(settingsFile).mode & 0o777, 0o600, '带令牌的 config.json 仅本用户可读写');
+    assert.equal(config.apply({ action: 'set-github-token', token: TOKEN })[0].outcome, 'unchanged', '同一个令牌再存一次');
+
+    // 与其它字段互不覆盖
+    config.apply({ action: 'set-primary-agent', agent: 'codex' });
+    assert.deepEqual(stored(), { githubToken: TOKEN, primaryAgent: 'codex' }, '改主 Agent 不动令牌');
+    assert.equal(setup(home, boardDir).config.githubToken(), TOKEN, '重新打开还在');
+
+    // 格式不对（太短、有空白、超长、不是字符串）或者没填：拒绝，已保存的不受影响
+    for (const bad of ['', '   ', 'short', 'has space in it and is long enough', `x${'a'.repeat(300)}`, 123456789, null, undefined, [`ghp_${'z'.repeat(36)}`]]) {
+      assert.throws(() => config.apply({ action: 'set-github-token', token: bad }), UserError, JSON.stringify(bad) ?? String(bad));
+    }
+    assert.equal(config.githubToken(), TOKEN);
+
+    // 环境变量里有令牌时优先用它：接口照实说「来自环境变量」
+    process.env.GH_TOKEN = `ghp_${'c3D4'.repeat(9)}`;
+    assert.deepEqual(config.inspect().githubToken, { saved: true, source: 'env', envName: 'GH_TOKEN' });
+    delete process.env.GH_TOKEN;
+
+    const [cleared] = config.apply({ action: 'clear-github-token' });
+    assert.deepEqual([cleared.outcome, cleared.message, JSON.stringify(cleared).includes(TOKEN)], ['updated', '已清除保存的 GitHub 令牌', false]);
+    assert.deepEqual(stored(), { primaryAgent: 'codex' }, '只删令牌这一个字段');
+    assert.deepEqual([config.githubToken(), config.inspect().githubToken], ['', { saved: false, source: null, envName: null }]);
+    assert.equal(config.apply({ action: 'clear-github-token' })[0].outcome, 'unchanged', '没保存过就没有可清除的');
+
+    // config.json 里的值坏了：静默丢弃，不算错误
+    fs.writeFileSync(settingsFile, JSON.stringify({ githubToken: 'too short', primaryAgent: 'codex' }));
+    const lenient = setup(home, boardDir).config;
+    assert.deepEqual([lenient.githubToken(), lenient.inspect().githubToken.saved, lenient.inspect().settingsError], ['', false, null]);
+  } finally {
+    for (const [key, value] of [['AGENT_BOARD_GITHUB_TOKEN', saved.board], ['GH_TOKEN', saved.gh]]) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+});
+
 test('write-global zcode：与 Codex 同一套规则——保留原文、先备份、只动托管块；同目录其它文件不碰', () => {
   const home = sandbox();
   fs.mkdirSync(path.join(home, '.zcode', 'v2'), { recursive: true });

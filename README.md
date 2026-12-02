@@ -91,11 +91,11 @@ node server.mjs
 
 首页顶栏会显示当前版本。点击「检查更新」时才访问 GitHub，不做后台轮询；发现较新 Release 后会显示版本号、发布时间和更新摘要。已从 macOS 应用包或 Windows 便携包启动时，点击「立即更新」会下载对应平台的 Release、退出旧程序、替换并重新启动。更新失败时仍可点「查看 Release」手动处理。
 
-私有仓库需要 GitHub 认证：优先使用环境变量 `AGENT_BOARD_GITHUB_TOKEN` 或 `GH_TOKEN`，未设置时尝试使用本机已登录的 `gh api`；令牌只用于请求头，不会写入页面、日志或共享记忆。源码目录启动的开发实例只显示新版本和 Release 入口，不会自动替换源码。
+私有仓库需要 GitHub 认证，令牌的来源依次是：环境变量 `AGENT_BOARD_GITHUB_TOKEN` 或 `GH_TOKEN` → 「记忆配置 → 8. 检查更新的令牌」里保存在看板目录 `config.json` 的令牌 → 本机已登录的 `gh api`。都没有时检查更新得到 404，提示条会说明原因并给出「设置令牌」按钮，直接打开到那个区块；令牌保存后页面不再能读到它（接口只回报有没有、从哪来），它只用于请求 GitHub 的请求头，不会写入日志或共享记忆。源码目录启动的开发实例只显示新版本和 Release 入口，不会自动替换源码。
 
 ## 换新机器：记忆配置 1 → 7
 
-打开顶栏的「记忆配置」，左侧是 1 → 7 七个 tab，点一个，右侧显示该步的内容，每个 tab 下有一行该步的状态（如「已安装 3/3」「尚未选择」），照着走一遍即可。每一步的依据都来自只读检测，页面上写明；只有点「保存 / 写入 / 安装」类按钮并确认后才会改动文件。
+打开顶栏的「记忆配置」，左侧是 1 → 7 七个 tab（另有一个与接入流程无关的「8. 检查更新的令牌」），点一个，右侧显示该步的内容，每个 tab 下有一行该步的状态（如「已安装 3/3」「尚未选择」），照着走一遍即可。每一步的依据都来自只读检测，页面上写明；只有点「保存 / 写入 / 安装」类按钮并确认后才会改动文件。
 
 | 步骤 | 做什么 | 依据（全部只读） |
 | :--- | :--- | :--- |
@@ -106,6 +106,7 @@ node server.mjs
 | **5. Agent 接入** | 四张卡片（Antigravity、Codex、ZCode、Claude Code）同一种样式：状态 → 生效的文件 → 需要你做的事。按钮只有四种：写入约定 / 追加托管块 / 更新托管块 / 更新规则文件。Claude Code 只在这一步接入约定：全局指令文件是 `~/.claude/CLAUDE.md`，没有这个文件时显示「未接入」；它不能选作主 Agent，也不参与分工与派发，看板不监控它的会话。卡片下方的「首页展示」用来勾选哪些 Agent 在首页占一栏（至少留一个）：只改看板自己的 `config.json`，点「保存首页展示」即生效，不需要确认 | 指令文件里有没有约定、托管块与当前模板是否一致；Antigravity 另看技能包里的规则文件；Claude Code 只看 `~/.claude/CLAUDE.md` 这一个文件，`~/.claude` 下的其它文件不读 |
 | **6. 安装技能包（可选）** | 把共享记忆规则、同步技能、Codex / ZCode 派发技能装进 Antigravity 的插件目录；两个派发技能同时装进 Codex 与 ZCode 读取技能的 `~/.agents/skills/`，这样无论主 Agent 选哪一端，都能把任务直接派给其它 Agent 的命令行。派发只允许一层，被派发出去的会话不能再派发 | 技能包里的文件与模板比对（派发技能包的两个安装位置分别显示）；派发脚本要用的 Codex / ZCode 命令行与 Node 是否找得到 |
 | **7. 按项目接入（可选）** | 需要按项目写入时，把约定写进项目根目录的 `AGENTS.md`（可选 `CLAUDE.md`） | 最近项目取自 ZCode 设置与任务索引（只取路径），也可手动添加 |
+| **8. 检查更新的令牌（可选）** | 仓库是私有时，「检查更新」「立即更新」要带一个有读取权限的 GitHub 令牌：粘贴后点「保存并检查更新」，立刻用它检查一次并把结果显示在这里（GitHub 不认会当场说明）。只改看板自己的 `config.json`，不走确认块；保存后令牌不再显示，可随时清除 | `config.json` 里有没有保存过、环境变量里有没有提供；接口只回报「有没有、从哪来」，令牌本身不回到页面 |
 
 **托管块**是全局指令文件里由看板维护的一小段文字，用 `<!-- ai-memory:start -->` 和 `<!-- ai-memory:end -->` 两行标记包住；各端的托管块内容完全一样：开始任务前先读共享记忆目录里的 `MEMORY.md`，完成里程碑后把进展写回对应项目档案的「交接日志」，v1.6.3 起还有一条「按分工路由派活」（见下方「主 Agent 怎么知道该派发」）。所以无论在哪个 Agent 里做了任务，记录都落在同一个地方。
 
@@ -177,6 +178,7 @@ node server.mjs
 | 防 XSS | 前端所有动态内容经 `textContent` 写入，不拼接 `innerHTML` |
 | 监控数据源只读 | SQLite 以只读 / immutable 方式打开；文件只做 `stat` 与有界读取；采集链路没有任何写入、删除操作 |
 | 不碰凭据 | 读取入口统一经 `assertSafeToRead()`：拒绝 `provider_config.json`、`auth.json`、`config.toml`、`.env*`、`credentials*`、`secrets*`、`id_rsa`、`*.pem\|p12\|pfx\|key` |
+| 唯一保存的凭据：检查更新用的 GitHub 令牌 | 用户在「记忆配置 → 8. 检查更新的令牌」里主动填写的令牌保存在看板目录的 `config.json`（各端的凭据仍然一概不碰），只用于请求 GitHub 的 `Authorization` 头。它不经过任何发往前端的接口（`GET /api/memory-config` 只回报有没有、从哪来），不进日志与共享记忆；即便出现在某条消息里，也会被下一行的 `redact()` 脱敏。环境变量 `AGENT_BOARD_GITHUB_TOKEN` / `GH_TOKEN` 优先于它 |
 | 输出脱敏 | 发往前端的全部字符串经 `redact()`：`sk-…`、JWT、`AKIA…`、`AIza…`、GitHub / Slack Token、`Bearer …`、URL userinfo、`api_key\|token\|secret\|password\|cookie=…`、中文「密码 / 口令 / 密钥 / 令牌 / 凭证」以及 ≥40 位字母数字长串 |
 | 敏感日志最小化读取 | 各端日志都只增量解析**结构元数据**，用完即丢弃，不向前端输出原文：ZCode `rollout/model-io-*.jsonl`（含请求头与完整对话）只取每次模型调用的完成原因、时间、工具名、token 用量；Codex `rollout*.jsonl` 只取工具调用 / 工具输出事件的类型、时间、工具名与轮次生命周期事件；Antigravity `logs/transcript*.jsonl` 只取每步记录的类型、时间，以及规划回复里工具调用的名称与个数。提示词、请求头、思考过程、回复正文、工具参数与工具输出都不保留。Antigravity `steps/*/output.txt` 只读文件大小与修改时间，不读内容 |
 | 用量数据同样只取元数据 | 用量面板（见「用量面板」）在上述日志里另取：ZCode rollout 里每次模型调用的耗时、token 用量、模型名与完成原因，以及响应头中**限额类字段**（`x-ratelimit-*`、`anthropic-ratelimit-*`、`retry-after`）的名字与数值；Codex rollout 里 `token_count`（用量、上下文窗口、限额快照）、模型 / 推理强度 / 提供方与轮次起止事件；Antigravity transcript 里规划回复的 token 用量与模型名；`~/Library/Logs/Antigravity/language_server.log` 尾部里「额度用尽 … Resets in …」错误行的时间戳与时长。超过 64KB 的 Codex 记录只解码开头用于判定类型，不整体解码。提示词、请求头的其余字段、回复与推理正文、工具参数与工具输出一律不读 |
@@ -203,6 +205,7 @@ node server.mjs
 | ZCode 设置只取项目路径 | 列出最近项目时读取 `~/.zcode/v2/setting.json` 的 `recentProjects` 与 `lastWorkspaceSession[].workspacePath`，其余字段解析后即丢弃，不向前端输出 |
 | Claude Code 只认一个文件 | 只把 `~/.claude/CLAUDE.md` 当作全局指令文件来检测与写入（规则与另外三个全局指令文件相同：只替换两个标记之间的内容，首次修改前留 `.bak`）；`~/.claude` 下的会话记录、凭据等其它文件一律不读。写入前同样要走确认块 |
 | 首页展示怎么存 | 「首页展示」勾选的结果存在看板目录的 `config.json`（`hiddenAgents`：首页不展示的 Agent 名数组，整份替换）。只改这一个文件，不碰任何 Agent 的文件，所以不需要确认块；至少保留一个 Agent。隐藏只是不显示：采集照常进行，已打开的首页（含其它标签页）随 SSE 立即跟着变。启动时读到不合法的值（不是数组、或不是这三个 Agent 的名字）静默按全部展示处理；全部 Agent 都被设成隐藏时回退到全部展示，并在面板上写明原因 |
+| 检查更新的令牌怎么存 | 在「8. 检查更新的令牌」里粘贴一个对 `ly9doo/agent-board` 有读取权限的 GitHub 令牌（Fine-grained token：Repository access 只选这个仓库，Permissions 只给 Contents: Read-only），保存在看板目录的 `config.json`（`githubToken`，macOS / Linux 上文件权限收紧为仅本用户可读写），自动更新时会原样带到新版本。保存后立刻用它检查一次更新，GitHub 认不认当场可见；环境变量 `AGENT_BOARD_GITHUB_TOKEN` / `GH_TOKEN` 优先于它。令牌只进不出：`GET /api/memory-config` 只回报 `{ saved, source, envName }`，保存过就不再显示，也不会进日志或共享记忆。不要把带令牌的 `config.json` 打进发行包 |
 
 `GET /api/memory-config` 是纯只读的检测接口，可在不写入任何文件的前提下查看各端状态、环境扫描、各 Agent 可用的模型、已保存的派发偏好、分工配置、首页展示及建议。
 
@@ -277,7 +280,7 @@ node server.mjs
 - **运行中的卡片**：整圈 2px 流光描边（与边框留 1px 间隙）+ 淡绿底色与外发光，流光顺时针 3.2 秒绕一圈，多张卡片按「所在栏 + 栏内序号」错开相位；状态同时由徽章文字表达，不只靠颜色。正文第一行是实时阶段（正在思考 / 正在修改文件 / 等待用户输入 …）与本阶段已用时，逐秒跳动；有这一行时不再显示「轮次进行中 / 等待续跑」这类重复的胶囊，耗时过长变黄、疑似卡住变红并把整张卡片转为出错色，详见「实时阶段」。ZCode 运行中的卡片右上角显示本轮已用时（逐秒跳动），并以胶囊展示模型 / 工具调用次数、上下文压缩次数、最近请求的工具、上下文与本轮输出 token 数。系统开启「减弱动态效果」或浏览器不支持 `@property` 时保留静态描边、不做动画。
 - **共享记忆**：「全部」页签给出各项目概览与跨项目最近交接；点项目页签查看该项目的当前状态、下一步待办与交接记录。
 - **用量面板**：顶栏「用量」按钮展开，覆盖在页面上方（顶栏之下、视口之内），面板内部滚动；宽屏三栏并排，≤600px 单栏、四格统计变两列。深浅色都适配，Esc 或点击面板外收起，详见「用量面板」。
-- **记忆配置（弹窗）**：顶栏按钮打开，Esc 或「完成」关闭，关闭后焦点回到入口按钮，再次打开停在上次的 tab。七个功能区块各是一个 tab，换新机器时按 1 → 7 走一遍（步骤与依据见「换新机器」）：
+- **记忆配置（弹窗）**：顶栏按钮打开，Esc 或「完成」关闭，关闭后焦点回到入口按钮，再次打开停在上次的 tab。七个功能区块各是一个 tab，换新机器时按 1 → 7 走一遍（步骤与依据见「换新机器」）；第 8 个 tab「检查更新的令牌」与接入流程无关，是看板自己检查更新用的：
   - **布局（左 tab、右内容）**：≥760px 时 tab 竖排在左（216px），右侧只显示当前 tab 的内容并自己滚动，tab 列表不跟着滚；弹窗宽 `min(1040px, 100vw - 32px)`、高 `min(88vh, 1000px)`，切换 tab 时高度不变。<760px 时 tab 排在上方按网格换行，只留标题（图标、「（可选）」与状态行隐藏），内容在下方；≤600px 弹窗占满整屏。区块内部的多列网格按右侧内容区的实际宽度排布，不会出现横向滚动。
   - **tab 上的状态行**：每个 tab 标题下有一行该步的状态（「已安装 N/3」「当前：X / 尚未选择」「使用默认推荐 / 已自定义分工（N 项）」「已接入 N/4」「命令行依赖 N/3 就绪」等），与区块标题上的徽章是同一份文字和颜色，不点进去也能看到哪一步还差什么。
   - **键盘**：Tab 键进入 tab 列表后只有当前 tab 一个停靠点；↑ ↓ ← → 在 tab 间移动并直接选中，Home / End 跳到首尾，焦点跟着走；再按 Tab 进入右侧内容。
@@ -288,7 +291,8 @@ node server.mjs
   - **5. Agent 接入**：各端用同一种卡片——状态 → 生效的文件 → 需要你做的事，同一种状态在各端的含义和颜色都一样。按钮随状态变化：「写入约定」（文件不存在）、「追加托管块」（文件里已有手写的约定，原文保留，只在末尾追加）、「更新托管块」（托管块过期，只替换两个标记之间的内容）；Antigravity 经技能包接入时是「更新规则文件」。卡片下方的折叠面板解释「什么是托管块」，再往下的折叠块可预览将写入的约定（标记块内容）。第四张卡片是 Claude Code（全局指令文件 `~/.claude/CLAUDE.md`，本机没有这个文件时显示「未接入」，点「写入约定」并确认后新建；它只在这里接入约定，不能选作主 Agent，也不参与分工与派发，看板不监控它的会话）。卡片下方的「首页展示」是三个带 Agent 标识的复选框（Antigravity、Codex、ZCode）加「保存首页展示」：勾选的端在首页各占一栏，取消勾选的从任务看板、快捷跳转与用量看板里摘掉，至少留一个；状态行写明已保存的是什么、保存后会变成什么，全部勾选或与已保存的一致时按钮禁用。它只改看板自己的 `config.json`，不走确认块。
   - **6. 安装技能包（可选）**：把共享记忆规则、同步技能、Codex / ZCode 派发技能装进 Antigravity 的插件目录，两个派发技能同时装进 Codex 与 ZCode 读取技能的 `~/.agents/skills/`；逐项显示状态（派发技能包的两个安装位置分别显示），依赖的命令行找不到时写明是哪一个。安装时会把「3. 模型与分工」的分工路由镜像到各安装位置的 `dispatch-plan.json`。已安装的技能文件是升级前的旧版时，写明它不会读取派发偏好文件与 `dispatch-plan.json`，需要勾选「覆盖已有自定义文件」重新安装。
   - **7. 按项目接入（可选）**：列出最近项目与任务工作区（取自 ZCode 设置与任务索引，只取路径），也可手动添加路径（须带项目标志）。勾选项目、选择 `AGENTS.md` 和 / 或 `CLAUDE.md`，点「写入所选项目」；每个项目旁显示两个文件各自的状态。
-  - 每次写入前都有一步行内确认，写明将改动的文件与改动方式；确认块和写入后的结果块都留在发起操作的那个 tab 里（请求进行中不能切换 tab；中途关掉弹窗再打开，也会回到那个 tab），结果块出现后焦点落在它上面并通过 `aria-live` 播报。确认块只对它出现时的选项负责：之后又改了下拉、勾选或目录（或点了「重新检测」），确认块自动撤销并播报原因，要写入得重新点一次「保存 / 写入 / 安装」。除此之外面板不做任何写入，唯一不走确认块的是「首页展示」——它只改看板自己的 `config.json`，点「保存首页展示」即生效。
+  - **8. 检查更新的令牌（可选）**：一个密码框（可点「显示」核对）加「保存并检查更新」「清除已保存的令牌」。状态行写明现在有没有令牌、来自哪里（环境变量优先于这里保存的）。保存后立刻用新令牌检查一次更新，结果跟在操作结果里：「令牌可用：当前已是最新版本」/「发现新版本」，或者「已保存，但 GitHub 不认」及原因。顶栏提示条在检查更新缺令牌或令牌被拒时给出「设置令牌」按钮，点了直接打开到这个 tab，焦点落在密码框上。它只改看板自己的 `config.json`，不走确认块。
+  - 每次写入前都有一步行内确认，写明将改动的文件与改动方式；确认块和写入后的结果块都留在发起操作的那个 tab 里（请求进行中不能切换 tab；中途关掉弹窗再打开，也会回到那个 tab），结果块出现后焦点落在它上面并通过 `aria-live` 播报。确认块只对它出现时的选项负责：之后又改了下拉、勾选或目录（或点了「重新检测」），确认块自动撤销并播报原因，要写入得重新点一次「保存 / 写入 / 安装」。除此之外面板不做任何写入，不走确认块的只有「首页展示」与「检查更新的令牌」——两者都只改看板自己的 `config.json`，点保存即生效。
 - **代码更新提示条**：服务启动后代码文件有改动时出现在页面顶部，提供「重启服务」或「刷新页面」按钮（见「更新代码后」）。
 - **自适应**：≥1440px 时共享记忆固定在右侧；900–1439px 为三栏 + 底部记忆区（隐藏的栏不占位，剩下的栏平分整行，只剩一栏时最宽 640px）；<900px（分屏窄窗口）变为单列，顶栏出现跳转胶囊（空间不足时自动换行），可一键跳到对应 Agent；≤420px 时顶栏只保留品牌图标，刷新 / 用量 / 记忆配置按钮只留图标（主题按钮本来就是图标），保证状态栏不折行；≤359px 时这些按钮再收窄一档（32px）。
 
@@ -300,7 +304,7 @@ node server.mjs
 | `AGENT_BOARD_TICK_MS` | `1000` | 采集与 SSE 推送间隔（250–60000） |
 | `AGENT_BOARD_ACTIVE_WINDOW_MS` | `120000` | 判定「运行中」的写入时间窗（≥1000，毫秒） |
 | `AGENT_BOARD_ZCODE_LIMIT` / `AGENT_BOARD_CODEX_LIMIT` / `AGENT_BOARD_ANTIGRAVITY_LIMIT` | `10 / 8 / 8` | 每栏最多展示的卡片数（统计数字仍按全部记录计算） |
-| `AGENT_BOARD_GITHUB_TOKEN` / `GH_TOKEN` | 未设置 | 私有 GitHub 仓库更新检查与下载使用的令牌；也可以改用已登录的 `gh auth login`，令牌不会输出 |
+| `AGENT_BOARD_GITHUB_TOKEN` / `GH_TOKEN` | 未设置 | 私有 GitHub 仓库更新检查与下载使用的令牌，优先于「记忆配置 → 检查更新的令牌」里保存在 `config.json` 的那个；也可以改用已登录的 `gh auth login`，令牌不会输出 |
 | `AGENT_BOARD_ZCODE_CLI_PENDING_MAX_MS` | `300000` | 被派发的 ZCode CLI 启动后多久之内算「刚启动」（显示为运行中）；超过后仍没有模型调用记录的改判为空闲（10000–1800000，毫秒） |
 | `AGENT_BOARD_NODE` | 未设置 | 运行 ZCode 命令行要用的 Node（`start.sh`、环境扫描与派发技能包共用）。不设置时依次找 `~/.local/bin/node`、`PATH` 上的 `node`（Windows 上没有扩展名的文件执行不了，只找 `PATH` 上的 `node.exe` / `.cmd` / `.bat`）。Windows 上自带的启动脚本 `desktop/windows/start-windows.ps1` 也认它（端口同理认 `AGENT_BOARD_PORT`），更新器重启时会把当前服务用的 Node 和端口按这两个变量传下去；ZCode 的 PowerShell 派发脚本依次找：这个变量 → 安装技能包时看板自己所用的 Node → ZCode 桌面版自带的运行时 → `PATH` 上的 `node` |
 | `CODEX_BIN` | 未设置 | Codex 命令行（环境扫描与派发技能包使用）。不设置时 macOS 先找 ChatGPT.app 内置的那份，再找 `PATH` 上的 `codex`；Windows 先找 `PATH` 上的 `codex`（`.exe` / `.cmd` / `.bat`），再找 npm 全局目录（`%APPDATA%\npm`）与 WinGet 的 Links 目录（`%LOCALAPPDATA%\Microsoft\WinGet\Links`）。Codex 桌面版（商店应用）自带的引擎不是独立安装的命令行，不在自动查找范围内，需要时用这个变量指定 |
@@ -317,10 +321,10 @@ node server.mjs
 | `GET /api/state` | 当前完整快照（JSON）。运行中的条目另带 `phase: { key, label, sinceMs, level, aliveMs, detail, inferred, note }`：阶段键与名称、本阶段开始时刻、提醒级别（0 无 / 1 耗时较长 / 2 疑似卡住）、日志最近写入时刻、补充说明、是否为推断、判定依据；只有结构元数据，不含对话内容。另带 `usage`：各 Agent / 模型的用量（速度样本、今日消耗、本轮与上一轮、上下文、限额窗口），同样只有时间、token 数、模型名与限额数字。另带 `hiddenAgents`：首页不展示的 Agent（见「5. Agent 接入」的「首页展示」） |
 | `GET /api/events` | SSE：连接即推 `snapshot`，数据变化推 `update`，用量变化推 `usage`（内容不变时不重复推），每tick 推 `tick`，15s 心跳 |
 | `GET /api/health` | 健康检查：版本、运行方式（`standalone` / `launchd`）、已运行秒数、在线客户端数、各数据源 ok / error |
-| `GET /api/update/check` | 手动检查 GitHub 最新 Release，返回当前版本、最新版本、更新摘要、当前平台资产与是否支持自动更新 |
+| `GET /api/update/check` | 手动检查 GitHub 最新 Release，返回当前版本、最新版本、更新摘要、当前平台资产与是否支持自动更新。失败返回 502；是 GitHub 认证这一类的问题时另带 `reason`：`GITHUB_TOKEN_MISSING`（没给令牌，私有仓库匿名访问得到 404）或 `GITHUB_TOKEN_REJECTED`（令牌无效、过期或没有这个仓库的权限），页面据此给出「设置令牌」的入口 |
 | `POST /api/refresh` | 清空增量缓存与用量采集进度（今日数字随后重新分拍补齐）并返回最新快照 |
 | `GET /api/memory-config` | **只读检测**：记忆目录状态、各端接入状态、最近项目（取自 ZCode 设置与任务索引）及各自指令文件的状态、将要写入的约定内容预览、环境扫描与模型分工建议（`wizard`），以及本次进程的写入令牌 `nonce`；另带已保存的首页展示（`hiddenAgents`，值不合法、已回退到全部展示时带说明 `hiddenAgentsError`）。可用重复的 `project=<路径>` 参数追加要检测的项目 |
-| `POST /api/memory-config/apply` | 应用配置，JSON 请求体 `{"nonce":"…","action":"…"}`。`action` 取值：`set-memory-dir`（另带 `dir`）、`init-memory`、`set-primary-agent`（另带 `agent`：`antigravity` / `codex` / `zcode`）、`set-dispatch-models`（旧版按 Agent 勾选的派发偏好，另带 `models`：`{ "antigravity": ["模型名", …], "codex": […], "zcode": […] }`，整份替换；每个清单最多 12 个，第一个是默认模型）、`set-dispatch-plan`（另带 `plan`：`{ "implement": { "agent": "codex", "model": "gpt-6.1-sol", "effort": "high" }, "debug": …, "review": … }`，整份替换已保存的分工配置；任务只认 `implement` / `debug` / `review` 与 `orchestrate`（理解需求与统筹：`agent` 记保存时的主 Agent，只有模型与推理强度有意义；换了主 Agent 后这一项不再适用、按默认推荐显示），未知任务 / Agent、不合法的模型名或推理强度都会被拒绝；`model` / `effort` 为空串表示不指定、沿用该端默认，空对象等于全部恢复默认推荐；保存后同时镜像到插件根的 `dispatch-plan.json`）、`write-global`（另带 `target`：`antigravity` / `codex` / `zcode` / `claude`）、`set-hidden-agents`（首页展示：另带 `agents`，取值为首页**不展示**的 Agent 名数组，只能是 `antigravity` / `codex` / `zcode` 的子集，整份替换，存在看板 `config.json` 的 `hiddenAgents`；全部隐藏、出现别的名字或不是数组都会被拒绝）、`write-projects`（另带 `projects` 路径数组与 `files`，取值为 `agents` 即 `AGENTS.md`、`claude` 即 `CLAUDE.md`）、`install-skills`（另带 `items` 技能包 id 数组与 `overwrite`）。返回每个文件的结果 |
+| `POST /api/memory-config/apply` | 应用配置，JSON 请求体 `{"nonce":"…","action":"…"}`。`action` 取值：`set-memory-dir`（另带 `dir`）、`init-memory`、`set-primary-agent`（另带 `agent`：`antigravity` / `codex` / `zcode`）、`set-dispatch-models`（旧版按 Agent 勾选的派发偏好，另带 `models`：`{ "antigravity": ["模型名", …], "codex": […], "zcode": […] }`，整份替换；每个清单最多 12 个，第一个是默认模型）、`set-dispatch-plan`（另带 `plan`：`{ "implement": { "agent": "codex", "model": "gpt-6.1-sol", "effort": "high" }, "debug": …, "review": … }`，整份替换已保存的分工配置；任务只认 `implement` / `debug` / `review` 与 `orchestrate`（理解需求与统筹：`agent` 记保存时的主 Agent，只有模型与推理强度有意义；换了主 Agent 后这一项不再适用、按默认推荐显示），未知任务 / Agent、不合法的模型名或推理强度都会被拒绝；`model` / `effort` 为空串表示不指定、沿用该端默认，空对象等于全部恢复默认推荐；保存后同时镜像到插件根的 `dispatch-plan.json`）、`write-global`（另带 `target`：`antigravity` / `codex` / `zcode` / `claude`）、`set-hidden-agents`（首页展示：另带 `agents`，取值为首页**不展示**的 Agent 名数组，只能是 `antigravity` / `codex` / `zcode` 的子集，整份替换，存在看板 `config.json` 的 `hiddenAgents`；全部隐藏、出现别的名字或不是数组都会被拒绝）、`write-projects`（另带 `projects` 路径数组与 `files`，取值为 `agents` 即 `AGENTS.md`、`claude` 即 `CLAUDE.md`）、`install-skills`（另带 `items` 技能包 id 数组与 `overwrite`）、`set-github-token`（另带 `token`：检查更新用的 GitHub 令牌，保存在看板目录的 `config.json`，只进不出——`GET /api/memory-config` 只回报 `githubToken: { saved, source: 'env' | 'config' | null, envName }`）、`clear-github-token`。返回每个文件的结果 |
 | `POST /api/restart` | 平滑重启，JSON 请求体 `{"nonce":"…"}`；返回 202 与运行方式 |
 | `POST /api/update/apply` | 下载并安装最新平台包，JSON 请求体 `{"nonce":"…","tag":"v…"}`；成功返回 202，随后自动替换并重启。Windows 上替换便携目录时保留 `config.json` 和目录里新包没有的文件（例如自己放的启动器；目录不带），并沿用当前服务的 Node 和端口重启 |
 | `node server.mjs --dump` | 不启动服务，只打印一次快照 JSON（调试用） |

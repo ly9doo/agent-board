@@ -554,6 +554,7 @@
       releaseText: $('releaseText'),
       installUpdateBtn: $('installUpdateBtn'),
       releaseLink: $('releaseLink'),
+      releaseTokenBtn: $('releaseTokenBtn'),
       releaseClose: $('releaseClose'),
       jumpLinks: AGENTS.map((key) => document.querySelector(`.jump__link[data-agent="${key}"]`)),
       jumpCounts: AGENTS.map((key) => document.querySelector(`.jump__count[data-count="${key}"]`)),
@@ -595,9 +596,10 @@
       toastTimer = setTimeout(() => { refs.toast.dataset.show = 'false'; }, 3200);
     }
 
-    // 供「记忆配置」弹窗（config-panel.js）复用的小工具
+    // 供「记忆配置」弹窗（config-panel.js）复用的小工具；checkUpdate：保存 GitHub 令牌后立刻验证一次（config-panel.js 调用）
     window.AgentBoard = {
       ui: { el, icon, setText, setData, shortPath, fullTime, showToast, announce, home: () => state.snapshot?.server?.home ?? '' },
+      checkUpdate: () => checkLatestRelease(),
     };
 
     // ---- 代码更新提示与平滑重启 ----------------------------------------------------
@@ -625,8 +627,8 @@
       return Number.isNaN(date.getTime()) ? '' : date.toLocaleDateString('zh-CN');
     }
 
-    /** 不需要用户动手的提示（检查失败、已是最新）显示一会儿就收起，不留成一条永远在的红条；「发现新版本」带着按钮，
-     *  留到用户处理或手动关闭为止。结果本身一直留在内存里，不受提示栏收起的影响。 */
+    /** 不需要用户动手的提示（检查失败、已是最新）显示一会儿就收起，不留成一条永远在的红条；「发现新版本」与
+     *  「缺 GitHub 令牌 / 令牌不被认」带着按钮，留到用户处理或手动关闭为止。结果本身一直留在内存里，不受提示栏收起的影响。 */
     const RELEASE_NOTICE_MS = 12_000;
     let releaseHideTimer = 0;
 
@@ -646,13 +648,18 @@
       refs.releaseBar.hidden = false;
       refs.installUpdateBtn.hidden = true;
       refs.releaseLink.hidden = true;
+      refs.releaseTokenBtn.hidden = true;
       setData(refs.releaseBar, 'tone', result.error ? 'error' : null);
       // 「正在检查…」是调用时临时传进来的对象，不是 state.releaseCheck 本身，不会被当成结果自动收起
       const isFinal = result === state.releaseCheck && !result.installing;
       const hideSoon = () => { if (isFinal) releaseHideTimer = setTimeout(() => { refs.releaseBar.hidden = true; }, RELEASE_NOTICE_MS); };
       if (result.error) {
         setText(refs.releaseText, result.error);
-        hideSoon();
+        // 没给 GitHub 令牌、或者令牌不被 GitHub 认：给出直达「记忆配置 → 检查更新的令牌」的按钮，等用户处理，不自动收起
+        if (result.reason === 'GITHUB_TOKEN_MISSING' || result.reason === 'GITHUB_TOKEN_REJECTED') {
+          refs.releaseTokenBtn.hidden = false;
+          setText(refs.releaseTokenBtn, result.reason === 'GITHUB_TOKEN_MISSING' ? '设置令牌' : '检查令牌');
+        } else hideSoon();
         return;
       }
       const release = result.release;
@@ -745,28 +752,38 @@
     refs.restartBtn.addEventListener('click', restartServer);
     refs.reloadBtn.addEventListener('click', () => location.reload());
 
-    async function checkLatestRelease() {
-      if (state.releaseCheck?.checking) return;
-      state.releaseCheck = { checking: true };
-      refs.checkUpdateBtn.setAttribute('aria-busy', 'true');
-      refs.checkUpdateBtn.disabled = true;
-      renderReleaseCheck({ error: '正在检查 GitHub 最新版本…' });
-      try {
-        const response = await fetch('/api/update/check', { cache: 'no-store', headers: { Accept: 'application/json' } });
-        const result = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(result.error ?? `HTTP ${response.status}`);
-        state.releaseCheck = result;
-        renderReleaseCheck();
-        showToast(result.available ? `发现新版本 v${result.release.version}` : `当前已是最新版本 v${result.currentVersion}`);
-        announce(result.available ? `发现新版本 v${result.release.version}` : '当前已是最新版本');
-      } catch (error) {
-        state.releaseCheck = { error: `更新检查失败：${error.message}` };
-        renderReleaseCheck();
-        showToast(state.releaseCheck.error, 'error');
-      } finally {
-        refs.checkUpdateBtn.disabled = false;
-        refs.checkUpdateBtn.removeAttribute('aria-busy');
-      }
+    let releaseCheckInFlight = null;
+    /** 检查一次更新，返回最终结果（{ error, reason } 或 { available, release, … }）。顶栏的「检查更新」与「记忆配置 → 检查更新的令牌」
+     *  里保存后的验证共用：同时发起的几次拿到的是同一次检查的结果。 */
+    function checkLatestRelease() {
+      if (releaseCheckInFlight) return releaseCheckInFlight;
+      releaseCheckInFlight = (async () => {
+        refs.checkUpdateBtn.setAttribute('aria-busy', 'true');
+        refs.checkUpdateBtn.disabled = true;
+        renderReleaseCheck({ error: '正在检查 GitHub 最新版本…' });
+        try {
+          const response = await fetch('/api/update/check', { cache: 'no-store', headers: { Accept: 'application/json' } });
+          const result = await response.json().catch(() => ({}));
+          // reason：没给令牌（GITHUB_TOKEN_MISSING）/ 令牌被拒（GITHUB_TOKEN_REJECTED），提示条据此给出「设置令牌」按钮
+          if (!response.ok) throw Object.assign(new Error(result.error ?? `HTTP ${response.status}`), { reason: result.reason ?? null });
+          state.releaseCheck = result;
+          renderReleaseCheck();
+          showToast(result.available ? `发现新版本 v${result.release.version}` : `当前已是最新版本 v${result.currentVersion}`);
+          announce(result.available ? `发现新版本 v${result.release.version}` : '当前已是最新版本');
+        } catch (error) {
+          state.releaseCheck = { error: `更新检查失败：${error.message}`, reason: error.reason ?? null };
+          renderReleaseCheck();
+          showToast(state.releaseCheck.error, 'error');
+        } finally {
+          refs.checkUpdateBtn.disabled = false;
+          refs.checkUpdateBtn.removeAttribute('aria-busy');
+        }
+        return state.releaseCheck;
+      })();
+      const pending = releaseCheckInFlight;
+      const settle = () => { if (releaseCheckInFlight === pending) releaseCheckInFlight = null; };
+      pending.then(settle, settle);
+      return pending;
     }
 
     async function installLatestRelease() {
@@ -783,13 +800,13 @@
           body: JSON.stringify({ nonce: config.nonce, tag: result.release.tag }),
         });
         const data = await response.json().catch(() => ({}));
-        if (!response.ok) throw new Error(data.error ?? `HTTP ${response.status}`);
+        if (!response.ok) throw Object.assign(new Error(data.error ?? `HTTP ${response.status}`), { reason: data.reason ?? null });
         state.releaseCheck = { ...result, installing: true, accepted: true };
         renderReleaseCheck();
         setText(refs.releaseText, `正在下载 v${result.release.version}，完成后会自动重启…`);
         announce(`正在更新到 v${result.release.version}`);
       } catch (error) {
-        state.releaseCheck = { ...result, installing: false, error: `自动更新失败：${error.message}` };
+        state.releaseCheck = { ...result, installing: false, error: `自动更新失败：${error.message}`, reason: error.reason ?? null };
         renderReleaseCheck();
         showToast(state.releaseCheck.error, 'error');
       } finally {
@@ -799,6 +816,12 @@
 
     refs.checkUpdateBtn.addEventListener('click', checkLatestRelease);
     refs.installUpdateBtn.addEventListener('click', installLatestRelease);
+    refs.releaseTokenBtn.addEventListener('click', () => {
+      // 收起提示条，直接打开「记忆配置 → 检查更新的令牌」
+      clearTimeout(releaseHideTimer);
+      refs.releaseBar.hidden = true;
+      window.AgentBoard.configPanel?.open('github');
+    });
     refs.releaseClose.addEventListener('click', () => {
       // 只收起提示条：结果留在内存里（「立即更新」需要的状态不受影响），再点「检查更新」会重新显示
       clearTimeout(releaseHideTimer);
