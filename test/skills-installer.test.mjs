@@ -564,8 +564,27 @@ test('skills-installer: zcode-dispatch.ps1 用 Node 运行安装目录里的 zco
     // 找不到 ZCode：明确报错并以 1 退出
     const noApp = runPowerShell(script, ['exec', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_ZCODE_APP: path.join(home, 'nope'), LOCALAPPDATA: path.join(home, 'no-local'), ProgramFiles: path.join(home, 'no-pf') } });
     assert.deepEqual([noApp.status, /ZCode desktop app not found/.test(noApp.stderr)], [1, true]);
-    // 找不到 Node：明确报错并以 1 退出
-    const noNode = runPowerShell(script, ['exec', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: path.join(home, 'nope', 'node.exe'), PATH: SYSTEM_PATH } });
+    // 运行 zcode.cjs 的 Node 依次找：AGENT_BOARD_NODE 指定的 → 安装技能包时看板自己所用的那份（脚本里写着 process.execPath）→ ZCode 桌面版
+    // 自带的运行时 → PATH 上的 node。派发是在主 Agent 自己的 shell 里执行的，PATH 上的 node 可能很旧（zcode.cjs 要 22.13 以上）
+    assert.ok(text.includes(process.execPath), '脚本里写着安装技能包时看板自己所用的 Node');
+    const viaBoardNode = runPowerShell(script, ['exec', '--cwd', home, 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: path.join(home, 'nope', 'node.exe'), PATH: SYSTEM_PATH } });
+    assert.equal(viaBoardNode.status, 5, viaBoardNode.stderr || viaBoardNode.stdout, 'AGENT_BOARD_NODE 指向不存在的文件、PATH 上没有 node 时，用看板自己的 Node 照常派发');
+    // 找到的 Node 太旧：直接报错并说明怎么办，不去启动 zcode.cjs（否则它只会报一句看不懂的 ERR_UNKNOWN_BUILTIN_MODULE）
+    const oldNode = path.join(home, 'old-node.cmd');
+    fs.writeFileSync(oldNode, '@echo off\r\nif "%~1"=="-p" (echo 20.13.0) else (echo SHOULD-NOT-RUN)\r\nexit /b 1\r\n');
+    const tooOld = runPowerShell(script, ['exec', '--cwd', home, 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: oldNode } });
+    assert.deepEqual([tooOld.status, /Node v20\.13\.0 is too old to run zcode\.cjs \(needs 22\.13 or newer\)/.test(tooOld.stderr), tooOld.stdout.includes('SHOULD-NOT-RUN')], [1, true, false]);
+    // ZCode 桌面版自带的运行时兜底：看板没有可用的 Node（生成的脚本里这一档为空）、PATH 上也没有 node 时，用安装目录里的 ZCode.exe。
+    // 这里放一个假的 ZCode.exe：脚本会选它做运行时，探测版本时因为它不是可执行程序而失败——报错里带着它的路径，说明选中的是它
+    createSkillsInstaller({ home, boardNode: () => null }).install({ items: ['delegate-to-zcode'], memoryDir, overwrite: true });
+    assert.match(fs.readFileSync(script, 'utf8'), /这一档跳过/);
+    const fakeRuntime = path.join(app, 'ZCode.exe');
+    fs.writeFileSync(fakeRuntime, 'not a real executable');
+    const viaRuntime = runPowerShell(script, ['exec', '--cwd', home, 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: '', PATH: SYSTEM_PATH } });
+    assert.deepEqual([viaRuntime.status, viaRuntime.stderr.includes(fakeRuntime)], [1, true], '前面几档都没有时选中 ZCode 自带的运行时');
+    // 连 ZCode.exe 都没有、PATH 上也没有 node：明确报错并以 1 退出
+    fs.rmSync(fakeRuntime);
+    const noNode = runPowerShell(script, ['exec', 'hi'], { cwd: home, env: { ...baseEnv, AGENT_BOARD_NODE: '', PATH: SYSTEM_PATH } });
     assert.deepEqual([noNode.status, /Node binary not found/.test(noNode.stderr)], [1, true]);
     // resume 必须带 --session 或 --last；过长的提示词在 Windows 上放不进命令行
     assert.deepEqual([runPowerShell(script, ['resume', 'hi'], { cwd: home, env: baseEnv }).status, /resume requires/.test(runPowerShell(script, ['resume', 'hi'], { cwd: home, env: baseEnv }).stderr)], [1, true]);
@@ -978,7 +997,8 @@ test('skills-installer: ZCode 派发技能包带上派发助手 zcode-dispatch.m
 // 假 node：被调用去运行派发助手时按 FAKE_HELPER_CODE 退出并回显参数；其它调用（无头 --prompt）照旧回显
 const helperAwareStub = '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
 
-test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: !hasCommand('bash') }, () => {
+// 验证的是 macOS 上 .sh 脚本的路径行为，期望值按 POSIX 路径写死：Windows 的 Git Bash 下路径分隔符对不上，无法在这里验证
+test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: process.platform === 'win32' ? '验证 macOS bash 脚本的路径行为，Windows 上无法验证' : !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const installer = createSkillsInstaller({ home, primaryAgent: () => 'codex' });

@@ -969,7 +969,7 @@ description: 当你是主 Agent 时，直接通过本机 ZCode CLI（zcode.cjs�
 # 直接派发任务给本机 ZCode CLI
 
 本机已安装 ZCode 桌面版内置 CLI，复用 \`~/.zcode\` 现有自建中转模型配置与历史会话：
-- **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node
+- **ZCode CLI**：macOS 上是 \`ZCode.app\` 内置的 \`zcode.cjs\`（先找 \`/Applications\`，再找 \`~/Applications\`）；Windows 上是安装目录里的 \`resources\\glm\\zcode.cjs\`（默认在 \`%LOCALAPPDATA%\\Programs\\ZCode\` 或 \`%ProgramFiles%\\ZCode\`）。两个平台都可用环境变量 \`AGENT_BOARD_ZCODE_APP\` 指定应用目录（Windows 上指安装根目录，即含 \`resources\\\` 的那一层），用 \`AGENT_BOARD_NODE\` 指定运行它的 Node。Windows 上运行它的 Node 依次找：\`AGENT_BOARD_NODE\` 指定的 → 安装本技能包时看板自己所用的那份 → ZCode 桌面版自带的运行时 → PATH 上的 \`node\`（\`zcode.cjs\` 要 Node 22.13 以上，前三种都不依赖 PATH 上的 node 够不够新；版本不够时脚本会直接报错并说明）
 - **封装脚本**（两个平台同一套子命令与参数）：macOS / Linux 用 \`${home.script}/delegate-to-zcode/scripts/zcode-dispatch.sh\`；Windows 用同目录的 \`zcode-dispatch.ps1\`，以 \`powershell -NoProfile -ExecutionPolicy Bypass -File\` 调用（不依赖 python3；Windows 上不建软链接，脚本启动前把 \`ZCODE_BUILTIN_PROVIDER_CONFIG_FILE\` 指向应用包内置的提供方模板，用户自己的提供方配置不读也不传）。同目录还有派发助手 \`zcode-dispatch.mjs\`（按路由指定模型时由脚本自动调用，用 Node 运行，两个平台同一份）。装在${home.where}
 
 ${dispatchRuleMd('ZCode')}## 安全与边界红线（强制）
@@ -1265,22 +1265,21 @@ esac
  * Windows PowerShell 5.1 版的 ZCode 派发脚本：与 zcodeDispatchSh 同一套子命令与参数，不依赖 python3（list-sessions 用运行 zcode.cjs 的 Node 查询）。
  * 以 UTF-8 BOM 开头。macOS 版靠软链接让 zcode.cjs 找到内置提供方模板；Windows 上建软链接要管理员权限，改为启动前设置
  * ZCODE_BUILTIN_PROVIDER_CONFIG_FILE——只传应用包内置模板的路径，不读也不传用户自己的提供方配置。
+ * boardNode：安装本技能包时看板自己所用的 Node（process.execPath，可能为 null）。派发是在主 Agent 自己的 shell 里执行的，看不到
+ * 看板进程的 PATH，而 zcode.cjs 要 Node 22.13 以上；所以把这个路径写进脚本，排在 AGENT_BOARD_NODE 之后、PATH 上的 node 之前。
+ * 再往后还有 ZCode 桌面版自带的运行时兜底，所以不要求机器上另装够新的 Node，也不用把它打进安装包。
  */
-function zcodeDispatchPs1() {
+function zcodeDispatchPs1(boardNode) {
   return `\uFEFF# Agent Board 生成的 ZCode 派发脚本（Windows PowerShell 5.1 及以上）：与同目录的 zcode-dispatch.sh 同一套子命令与参数。
 # 调用方式：powershell -NoProfile -ExecutionPolicy Bypass -File zcode-dispatch.ps1 <子命令> [参数]
 $ErrorActionPreference = 'Stop'
 # 原生命令的输出按 UTF-8 解码后再输出（Windows PowerShell 5.1 默认按控制台代码页解码）
 try { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8 } catch {}
 
-# Node 与 ZCode 的位置随机器不同：AGENT_BOARD_NODE → PATH 上的 node；
+# 运行 zcode.cjs 的 Node，依次找（前三种都不依赖 PATH 上的 node 够不够新——zcode.cjs 要 Node 22.13 以上）：
+#   AGENT_BOARD_NODE 指定的 → 安装本技能包时看板自己所用的那份 Node（路径由看板填进来，文件不在了就跳过）
+#   → ZCode 桌面版自带的运行时（ZCode.exe 以 ELECTRON_RUN_AS_NODE 方式运行，就是桌面版自己跑 zcode.cjs 的方式）→ PATH 上的 node
 # ZCode 桌面版：AGENT_BOARD_ZCODE_APP（安装根目录，含 resources\\ 的那一层）→ %LOCALAPPDATA%\\Programs\\ZCode → %ProgramFiles%\\ZCode
-$nodeBin = $env:AGENT_BOARD_NODE
-if (-not $nodeBin -or -not (Test-Path -LiteralPath $nodeBin -PathType Leaf)) {
-  $nodeBin = $null
-  $onPath = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
-  if ($onPath -and $onPath.Source) { $nodeBin = $onPath.Source }
-}
 
 function Find-ZcodeApp([string]$app) {
   if ($app -and (Test-Path -LiteralPath (Join-Path $app 'resources\\glm\\zcode.cjs') -PathType Leaf)) { return $app }
@@ -1296,12 +1295,57 @@ if (-not $zcodeApp) {
     if ($zcodeApp) { break }
   }
 }
-if (-not $nodeBin) {
-  [Console]::Error.WriteLine('Error: Node binary not found (looked in AGENT_BOARD_NODE and on PATH); set AGENT_BOARD_NODE to override')
-  exit 1
-}
 if (-not $zcodeApp) {
   [Console]::Error.WriteLine('Error: ZCode desktop app not found (looked in AGENT_BOARD_ZCODE_APP, %LOCALAPPDATA%\\Programs\\ZCode and %ProgramFiles%\\ZCode); set AGENT_BOARD_ZCODE_APP to override')
+  exit 1
+}
+$nodeBin = $null
+$nodeIsElectron = $false
+if ($env:AGENT_BOARD_NODE -and (Test-Path -LiteralPath $env:AGENT_BOARD_NODE -PathType Leaf)) { $nodeBin = $env:AGENT_BOARD_NODE }
+${boardNode ? `$boardNode = '${boardNode.replace(/'/g, "''")}'\nif (-not $nodeBin -and (Test-Path -LiteralPath $boardNode -PathType Leaf)) { $nodeBin = $boardNode }` : '# 安装本技能包时没有拿到看板所用的 Node，这一档跳过'}
+if (-not $nodeBin) {
+  $zcodeRuntime = Join-Path $zcodeApp 'ZCode.exe'
+  if (Test-Path -LiteralPath $zcodeRuntime -PathType Leaf) { $nodeBin = $zcodeRuntime; $nodeIsElectron = $true }
+}
+if (-not $nodeBin) {
+  $onPath = Get-Command node -ErrorAction SilentlyContinue | Select-Object -First 1
+  if ($onPath -and $onPath.Source) { $nodeBin = $onPath.Source }
+}
+if (-not $nodeBin) {
+  [Console]::Error.WriteLine('Error: Node binary not found (looked in AGENT_BOARD_NODE, the Node Agent Board runs on, the ZCode desktop runtime and on PATH); set AGENT_BOARD_NODE to override')
+  exit 1
+}
+# 用选定的运行时执行一段 Node 程序。ZCode.exe 只在 ELECTRON_RUN_AS_NODE=1 时才当作 Node 运行：只对这一次调用设置，用完就还原。
+# ZCode.exe 是图形界面类的程序：Windows PowerShell 5.1 只有在它的输出被管道接走时才会等它结束、抓到它的输出，直接调用不等也不抓，
+# 而且放在函数里时调用处再接管道也没用——所以在这个函数里面接。控制台类的 node.exe 没有这个问题，两种运行时走同一条路
+function Invoke-Runtime([string[]]$runtimeArgs) {
+  $hadFlag = Test-Path Env:ELECTRON_RUN_AS_NODE
+  $savedFlag = $env:ELECTRON_RUN_AS_NODE
+  if ($nodeIsElectron) { $env:ELECTRON_RUN_AS_NODE = '1' }
+  try { & $nodeBin @runtimeArgs | Write-Output } finally {
+    if ($nodeIsElectron) {
+      if ($hadFlag) { $env:ELECTRON_RUN_AS_NODE = $savedFlag } else { Remove-Item Env:ELECTRON_RUN_AS_NODE -ErrorAction SilentlyContinue }
+    }
+  }
+}
+# zcode.cjs 需要 Node 22.13 以上（用到内置的 node:sqlite）。先探一下版本：太旧或根本启动不了（不是可执行程序、缺依赖）时给出带路径的
+# 明确提示，而不是等 zcode.cjs 启动后报一句看不懂的 ERR_UNKNOWN_BUILTIN_MODULE。原生命令的标准错误在 Stop 档下被重定向时会
+# 当成终止性错误，运行时启动失败时 PowerShell 还会直接抛出来，所以这一段既放宽档位、也接住异常
+$savedPreference = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
+$nodeVersion = ''
+try {
+  $probe = Invoke-Runtime @('-p', 'process.versions.node') 2>&1
+  $nodeVersion = [string](@($probe | Where-Object { $_ -is [string] }) | Select-Object -First 1)
+} catch { $nodeVersion = '' } finally { $ErrorActionPreference = $savedPreference }
+if (-not $nodeVersion) {
+  [Console]::Error.WriteLine("Error: the Node runtime could not be started or reports no version: $nodeBin; set AGENT_BOARD_NODE to a working Node.js 22.13+ (node.exe), or put it on PATH")
+  exit 1
+}
+$nodeNewEnough = $false
+try { $nodeNewEnough = ([version]$nodeVersion -ge [version]'22.13.0') } catch { $nodeNewEnough = $false }
+if (-not $nodeNewEnough) {
+  [Console]::Error.WriteLine("Error: Node v$nodeVersion is too old to run zcode.cjs (needs 22.13 or newer): $nodeBin; set AGENT_BOARD_NODE to a newer node, or put Node.js 22.13+ on PATH")
   exit 1
 }
 $zcodeCjs = Join-Path $zcodeApp 'resources\\glm\\zcode.cjs'
@@ -1445,7 +1489,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
         $outDir = Split-Path -Parent $outFile
         if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
         $captured = $null
-        & $nodeBin @helperArgs | Tee-Object -Variable captured
+        Invoke-Runtime $helperArgs | Tee-Object -Variable captured
         $helperCode = $LASTEXITCODE
         $lines = @()
         if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
@@ -1453,7 +1497,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
         if ($lines.Count -gt 0) { $text = ($lines -join [string][char]10) + [char]10 }
         [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
       } else {
-        & $nodeBin @helperArgs
+        Invoke-Runtime $helperArgs
         $helperCode = $LASTEXITCODE
       }
     } finally {
@@ -1486,7 +1530,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
     if ($outDir -and -not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
     # 与 bash 版的 tee 一样：标准输出既打印又写进 --out 指定的文件（UTF-8、无 BOM、LF 换行），标准错误不进文件
     $captured = $null
-    & $nodeBin @zcodeArgs | Tee-Object -Variable captured
+    Invoke-Runtime $zcodeArgs | Tee-Object -Variable captured
     $code = $LASTEXITCODE
     $lines = @()
     if ($null -ne $captured) { $lines = @($captured | ForEach-Object { [string]$_ }) }
@@ -1495,7 +1539,7 @@ function Invoke-Zcode([string]$subcmd, [object[]]$rest) {
     [System.IO.File]::WriteAllText($outFile, $text, [System.Text.UTF8Encoding]::new($false))
     exit $code
   }
-  & $nodeBin @zcodeArgs
+  Invoke-Runtime $zcodeArgs
   exit $LASTEXITCODE
 }
 
@@ -1549,8 +1593,15 @@ for (const row of rows) {
   if (++shown >= limit) break;
 }
 '@
-    ($query + [Environment]::NewLine) | & $nodeBin --no-warnings -
-    $code = $LASTEXITCODE
+    # 查询脚本写进临时文件再交给运行时（不经过标准输入：运行时函数不转发管道输入），用完即删
+    $queryFile = Join-Path ([System.IO.Path]::GetTempPath()) ('zcode-list-' + [guid]::NewGuid().ToString('N') + '.cjs')
+    [System.IO.File]::WriteAllText($queryFile, $query, [System.Text.UTF8Encoding]::new($false))
+    try {
+      Invoke-Runtime @('--no-warnings', $queryFile)
+      $code = $LASTEXITCODE
+    } finally {
+      Remove-Item -LiteralPath $queryFile -Force -ErrorAction SilentlyContinue
+    }
     Remove-Item Env:ZCODE_LIST_KW, Env:ZCODE_LIST_LIMIT -ErrorAction SilentlyContinue
     exit $code
   }
@@ -1569,12 +1620,12 @@ for (const row of rows) {
 /** 带 platform 标记的模板文件（Windows 的 .ps1 派发脚本）只在对应的平台上安装、也只计入对应平台的技能包状态，其它平台上与没有这些文件时完全一样。 */
 const appliesTo = (platform) => (fileSpec) => fileSpec.platform == null || fileSpec.platform === platform;
 
-function buildPackages(memoryDir, platform = process.platform) {
+function buildPackages(memoryDir, platform = process.platform, boardNode = process.execPath) {
   const keep = appliesTo(platform);
   const codexScript = codexDispatchSh(memoryDir);
   const codexWinScript = codexDispatchPs1(memoryDir);
   const zcodeScript = zcodeDispatchSh();
-  const zcodeWinScript = zcodeDispatchPs1();
+  const zcodeWinScript = zcodeDispatchPs1(boardNode);
   return [
     {
       id: 'shared-memory-rule',
@@ -1638,8 +1689,9 @@ function buildPackages(memoryDir, platform = process.platform) {
  * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到各安装位置的 dispatch-plan.json。
  * effectivePlan：向导算出的当前主 Agent 下四步实际分工（{ orchestrate, implement, debug, review } 每步 { agent, model, effort, customized }），
  * 没选主 Agent 时为 null；镜像时写进同一个文件的 effective，主 Agent 据此决定自己做还是派发。
+ * boardNode：看板自己所用的 Node（process.execPath），写进 Windows 版 ZCode 派发脚本作为运行时的来源之一；自测时注入。
  */
-export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), effectivePlan = () => null, platform = process.platform }) {
+export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), effectivePlan = () => null, platform = process.platform, boardNode = () => process.execPath }) {
   const roots = Object.freeze({
     plugin: Object.freeze({ id: 'plugin', label: ROOT_LABEL.plugin, dir: path.join(home, '.gemini', 'config', 'plugins', 'shared-memory') }),
     agents: Object.freeze({ id: 'agents', label: ROOT_LABEL.agents, dir: path.join(home, '.agents', 'skills') }),
@@ -1732,7 +1784,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
   }
 
   function inspect(memoryDir) {
-    const packages = buildPackages(memoryDir, platform);
+    const packages = buildPackages(memoryDir, platform, boardNode());
     const manifestPath = resolveTarget('plugin', 'plugin.json');
     const manifestRead = readSafeText(manifestPath);
     let manifestStatus = 'missing';
@@ -1823,7 +1875,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
    * 没装全、路径含符号链接、已有同名文件不是看板写的，都跳过并说明原因。文件里只有模型名。
    */
   function writePreferenceTo(agent, memoryDir, rootId) {
-    const pkg = buildPackages(memoryDir, platform).find((item) => item.id === DISPATCH_PACKAGE_OF[agent]) ?? null;
+    const pkg = buildPackages(memoryDir, platform, boardNode()).find((item) => item.id === DISPATCH_PACKAGE_OF[agent]) ?? null;
     if (!pkg) return null;
     const files = filesAt(pkg, rootId);
     const state = filesStatus(files, rootId);
@@ -1908,7 +1960,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
    * 路径含符号链接、目标不可写、已有同名文件不是看板写的，都跳过并说明原因。文件里只有主 Agent 与任务路由元信息。
    */
   function writeDispatchPlan(memoryDir, effective = currentEffective()) {
-    const packages = buildPackages(memoryDir, platform);
+    const packages = buildPackages(memoryDir, platform, boardNode());
     if (!packages.some((pkg) => packageStatus(pkg).status !== 'missing')) return null;
     if (!hasPlanContent() && readSafeText(resolveTarget('plugin', PLAN_REL)).state === 'missing') return null;
     // 已安装的技能文件是旧版（不读路由文件）时照写，但在结果里说明要重装才生效
@@ -1922,7 +1974,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
 
   /** Codex / ZCode 技能目录里每个已安装的派发技能包各带一份分工路由（脚本同目录）；还没选主 Agent 且没调配时不凭空建。 */
   function writeAgentPlanFiles(memoryDir, effective = currentEffective()) {
-    const packages = buildPackages(memoryDir, platform);
+    const packages = buildPackages(memoryDir, platform, boardNode());
     const results = [];
     for (const pkg of packages) {
       const agent = DISPATCH_AGENT_OF[pkg.id] ?? null;
@@ -1963,7 +2015,7 @@ export function createSkillsInstaller({ home, dispatchModels = () => ({}), prima
     const manifestRes = writeManagedFile('plugin', 'plugin.json', pluginManifestJson(), 0o644, Boolean(overwrite));
     results.push({ action: 'install-skills', item: 'plugin.json', ...manifestRes });
 
-    for (const pkg of buildPackages(memoryDir, platform)) {
+    for (const pkg of buildPackages(memoryDir, platform, boardNode())) {
       if (!selectedIds.has(pkg.id)) continue;
       // 共享记忆规则、同步技能与派发技能都有一份在 Antigravity 插件目录；派发技能另有一份在 Codex / ZCode 技能目录
       for (const fileSpec of pkg.files) {

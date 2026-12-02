@@ -116,6 +116,10 @@
       <span class="release-bar__actions">
         <button class="btn btn--primary" type="button" id="installUpdateBtn" hidden>立即更新</button>
         <a class="btn" id="releaseLink" href="#" target="_blank" rel="noopener noreferrer" hidden>查看 Release</a>
+        <button class="btn" type="button" id="releaseTokenBtn" hidden>设置令牌</button>
+        <button class="btn btn--icon" id="releaseClose" type="button" aria-label="关闭更新提示" title="关闭">
+          <svg class="icon" aria-hidden="true"><use href="#i-close"/></svg>
+        </button>
       </span>
     </div>
     <section class="board" id="board" aria-label="多 Agent 任务看板">
@@ -200,7 +204,7 @@
     <footer class="modal__foot">
       <p class="modal__note">
         <svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg>
-        <span>只改动标记块之间的内容，首次修改前留 .bak 备份；仅限白名单路径，不读取、不写入任何凭据。</span>
+        <span>只改动标记块之间的内容，首次修改前留 .bak 备份；仅限白名单路径，不读取、不写入各端的凭据（「检查更新的令牌」里填的 GitHub 令牌只进不出）。</span>
       </p>
       <div class="modal__actions">
         <button class="btn" id="configReload" type="button">重新检测</button>

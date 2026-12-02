@@ -11,11 +11,14 @@
  *  - 指令文件只改动 <!-- ai-memory:start --> … <!-- ai-memory:end --> 之间的内容，
  *    其余内容原样保留；首次修改已有文件前先留一份 .bak（已存在则不再覆盖）。
  *  - 除这些 Markdown 文件、ZCode 的 setting.json（只取其中的项目路径）与本看板自己的
- *    config.json 外，不读不写任何文件，不涉及任何凭据。派发偏好（每端勾选的模型清单，只是模型名）
+ *    config.json 外，不读不写任何文件，各端的凭据一概不碰。派发偏好（每端勾选的模型清单，只是模型名）
  *    保存在 config.json 的 dispatchModels 里；「模型与分工」里按任务保存的分工配置（每个任务派给哪端、
  *    用什么模型与推理强度）保存在 config.json 的 dispatchPlan 里，并镜像到已安装派发技能包的插件根目录
  *    dispatch-plan.json（只有路由元信息，绝无凭据，见 skills-installer.mjs）。
- *    首页上隐藏哪些 Agent 保存在 config.json 的 hiddenAgents 里。
+ *    首页上隐藏哪些 Agent 保存在 config.json 的 hiddenAgents 里；隐藏哪些区块（目前只有「共享记忆」栏）保存在 hiddenPanels 里。
+ *  - config.json 里唯一的凭据是看板自己检查 / 下载更新用的 GitHub 令牌（githubToken，用户在「记忆配置 →
+ *    检查更新的令牌」里填写；环境变量 AGENT_BOARD_GITHUB_TOKEN / GH_TOKEN 优先于它）。它只在请求 GitHub 时
+ *    进请求头，绝不出现在接口返回、页面、日志或共享记忆里：接口只回报「有没有、从哪来」。
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -28,6 +31,10 @@ export const TEMPLATE_VERSION = 1;
 export const START_MARK = '<!-- ai-memory:start -->';
 export const END_MARK = '<!-- ai-memory:end -->';
 export const PROJECT_FILES = Object.freeze({ agents: 'AGENTS.md', claude: 'CLAUDE.md' });
+/** 可以提供 GitHub 令牌的环境变量（按顺序，优先于 config.json 里保存的）：看板自己检查 / 下载更新时用。 */
+export const GITHUB_TOKEN_ENV_VARS = Object.freeze(['AGENT_BOARD_GITHUB_TOKEN', 'GH_TOKEN']);
+/** GitHub 令牌的字符集与长度：classic 的 ghp_…、fine-grained 的 github_pat_…、旧式的 40 位十六进制都在内。 */
+const GITHUB_TOKEN_PATTERN = /^[A-Za-z0-9_]{20,255}$/;
 
 /** 用户明确允许写入的四个全局指令文件（相对主目录）。路径由传入的 home 拼出，不在代码里写死任何用户目录。 */
 const GLOBAL_TARGETS = Object.freeze({
@@ -66,6 +73,41 @@ export function normalizeHiddenAgents(raw, strict = false) {
     }
   }
   return BOARD_AGENTS.filter((key) => raw.includes(key));
+}
+
+/** 首页上可以单独隐藏的区块（Agent 列以外的）：目前只有右侧的「共享记忆」栏。 */
+export const HOME_PANELS = Object.freeze(['memory']);
+const PANEL_LABEL = Object.freeze({ memory: '共享记忆栏' });
+
+/**
+ * 首页上隐藏的区块的规范化（按固定顺序去重的数组）。
+ * strict（来自请求）时不是数组、或出现首页没有的区块就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
+ */
+export function normalizeHiddenPanels(raw, strict = false) {
+  if (!Array.isArray(raw)) {
+    if (strict) throw new UserError('首页展示设置格式不正确');
+    return [];
+  }
+  if (strict) {
+    for (const item of raw) {
+      if (typeof item !== 'string' || !HOME_PANELS.includes(item)) throw new UserError(`首页没有这个区块：${String(item).slice(0, 40)}`);
+    }
+  }
+  return HOME_PANELS.filter((key) => raw.includes(key));
+}
+
+/**
+ * 检查更新用的 GitHub 令牌的规范化（去掉首尾空白）。strict（来自请求）时不是 GitHub 令牌的字符集与长度就报错，
+ * 提示是不是没复制完整；否则（来自 config.json）静默丢弃，启动不因为一个字段坏了就失败。
+ */
+export function normalizeGithubToken(raw, strict = false) {
+  const value = typeof raw === 'string' ? raw.trim() : '';
+  if (!value) return '';
+  if (!GITHUB_TOKEN_PATTERN.test(value)) {
+    if (strict) throw new UserError('GitHub 令牌的格式不对：只含字母、数字和下划线，20–255 位（例如 ghp_… 或 github_pat_…），请检查是否复制完整');
+    return '';
+  }
+  return value;
 }
 
 /**
@@ -473,6 +515,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
   let primaryAgent = null;
   let hiddenAgents = [];
   let hiddenAgentsError = null;
+  // 首页上隐藏的区块（config.json 的 hiddenPanels）：快照每一拍都带上，页面据此藏起「共享记忆」栏
+  let hiddenPanels = [];
+  // 看板自己检查 / 下载更新用的 GitHub 令牌（config.json 的 githubToken）：只交给更新器放进请求头，不进任何返回值
+  let githubToken = '';
   // 四步实际分工由向导算（server.mjs 建好向导后注册）：镜像分工路由时带上，主 Agent 据此决定自己做还是派发。
   // 算不出来时沿用同一主 Agent 下上一次的结果，免得一次读日志失败就把路由文件里的 effective 清掉；换了主 Agent 就作废。
   let effectivePlanProvider = null;
@@ -509,6 +555,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     dispatchModels = normalizeDispatchModels(saved?.dispatchModels);
     dispatchPlan = normalizeDispatchPlan(saved?.dispatchPlan);
     hiddenAgents = normalizeHiddenAgents(saved?.hiddenAgents);
+    hiddenPanels = normalizeHiddenPanels(saved?.hiddenPanels);
+    githubToken = normalizeGithubToken(saved?.githubToken);
     // 全部隐藏会让首页一列不剩：当作没保存过（全部展示），并在「首页展示」里说明
     if (hiddenAgents.length >= BOARD_AGENTS.length) {
       hiddenAgents = [];
@@ -518,13 +566,22 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     if (err.code !== 'ENOENT') settingsError = 'config.json 无法解析，已回退到默认目录';
   }
 
-  /** 整份读写、只覆盖传入的字段：记忆目录、主 Agent、派发偏好、分工配置与首页展示的选择互不覆盖。 */
-  function saveSettings(patch) {
+  /** 整份读写、只覆盖传入的字段（omit 里的字段删掉）：记忆目录、主 Agent、派发偏好、分工配置、首页展示与 GitHub 令牌互不覆盖。
+   *  写入后文件里带着令牌时，权限收紧为仅本用户可读写（macOS / Linux 上生效）。 */
+  function saveSettings(patch, omit = []) {
     let current = null;
     try { current = JSON.parse(readText(settingsFile)); } catch { current = null; }
     const base = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
-    atomicWrite(settingsFile, `${JSON.stringify({ ...base, ...patch }, null, 2)}\n`, 0o644);
+    for (const key of omit) delete base[key];
+    const next = { ...base, ...patch };
+    atomicWrite(settingsFile, `${JSON.stringify(next, null, 2)}\n`, next.githubToken ? 0o600 : 0o644);
   }
+
+  /** 给页面看的令牌状态：有没有、从哪来（环境变量优先）。令牌本身绝不在这里出现。 */
+  const githubTokenStatus = () => {
+    const envName = GITHUB_TOKEN_ENV_VARS.find((name) => process.env[name]?.trim()) ?? null;
+    return { saved: Boolean(githubToken), source: envName ? 'env' : githubToken ? 'config' : null, envName };
+  };
 
   function describeFile(file) {
     const st = lstat(file);
@@ -640,6 +697,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       // 首页上隐藏的 Agent（看板自己的设置，不写进任何 Agent 的文件）；hiddenAgentsError：保存的值不合法、已回退时的说明
       hiddenAgents: [...hiddenAgents],
       hiddenAgentsError,
+      // 首页上隐藏的区块（「记忆配置 → 5. Agent 接入 → 首页展示」里取消勾选的）：目前只有 'memory'（共享记忆栏）
+      hiddenPanels: [...hiddenPanels],
+      // 检查更新用的 GitHub 令牌：{ saved, source: 'env' | 'config' | null, envName }——只告诉页面有没有、从哪来
+      githubToken: githubTokenStatus(),
       memory: {
         dir: memoryDir,
         exists: dirOk,
@@ -703,6 +764,16 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       if (agents.length >= BOARD_AGENTS.length) throw new UserError('首页至少保留一个 Agent');
       return { action, agents };
     }
+    if (action === 'set-hidden-panels') {
+      // 整份替换：页面上每次都提交完整的结果（被隐藏的那些区块）
+      return { action, panels: normalizeHiddenPanels(body.panels, true) };
+    }
+    if (action === 'set-github-token') {
+      const token = normalizeGithubToken(body.token, true);
+      if (!token) throw new UserError('请填写 GitHub 令牌');
+      return { action, token };
+    }
+    if (action === 'clear-github-token') return { action };
     if (action === 'write-global') {
       if (!Object.hasOwn(GLOBAL_TARGETS, body.target)) throw new UserError('未知的写入目标');
       return { action, target: body.target };
@@ -799,6 +870,37 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       }
       return results;
     }
+    // 首页上隐藏的区块（目前只有「共享记忆」栏）：只是不显示，记忆目录照常读取，各端照常读写
+    if (action.action === 'set-hidden-panels') {
+      const same = hiddenPanels.length === action.panels.length && hiddenPanels.every((key, index) => key === action.panels[index]);
+      if (same) results.push({ action: action.action, outcome: 'unchanged', message: '首页展示的区块未变' });
+      else {
+        saveSettings({ hiddenPanels: action.panels });
+        hiddenPanels = action.panels;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: hiddenPanels.length ? `首页已隐藏 ${hiddenPanels.map((key) => PANEL_LABEL[key]).join('、')}` : '首页已恢复显示全部区块' });
+      }
+      return results;
+    }
+    // 保存 / 清除 GitHub 令牌：结果里只有文件路径和一句话，令牌本身不回显
+    if (action.action === 'set-github-token') {
+      if (githubToken === action.token) results.push({ action: action.action, outcome: 'unchanged', message: '这个令牌已经保存过' });
+      else {
+        saveSettings({ githubToken: action.token });
+        githubToken = action.token;
+        settingsError = null;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已保存 GitHub 令牌' });
+      }
+      return results;
+    }
+    if (action.action === 'clear-github-token') {
+      if (!githubToken) results.push({ action: action.action, outcome: 'unchanged', message: '没有保存过 GitHub 令牌' });
+      else {
+        saveSettings({}, ['githubToken']);
+        githubToken = '';
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: '已清除保存的 GitHub 令牌' });
+      }
+      return results;
+    }
     if (action.action === 'init-memory') {
       const res = policy.resolveMemoryDir(memoryDir);
       if (!res.ok) throw new UserError(res.reason);
@@ -864,6 +966,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     dispatchPlan: () => dispatchPlan,
     /** 首页上隐藏的 Agent（只读数组）：快照与 SSE 每一拍都带上它，页面据此显示或隐藏对应的列。 */
     hiddenAgents: () => [...hiddenAgents],
+    /** 首页上隐藏的区块（只读数组，目前只有 'memory'）：快照与 SSE 每一拍都带上它，页面据此藏起对应的栏。 */
+    hiddenPanels: () => [...hiddenPanels],
+    /** 检查 / 下载更新用的 GitHub 令牌（可能为空串）：只交给更新器放进请求 GitHub 的请求头，不进任何接口返回。 */
+    githubToken: () => githubToken,
     settingsFile,
     inspect,
     apply,

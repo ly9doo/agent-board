@@ -96,7 +96,8 @@ function setup(env = {}) {
 
 test('parseArgs：--key value 与 --key=value 都认，子命令与任务说明是位置参数，多余或缺值的参数报错', () => {
   const parsed = parseArgs(['exec', '--zcode=/a/zcode.cjs', '--cwd', '/tmp', '--mode', 'yolo', '--task', 'debug', '--plan-file', '/p.json', '--model', 'glm-5.4', '--session', 'sess_1', '任务说明']);
-  assert.deepEqual([parsed.subcmd, parsed.zcode, parsed.cwd, parsed.mode, parsed.task, parsed.planFile, parsed.model, parsed.session, parsed.prompt], ['exec', '/a/zcode.cjs', '/tmp', 'yolo', 'debug', '/p.json', 'glm-5.4', 'sess_1', '任务说明']);
+  // --cwd 会解析成绝对路径：/tmp 在 Windows 上是当前盘符根下的 tmp（C:\tmp），所以按 path.resolve 的结果比对
+  assert.deepEqual([parsed.subcmd, parsed.zcode, parsed.cwd, parsed.mode, parsed.task, parsed.planFile, parsed.model, parsed.session, parsed.prompt], ['exec', '/a/zcode.cjs', path.resolve('/tmp'), 'yolo', 'debug', '/p.json', 'glm-5.4', 'sess_1', '任务说明']);
   assert.equal(parseArgs(['exec', '--zcode', 'x']).mode, 'plan', '默认只读');
   assert.throws(() => parseArgs(['exec', '--zcode']), /缺少取值/);
   assert.throws(() => parseArgs(['exec', '--nope', 'x']), /未知参数/);
@@ -223,7 +224,9 @@ test('派发助手经软链接路径运行时也要真正执行（macOS 的 /tmp
   const dir = tempDir('agent-board-zpd-link-');
   fs.mkdirSync(path.join(dir, 'real', 'scripts'), { recursive: true });
   fs.copyFileSync(HELPER, path.join(dir, 'real', 'scripts', 'zcode-dispatch.mjs'));
-  fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'));
+  // Windows 上建符号链接需要管理员权限或开发者模式，改用不需要权限的目录联接（junction）：realpath 同样会把它解析成真实路径
+  if (process.platform === 'win32') fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'), 'junction');
+  else fs.symlinkSync(path.join(dir, 'real'), path.join(dir, 'link'));
   const viaLink = spawnSync(process.execPath, [path.join(dir, 'link', 'scripts', 'zcode-dispatch.mjs'), '--help'], { encoding: 'utf8', timeout: 20_000 });
   assert.equal(viaLink.status, EXIT.OK, viaLink.stderr);
   assert.match(viaLink.stdout, /按分工路由给被派发的 ZCode 会话指定模型/);

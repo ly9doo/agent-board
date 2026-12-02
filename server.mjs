@@ -43,6 +43,7 @@ import {
   isNewerVersion,
   selectReleaseAsset,
   downloadReleaseAsset,
+  githubTokenReason,
 } from './update-manager.mjs';
 
 // ---------------------------------------------------------------------------
@@ -2069,7 +2070,8 @@ function updateResult(release, target) {
 }
 
 async function checkForUpdate() {
-  const release = await fetchLatestRelease();
+  // 令牌：环境变量优先，其次「记忆配置 → 检查更新的令牌」里保存在 config.json 的
+  const release = await fetchLatestRelease({ token: memoryConfig.githubToken() });
   return updateResult(release, updateTarget());
 }
 
@@ -2081,7 +2083,8 @@ async function spawnUpdateRunner(archive, target) {
   fs.mkdirSync(LOG_DIR, { recursive: true });
   const logFd = fs.openSync(path.join(LOG_DIR, 'updater.log'), 'a');
   try {
-    const child = spawn(process.execPath, [stagedRunner, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid)], {
+    // --node / --port：更新完重启时沿用当前服务的 Node 和端口（否则会听 PATH 上的 node 和默认端口）
+    const child = spawn(process.execPath, [stagedRunner, '--archive', archive, '--target', target.target, '--platform', target.platform, '--pid', String(process.pid), '--node', process.execPath, '--port', String(PORT)], {
       detached: true,
       stdio: ['ignore', logFd, logFd],
       cwd: path.dirname(archive),
@@ -2111,7 +2114,7 @@ async function applyUpdate(res) {
     if (!result.available) return sendJson(res, 409, { error: `当前已经是最新版本 v${VERSION}`, result });
     if (!result.asset) return sendJson(res, 409, { error: result.assetError ?? '没有适用于当前平台的更新包', result });
     archive = path.join(os.tmpdir(), `agent-board-update-${process.pid}-${Date.now()}.zip`);
-    await downloadReleaseAsset(result.asset, archive);
+    await downloadReleaseAsset(result.asset, archive, { token: memoryConfig.githubToken() });
     await spawnUpdateRunner(archive, target);
     sendJson(res, 202, { accepted: true, result });
     setTimeout(() => shutdown(true), 250).unref();
@@ -2144,6 +2147,8 @@ function buildSnapshot() {
     sources: Object.fromEntries(health),
     // 首页上隐藏的 Agent（「记忆配置 → 5. Agent 接入 → 首页展示」里的设置）：首页与用量看板据此隐藏对应的列
     hiddenAgents: memoryConfig.hiddenAgents(),
+    // 首页上隐藏的区块（同一个设置里的「共享记忆」勾选）：首页据此藏起右侧的共享记忆栏与顶部的跳转入口
+    hiddenPanels: memoryConfig.hiddenPanels(),
     // 启动后代码是否有改动：服务端改动需重启，页面改动需刷新
     update: codeUpdate(),
   });
@@ -2228,8 +2233,14 @@ async function handleWrite(req, res, run) {
   }
   if (body?.nonce !== WRITE_NONCE) return sendJson(res, 403, { error: '写入令牌无效，请刷新页面后重试' });
   try { return await run(body); } catch (err) {
-    return sendJson(res, err instanceof UserError ? 400 : 500, { error: redact(err?.message ?? String(err)) });
+    return sendJson(res, err instanceof UserError ? 400 : 500, failureBody(err));
   }
+}
+
+/** 失败响应：GitHub 认证这一类的问题（没给令牌 / 令牌被拒）附带原因码，页面据此给出「去设置令牌」的入口；其它错误不带这个字段。 */
+function failureBody(err) {
+  const reason = githubTokenReason(err);
+  return { error: redact(err?.message ?? String(err)), ...(reason ? { reason } : {}) };
 }
 
 function sendJson(res, status, body) {
@@ -2283,7 +2294,7 @@ const server = http.createServer((req, res) => {
     return sendJson(res, 200, { name: 'agent-board', ok: true, version: VERSION, managed: MANAGED ? 'launchd' : 'standalone', uptimeSec: Math.round((now() - STARTED_AT) / 1000), clients: sseClients.size, sources: Object.fromEntries(health) });
   }
   if (method === 'GET' && pathname === '/api/update/check') {
-    return checkForUpdate().then((result) => sendJson(res, 200, result)).catch((err) => sendJson(res, 502, { error: redact(err?.message ?? String(err)), currentVersion: VERSION }));
+    return checkForUpdate().then((result) => sendJson(res, 200, result)).catch((err) => sendJson(res, 502, { ...failureBody(err), currentVersion: VERSION }));
   }
   if (method === 'GET' && pathname === '/api/memory-config') {
     // ?project=<绝对路径>：把手动输入的项目一并检测（只读；路径同样走白名单校验）
@@ -2332,8 +2343,8 @@ function broadcast() {
   try {
     const snapshot = buildSnapshot();
     latestSnapshot = snapshot;
-    // hiddenAgents 跟着每一拍走：在弹窗里改了首页展示之后，已打开的首页（含其它标签页）跟着变
-    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update, hiddenAgents: snapshot.hiddenAgents });
+    // hiddenAgents / hiddenPanels 跟着每一拍走：在弹窗里改了首页展示之后，已打开的首页（含其它标签页）跟着变
+    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update, hiddenAgents: snapshot.hiddenAgents, hiddenPanels: snapshot.hiddenPanels });
     // 用量单独成一个事件并按内容去重：没有新记录时不推送，也不牵动上面的 update
     const usagePayload = JSON.stringify(snapshot.usage);
     const tick = sseFrame('tick', { now: snapshot.server.now });

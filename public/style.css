@@ -334,6 +334,9 @@ code { font-family: var(--font-mono); }
 html[data-hidden-agents~="antigravity"] #col-antigravity,
 html[data-hidden-agents~="codex"] #col-codex,
 html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
+/* 同一个设置里取消勾选「共享记忆」：右侧的记忆栏与顶部的跳转入口不显示（app.js 同样在首屏绘制前把值写到 <html> 上） */
+html[data-hidden-panels~="memory"] #memory,
+html[data-hidden-panels~="memory"] .jump__link[href="#memory"] { display: none; }
 .col { display: flex; flex-direction: column; gap: var(--sp-3); min-width: 0; scroll-margin-top: calc(var(--topbar-real) + var(--sp-2)); }
 .memory {
   display: flex;
@@ -379,6 +382,8 @@ html[data-hidden-agents~="zcode"] #col-zcode { display: none; }
 @media (min-width: 1440px) {
   .layout { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1fr) minmax(300px, 360px); align-items: start; }
   .board { grid-column: span 3; }
+  /* 共享记忆栏隐藏时，最右边那条轨道也不留：三栏铺满整行 */
+  html[data-hidden-panels~="memory"] .layout { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .memory {
     position: sticky;
     top: calc(var(--topbar-real) + var(--sp-4));

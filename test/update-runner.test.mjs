@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import net from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -26,6 +26,11 @@ async function runRunner(platform, t) {
   }
   const settings = '{"primaryAgent":"codex","hiddenAgents":["zcode"]}\n';
   await fs.writeFile(path.join(target, relativeBoard, 'config.json'), settings);
+  if (platform === 'win32') {
+    // 用户自己放在便携目录里的文件（例如指定 Node 的启动器）：更新后要还在；目录不带过去
+    await fs.writeFile(path.join(target, 'launch.ps1'), 'my launcher');
+    await fs.mkdir(path.join(target, 'logs'));
+  }
   const archive = path.join(dir, 'release.zip');
   await fs.writeFile(archive, 'synthetic archive');
   const preload = path.join(dir, 'preload.mjs');
@@ -45,14 +50,16 @@ cp.spawnSync = (command, args, options) => {
   }
   return originalSync(command, args, options);
 };
-cp.spawn = (command, args) => {
+cp.spawn = (command, args, options) => {
   if (!['/usr/bin/open', 'cmd.exe'].includes(command)) throw new Error('Unexpected process');
-  fs.writeFileSync(${JSON.stringify(path.join(dir, 'launched'))}, JSON.stringify({ command, args }));
+  fs.writeFileSync(${JSON.stringify(path.join(dir, 'launched'))}, JSON.stringify({ command, args, env: options?.env ?? null }));
   return { unref() {} };
 };
 syncBuiltinESMExports();
 `);
-  const child = spawn(process.execPath, ['--import', preload, path.join(root, 'update-runner.mjs'), '--archive', archive, '--target', target, '--platform', platform, '--pid', '2147483000'], {
+  // --import 只接受 URL 或包名：Windows 上的绝对路径（C:\…）必须写成 file:// URL，否则加载预加载桩时直接报
+  // ERR_UNSUPPORTED_ESM_URL_SCHEME，根本跑不到更新器本身
+  const child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(root, 'update-runner.mjs'), '--archive', archive, '--target', target, '--platform', platform, '--pid', '2147483000', '--node', 'C:/custom/node.exe', '--port', '18999'], {
     cwd: dir, env: { ...process.env, HOME: dir, TMPDIR: dir }, stdio: ['ignore', 'pipe', 'pipe'],
   });
   let stderr = '';
@@ -62,18 +69,43 @@ syncBuiltinESMExports();
   assert.equal(await fs.readFile(path.join(target, relativeBoard, 'server.mjs'), 'utf8'), 'new');
   assert.equal(await fs.readFile(path.join(target, relativeBoard, 'config.json'), 'utf8'), settings, '更新必须保留原有主 Agent、分工和展示设置');
   assert.ok(await fs.stat(path.join(dir, 'launched')));
+  const launch = JSON.parse(await fs.readFile(path.join(dir, 'launched'), 'utf8'));
+  if (platform === 'win32') {
+    // 重启沿用上一版服务的 Node 和端口：交给启动脚本的环境变量，与 start.sh 同一约定
+    assert.deepEqual([launch.env.AGENT_BOARD_NODE, launch.env.AGENT_BOARD_PORT], ['C:/custom/node.exe', '18999'], '重启沿用上一版服务的 Node 和端口');
+    assert.equal(await fs.readFile(path.join(target, 'launch.ps1'), 'utf8'), 'my launcher', '安装目录里用户新包没有的文件原样保留');
+    await assert.rejects(fs.stat(path.join(target, 'logs')), '目录不带过去');
+  }
 }
 
 test('macOS 更新替换内置服务时保留看板设置', (t) => runRunner('darwin', t));
-test('Windows 更新替换便携目录时保留看板设置', (t) => runRunner('win32', t));
+test('Windows 更新替换便携目录时保留看板设置与用户自己的文件，并沿用原来的 Node 和端口重启', (t) => runRunner('win32', t));
 
-test('更新启动器从待替换应用之外的临时副本运行', { skip: process.platform !== 'darwin' }, async (t) => {
+test('应用更新时启动器从待替换目录之外的副本运行，并把当前服务的 Node 和端口交给它', async (t) => {
+  const win32 = process.platform === 'win32';
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-board-update-stage-'));
-  t.after(() => fs.rm(dir, { recursive: true, force: true }));
-  const board = path.join(dir, 'Installed.app', 'Contents', 'Resources', 'board');
+  let child = null;
+  const leftovers = [];
+  // Windows 上进程的工作目录会被锁住：先结束测试里的服务，再删临时目录。下载的更新包和更新器的暂存副本
+  // 平时由更新器自己清理，测试里更新器是桩，留给这里的收尾
+  t.after(async () => {
+    if (child && child.exitCode === null) {
+      child.kill('SIGTERM');
+      await new Promise((resolve) => child.once('exit', resolve));
+    }
+    for (const file of leftovers) await fs.rm(file, { force: true }).catch(() => {});
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+  // 已安装的看板：macOS 是应用包里的 board 目录，Windows 是带 desktop\windows\AgentBoard.cmd 的便携目录
+  const installed = path.join(dir, win32 ? 'Installed' : 'Installed.app');
+  const board = win32 ? installed : path.join(installed, 'Contents', 'Resources', 'board');
   await fs.mkdir(board, { recursive: true });
   for (const entry of await fs.readdir(root)) {
     if (entry.endsWith('.mjs')) await fs.copyFile(path.join(root, entry), path.join(board, entry));
+  }
+  if (win32) {
+    await fs.mkdir(path.join(installed, 'desktop', 'windows'), { recursive: true });
+    await fs.writeFile(path.join(installed, 'desktop', 'windows', 'AgentBoard.cmd'), 'test launcher');
   }
   const preload = path.join(dir, 'preload.mjs');
   const captured = path.join(dir, 'spawn.json');
@@ -92,18 +124,18 @@ cp.spawn = (command, args, options) => {
 };
 syncBuiltinESMExports();
 globalThis.fetch = async (url) => String(url).endsWith('/releases/latest')
-  ? new Response(JSON.stringify({ tag_name: 'v9.9.9', html_url: 'https://github.com/ly9doo/agent-board/releases/tag/v9.9.9', assets: [{ id: 1, name: 'AgentBoard-v9.9.9-macos-${process.arch}.zip', browser_download_url: 'https://github.com/ly9doo/agent-board/releases/download/v9.9.9/AgentBoard-v9.9.9-macos-${process.arch}.zip' }] }), { status: 200 })
+  ? new Response(JSON.stringify({ tag_name: 'v9.9.9', html_url: 'https://github.com/ly9doo/agent-board/releases/tag/v9.9.9', assets: [{ id: 1, name: 'AgentBoard-v9.9.9-${win32 ? 'windows-portable' : `macos-${process.arch}`}.zip', browser_download_url: 'https://github.com/ly9doo/agent-board/releases/download/v9.9.9/AgentBoard-v9.9.9-${win32 ? 'windows-portable' : `macos-${process.arch}`}.zip' }] }), { status: 200 })
   : new Response('synthetic archive', { status: 200 });
 `);
   const listener = net.createServer();
   await new Promise((resolve) => listener.listen(0, '127.0.0.1', resolve));
   const port = listener.address().port;
   await new Promise((resolve) => listener.close(resolve));
-  const child = spawn(process.execPath, ['--import', preload, path.join(board, 'server.mjs')], {
-    cwd: board, env: { ...process.env, HOME: dir, TMPDIR: dir, AGENT_BOARD_PORT: String(port), AGENT_BOARD_TICK_MS: '60000', AGENT_BOARD_GITHUB_TOKEN: 'isolated-test-placeholder' },
+  child = spawn(process.execPath, ['--import', pathToFileURL(preload).href, path.join(board, 'server.mjs')], {
+    // USERPROFILE：Windows 上 os.homedir() 看的是它，指到临时目录，不读真实的主目录
+    cwd: board, env: { ...process.env, HOME: dir, USERPROFILE: dir, TMPDIR: dir, AGENT_BOARD_PORT: String(port), AGENT_BOARD_TICK_MS: '60000', AGENT_BOARD_GITHUB_TOKEN: 'isolated-test-placeholder' },
     stdio: 'ignore',
   });
-  t.after(() => child.kill('SIGTERM'));
   const base = `http://127.0.0.1:${port}`;
   let ready = false;
   for (let i = 0; i < 80; i += 1) {
@@ -118,8 +150,11 @@ globalThis.fetch = async (url) => String(url).endsWith('/releases/latest')
   });
   assert.equal(response.status, 202, await response.text());
   const launch = JSON.parse(await fs.readFile(captured, 'utf8'));
-  const installed = await fs.realpath(path.join(dir, 'Installed.app'));
-  assert.ok(!(await fs.realpath(launch.args[0])).startsWith(installed + path.sep), '运行中的更新器不能位于待替换目录');
-  assert.ok(!(await fs.realpath(launch.cwd)).startsWith(installed), '工作目录不能占用待替换应用');
+  const at = (flag) => launch.args[launch.args.indexOf(flag) + 1];
+  assert.deepEqual([at('--node'), at('--port'), at('--platform')], [process.execPath, String(port), process.platform], '重启沿用当前服务的 Node 和端口');
+  const realInstalled = await fs.realpath(installed);
+  assert.ok(!(await fs.realpath(launch.args[0])).startsWith(realInstalled + path.sep), '运行中的更新器不能位于待替换目录');
+  assert.ok(!(await fs.realpath(launch.cwd)).startsWith(realInstalled), '工作目录不能占用待替换应用');
   assert.equal(await fs.readFile(launch.args[0], 'utf8'), await fs.readFile(path.join(root, 'update-runner.mjs'), 'utf8'));
+  leftovers.push(launch.args[0], at('--archive'));
 });
