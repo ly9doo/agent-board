@@ -2147,6 +2147,8 @@ function buildSnapshot() {
     sources: Object.fromEntries(health),
     // 首页上隐藏的 Agent（「记忆配置 → 5. Agent 接入 → 首页展示」里的设置）：首页与用量看板据此隐藏对应的列
     hiddenAgents: memoryConfig.hiddenAgents(),
+    // 首页上隐藏的区块（同一个设置里的「共享记忆」勾选）：首页据此藏起右侧的共享记忆栏与顶部的跳转入口
+    hiddenPanels: memoryConfig.hiddenPanels(),
     // 启动后代码是否有改动：服务端改动需重启，页面改动需刷新
     update: codeUpdate(),
   });
@@ -2341,8 +2343,8 @@ function broadcast() {
   try {
     const snapshot = buildSnapshot();
     latestSnapshot = snapshot;
-    // hiddenAgents 跟着每一拍走：在弹窗里改了首页展示之后，已打开的首页（含其它标签页）跟着变
-    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update, hiddenAgents: snapshot.hiddenAgents });
+    // hiddenAgents / hiddenPanels 跟着每一拍走：在弹窗里改了首页展示之后，已打开的首页（含其它标签页）跟着变
+    const payload = JSON.stringify({ agents: snapshot.agents, memory: snapshot.memory, sources: snapshot.sources, update: snapshot.update, hiddenAgents: snapshot.hiddenAgents, hiddenPanels: snapshot.hiddenPanels });
     // 用量单独成一个事件并按内容去重：没有新记录时不推送，也不牵动上面的 update
     const usagePayload = JSON.stringify(snapshot.usage);
     const tick = sseFrame('tick', { now: snapshot.server.now });

@@ -15,7 +15,7 @@
  *    保存在 config.json 的 dispatchModels 里；「模型与分工」里按任务保存的分工配置（每个任务派给哪端、
  *    用什么模型与推理强度）保存在 config.json 的 dispatchPlan 里，并镜像到已安装派发技能包的插件根目录
  *    dispatch-plan.json（只有路由元信息，绝无凭据，见 skills-installer.mjs）。
- *    首页上隐藏哪些 Agent 保存在 config.json 的 hiddenAgents 里。
+ *    首页上隐藏哪些 Agent 保存在 config.json 的 hiddenAgents 里；隐藏哪些区块（目前只有「共享记忆」栏）保存在 hiddenPanels 里。
  *  - config.json 里唯一的凭据是看板自己检查 / 下载更新用的 GitHub 令牌（githubToken，用户在「记忆配置 →
  *    检查更新的令牌」里填写；环境变量 AGENT_BOARD_GITHUB_TOKEN / GH_TOKEN 优先于它）。它只在请求 GitHub 时
  *    进请求头，绝不出现在接口返回、页面、日志或共享记忆里：接口只回报「有没有、从哪来」。
@@ -73,6 +73,27 @@ export function normalizeHiddenAgents(raw, strict = false) {
     }
   }
   return BOARD_AGENTS.filter((key) => raw.includes(key));
+}
+
+/** 首页上可以单独隐藏的区块（Agent 列以外的）：目前只有右侧的「共享记忆」栏。 */
+export const HOME_PANELS = Object.freeze(['memory']);
+const PANEL_LABEL = Object.freeze({ memory: '共享记忆栏' });
+
+/**
+ * 首页上隐藏的区块的规范化（按固定顺序去重的数组）。
+ * strict（来自请求）时不是数组、或出现首页没有的区块就报错；否则（来自 config.json）静默丢弃不合法的项，启动不因为一个字段坏了就失败。
+ */
+export function normalizeHiddenPanels(raw, strict = false) {
+  if (!Array.isArray(raw)) {
+    if (strict) throw new UserError('首页展示设置格式不正确');
+    return [];
+  }
+  if (strict) {
+    for (const item of raw) {
+      if (typeof item !== 'string' || !HOME_PANELS.includes(item)) throw new UserError(`首页没有这个区块：${String(item).slice(0, 40)}`);
+    }
+  }
+  return HOME_PANELS.filter((key) => raw.includes(key));
 }
 
 /**
@@ -494,6 +515,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
   let primaryAgent = null;
   let hiddenAgents = [];
   let hiddenAgentsError = null;
+  // 首页上隐藏的区块（config.json 的 hiddenPanels）：快照每一拍都带上，页面据此藏起「共享记忆」栏
+  let hiddenPanels = [];
   // 看板自己检查 / 下载更新用的 GitHub 令牌（config.json 的 githubToken）：只交给更新器放进请求头，不进任何返回值
   let githubToken = '';
   // 四步实际分工由向导算（server.mjs 建好向导后注册）：镜像分工路由时带上，主 Agent 据此决定自己做还是派发。
@@ -532,6 +555,7 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     dispatchModels = normalizeDispatchModels(saved?.dispatchModels);
     dispatchPlan = normalizeDispatchPlan(saved?.dispatchPlan);
     hiddenAgents = normalizeHiddenAgents(saved?.hiddenAgents);
+    hiddenPanels = normalizeHiddenPanels(saved?.hiddenPanels);
     githubToken = normalizeGithubToken(saved?.githubToken);
     // 全部隐藏会让首页一列不剩：当作没保存过（全部展示），并在「首页展示」里说明
     if (hiddenAgents.length >= BOARD_AGENTS.length) {
@@ -673,6 +697,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       // 首页上隐藏的 Agent（看板自己的设置，不写进任何 Agent 的文件）；hiddenAgentsError：保存的值不合法、已回退时的说明
       hiddenAgents: [...hiddenAgents],
       hiddenAgentsError,
+      // 首页上隐藏的区块（「记忆配置 → 5. Agent 接入 → 首页展示」里取消勾选的）：目前只有 'memory'（共享记忆栏）
+      hiddenPanels: [...hiddenPanels],
       // 检查更新用的 GitHub 令牌：{ saved, source: 'env' | 'config' | null, envName }——只告诉页面有没有、从哪来
       githubToken: githubTokenStatus(),
       memory: {
@@ -737,6 +763,10 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       const agents = normalizeHiddenAgents(body.agents, true);
       if (agents.length >= BOARD_AGENTS.length) throw new UserError('首页至少保留一个 Agent');
       return { action, agents };
+    }
+    if (action === 'set-hidden-panels') {
+      // 整份替换：页面上每次都提交完整的结果（被隐藏的那些区块）
+      return { action, panels: normalizeHiddenPanels(body.panels, true) };
     }
     if (action === 'set-github-token') {
       const token = normalizeGithubToken(body.token, true);
@@ -840,6 +870,17 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
       }
       return results;
     }
+    // 首页上隐藏的区块（目前只有「共享记忆」栏）：只是不显示，记忆目录照常读取，各端照常读写
+    if (action.action === 'set-hidden-panels') {
+      const same = hiddenPanels.length === action.panels.length && hiddenPanels.every((key, index) => key === action.panels[index]);
+      if (same) results.push({ action: action.action, outcome: 'unchanged', message: '首页展示的区块未变' });
+      else {
+        saveSettings({ hiddenPanels: action.panels });
+        hiddenPanels = action.panels;
+        results.push({ action: action.action, file: settingsFile, outcome: 'updated', message: hiddenPanels.length ? `首页已隐藏 ${hiddenPanels.map((key) => PANEL_LABEL[key]).join('、')}` : '首页已恢复显示全部区块' });
+      }
+      return results;
+    }
     // 保存 / 清除 GitHub 令牌：结果里只有文件路径和一句话，令牌本身不回显
     if (action.action === 'set-github-token') {
       if (githubToken === action.token) results.push({ action: action.action, outcome: 'unchanged', message: '这个令牌已经保存过' });
@@ -925,6 +966,8 @@ export function createMemoryConfig({ home, boardDir, readGuard = () => {}, taskW
     dispatchPlan: () => dispatchPlan,
     /** 首页上隐藏的 Agent（只读数组）：快照与 SSE 每一拍都带上它，页面据此显示或隐藏对应的列。 */
     hiddenAgents: () => [...hiddenAgents],
+    /** 首页上隐藏的区块（只读数组，目前只有 'memory'）：快照与 SSE 每一拍都带上它，页面据此藏起对应的栏。 */
+    hiddenPanels: () => [...hiddenPanels],
     /** 检查 / 下载更新用的 GitHub 令牌（可能为空串）：只交给更新器放进请求 GitHub 的请求头，不进任何接口返回。 */
     githubToken: () => githubToken,
     settingsFile,

@@ -11,6 +11,9 @@
   const USAGE_OPEN_KEY = 'agent-board-usage-open';
   /** 首页上隐藏了哪些 Agent：上次从服务端拿到的值缓存在这里，只为首屏不闪，真值始终以服务端为准。 */
   const HIDDEN_KEY = 'agent-board-hidden-agents';
+  /** 首页上隐藏了哪些区块（Agent 列以外的，目前只有右侧的共享记忆栏）：同上。 */
+  const HIDDEN_PANELS_KEY = 'agent-board-hidden-panels';
+  const PANELS = ['memory'];
   const AGENTS = ['antigravity', 'codex', 'zcode'];
 
   // 主题在首屏绘制前确定（本脚本于 <head> 内同步加载），避免深浅色闪变
@@ -28,6 +31,16 @@
       if (Array.isArray(saved)) {
         const hidden = saved.filter((key) => AGENTS.includes(key));
         if (hidden.length) document.documentElement.dataset.hiddenAgents = hidden.join(' ');
+      }
+    } catch { /* 缓存不可用：等首份快照 */ }
+  })();
+  // 首页上隐藏的区块（共享记忆栏）同理
+  (() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(HIDDEN_PANELS_KEY) ?? '[]');
+      if (Array.isArray(saved)) {
+        const hidden = saved.filter((key) => PANELS.includes(key));
+        if (hidden.length) document.documentElement.dataset.hiddenPanels = hidden.join(' ');
       }
     } catch { /* 缓存不可用：等首份快照 */ }
   })();
@@ -59,7 +72,7 @@
   const ALL_TAB = '__all__';
   const AGENT_LABEL = { antigravity: 'Antigravity', codex: 'Codex', zcode: 'ZCode' };
 
-  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false, hidden: [], hiddenSig: null, releaseCheck: null };
+  const state = { snapshot: null, conn: 'connecting', now: Date.now(), lastTickAt: 0, seeded: false, refreshing: false, assetsSig: null, memoryTab: ALL_TAB, memorySig: null, tabsSig: null, dispatchSig: null, usageOpen: false, hidden: [], hiddenSig: null, hiddenPanels: [], hiddenPanelsSig: null, releaseCheck: null };
 
   const el = (tag, className) => {
     const node = document.createElement(tag);
@@ -557,6 +570,8 @@
       releaseTokenBtn: $('releaseTokenBtn'),
       releaseClose: $('releaseClose'),
       jumpLinks: AGENTS.map((key) => document.querySelector(`.jump__link[data-agent="${key}"]`)),
+      memoryPanel: $('memory'),
+      memoryJump: document.querySelector('.jump__link[href="#memory"]'),
       jumpCounts: AGENTS.map((key) => document.querySelector(`.jump__count[data-count="${key}"]`)),
       cols: Object.fromEntries(AGENTS.map((key) => [key, {
         section: $(`col-${key}`),
@@ -988,6 +1003,21 @@
       for (const key of shownAgents()) for (const wrap of refs.cols[key].cards.querySelectorAll('.clamp')) wrap.dataset.dirty = '';
     }
 
+    /** 首页上隐藏的区块（同一个设置里取消勾选的「共享记忆」）：栏与顶部的跳转入口直接藏起来。只是不显示，记忆目录照常读取。 */
+    function applyHiddenPanels(hidden) {
+      const list = PANELS.filter((key) => Array.isArray(hidden) && hidden.includes(key));
+      const sig = list.join('|');
+      if (sig === state.hiddenPanelsSig) return;
+      state.hiddenPanels = list;
+      state.hiddenPanelsSig = sig;
+      const hide = list.includes('memory');
+      refs.memoryPanel.hidden = hide;
+      refs.memoryJump.hidden = hide;
+      if (list.length) document.documentElement.dataset.hiddenPanels = list.join(' ');
+      else delete document.documentElement.dataset.hiddenPanels;
+      try { localStorage.setItem(HIDDEN_PANELS_KEY, JSON.stringify(list)); } catch { /* 存储不可用时仅本次生效 */ }
+    }
+
     function renderJump(agents) {
       let running = 0;
       for (const key of shownAgents()) {
@@ -1174,6 +1204,7 @@
       const agents = snapshot.agents ?? {};
       const sources = snapshot.sources ?? {};
       applyHidden(snapshot.hiddenAgents);
+      applyHiddenPanels(snapshot.hiddenPanels);
       for (const key of shownAgents()) renderAgent(key, agents[key] ?? {}, sources[key] ?? { ok: false, error: '无数据源状态' });
       renderDispatches(agents.codex?.dispatches ?? []);
       renderJump(agents);

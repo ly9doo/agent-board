@@ -82,6 +82,8 @@
     explainOpen: false, primaryDraft: null,
     /** 「首页展示」的勾选草稿（展示着的 Agent，按固定顺序）；null = 还没改过，与已保存的一致。 */
     shownDraft: null,
+    /** 「共享记忆」勾选框的草稿（true / false）；null = 还没改过，与已保存的一致。 */
+    memoryShownDraft: null,
     /** 「3. 模型与分工」的草稿：{ implement: { agent, model, effort }, … }；null = 尚未初始化（对齐服务端的生效分工）。 */
     planDraft: null, planNotesOpen: false,
     /** 当前显示的功能区块（TABS 里的 id）；结果块跟着发起操作的那个区块走。 */
@@ -968,17 +970,22 @@
   const savedShown = () => HOME_AGENTS.filter((key) => !hiddenSaved().includes(key));
   const shownDraft = () => state.shownDraft ?? savedShown();
   const namesOf = (keys) => keys.map((key) => AGENT_META[key].name).join('、');
+  /** 「共享记忆」勾选框：保存的是「被隐藏的区块」，目前只有 'memory'（首页右侧的共享记忆栏）。 */
+  const panelsHiddenSaved = () => state.config?.hiddenPanels ?? [];
+  const memoryShownSaved = () => !panelsHiddenSaved().includes('memory');
+  const memoryShownDraft = () => state.memoryShownDraft ?? memoryShownSaved();
+  const agentsLabel = (keys) => (keys.length === HOME_AGENTS.length ? '全部 Agent 展示' : `首页展示 ${namesOf(keys)}`);
 
-  /** 「首页展示」：勾选的 Agent 在首页各占一列。只写看板自己的 config.json，不走确认块；保存后已打开的首页（含其它标签页）跟着变。 */
+  /** 「首页展示」：勾选的 Agent 在首页各占一列，「共享记忆」是右侧那一栏。只写看板自己的 config.json，不走确认块；保存后已打开的首页（含其它标签页）跟着变。 */
   function visibilityBlock() {
     const block = el('div', 'cfg__visibility');
     block.append(titled('h4', 'cfg__title', 'board', '首页展示'));
-    block.append(note('勾选的 Agent 在首页各占一列；取消勾选的，任务看板、快捷跳转与用量看板里都不再显示。只是不显示：采集照常进行，也不改任何 Agent 的文件。至少保留一个。Claude Code 只接入约定，首页没有它的列。'));
+    block.append(note('勾选的 Agent 在首页各占一列；取消勾选的，任务看板、快捷跳转与用量看板里都不再显示。「共享记忆」是首页右侧那一栏：取消勾选后这一栏和顶部的跳转入口都不显示，记忆目录本身不受影响，各端照常读写。只是不显示：采集照常进行，也不改任何 Agent 的文件。Agent 至少保留一个。Claude Code 只接入约定，首页没有它的列。'));
     if (state.config.hiddenAgentsError) block.append(note(state.config.hiddenAgentsError, 'blocked'));
     const shown = shownDraft();
     const group = el('div', 'cfg__checks');
     group.setAttribute('role', 'group');
-    group.setAttribute('aria-label', '在首页展示的 Agent');
+    group.setAttribute('aria-label', '在首页展示的栏');
     for (const key of HOME_AGENTS) {
       const label = el('label', 'cfg__check');
       const input = el('input');
@@ -998,12 +1005,32 @@
       label.append(input, mark, text('span', '', AGENT_META[key].name));
       group.append(label);
     }
+    const memoryLabel = el('label', 'cfg__check');
+    const memoryInput = el('input');
+    memoryInput.type = 'checkbox';
+    memoryInput.checked = memoryShownDraft();
+    memoryInput.disabled = state.busy;
+    memoryInput.setAttribute('aria-label', '共享记忆栏在首页展示');
+    memoryInput.addEventListener('change', () => {
+      state.memoryShownDraft = memoryInput.checked;
+      syncVisibility();
+    });
+    const bookIcon = icon('book');
+    bookIcon.setAttribute('aria-hidden', 'true');
+    memoryLabel.append(memoryInput, bookIcon, text('span', '', '共享记忆'));
+    group.append(memoryLabel);
     block.append(group);
     const actions = el('div', 'cfg__actions');
     const save = button('保存首页展示', 'btn--primary', 'check', 'save-visibility');
-    save.addEventListener('click', () => {
+    save.addEventListener('click', async () => {
       const current = shownDraft();
-      if (current.length) send({ action: 'set-hidden-agents', agents: HOME_AGENTS.filter((key) => !current.includes(key)) });
+      if (!current.length) return;
+      const saved = savedShown();
+      // Agent 的勾选与「共享记忆」的勾选各是一次保存：改了哪个存哪个（都改了就先后各存一次，结果块显示后一次的）
+      if (current.length !== saved.length || !saved.every((key) => current.includes(key))) {
+        await send({ action: 'set-hidden-agents', agents: HOME_AGENTS.filter((key) => !current.includes(key)) });
+      }
+      if (memoryShownDraft() !== memoryShownSaved()) await send({ action: 'set-hidden-panels', panels: memoryShownDraft() ? [] : ['memory'] });
     });
     const status = text('span', 'cfg__count', '');
     actions.append(save, status);
@@ -1019,12 +1046,20 @@
     if (!refs.visibilitySave) return;
     const shown = shownDraft();
     const saved = savedShown();
-    const all = saved.length === HOME_AGENTS.length;
-    const same = shown.length === saved.length && saved.every((key) => shown.includes(key));
-    refs.visibilitySave.disabled = state.busy || same || !shown.length;
-    setText(refs.visibilityStatus, !shown.length ? '至少保留一个 Agent 在首页展示'
-      : same ? (all ? '已保存：全部展示' : `已保存：首页展示 ${namesOf(saved)}`)
-      : `保存后首页展示 ${namesOf(shown)}（现在是${all ? '全部展示' : ` ${namesOf(saved)}`}）`);
+    const memoryShown = memoryShownDraft();
+    const memorySaved = memoryShownSaved();
+    const agentsChanged = shown.length !== saved.length || !saved.every((key) => shown.includes(key));
+    const memoryChanged = memoryShown !== memorySaved;
+    refs.visibilitySave.disabled = state.busy || (!agentsChanged && !memoryChanged) || !shown.length;
+    const savedText = `${agentsLabel(saved)}${memorySaved ? '' : '，共享记忆栏已隐藏'}`;
+    let status;
+    if (!shown.length) status = '至少保留一个 Agent 在首页展示';
+    else if (!agentsChanged && !memoryChanged) status = `已保存：${savedText}`;
+    else {
+      const after = [agentsChanged ? agentsLabel(shown) : '', memoryChanged ? `共享记忆栏${memoryShown ? '显示' : '隐藏'}` : ''].filter(Boolean).join('，');
+      status = `保存后${after}（现在是${savedText}）`;
+    }
+    setText(refs.visibilityStatus, status);
     setData(refs.visibilityStatus, 'tone', !shown.length ? 'error' : undefined);
   }
 
@@ -1777,6 +1812,7 @@
       if (payload.action === 'set-memory-dir') state.dirDraft = '';
       if (payload.action === 'set-primary-agent') state.primaryDraft = null;
       if (payload.action === 'set-hidden-agents') state.shownDraft = null;
+      if (payload.action === 'set-hidden-panels') state.memoryShownDraft = null;
       if (payload.action === 'set-dispatch-plan') state.planDraft = null;
       state.results = data.results ?? [];
       try {

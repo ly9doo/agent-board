@@ -296,6 +296,36 @@ test('set-hidden-agents：首页展示保存到 config.json、不覆盖其它字
   assert.match(allHidden.hiddenAgentsError, /已回退到全部展示/);
 });
 
+test('set-hidden-panels：首页上隐藏的区块（共享记忆栏）保存到 config.json，与首页展示的 Agent 设置互不覆盖；未知区块拒绝，坏掉的字段不影响启动', () => {
+  const home = sandbox();
+  const boardDir = tempDir('agent-board-board-');
+  const settingsFile = path.join(boardDir, 'config.json');
+  const config = setup(home, boardDir).config;
+  const stored = () => JSON.parse(fs.readFileSync(settingsFile, 'utf8'));
+  assert.deepEqual([config.hiddenPanels(), config.inspect().hiddenPanels], [[], []], '没保存过 = 全部显示');
+  config.apply({ action: 'set-hidden-agents', agents: ['codex'] });
+  const [result] = config.apply({ action: 'set-hidden-panels', panels: ['memory', 'memory'] });
+  assert.deepEqual([result.outcome, result.file, result.message], ['updated', settingsFile, '首页已隐藏 共享记忆栏']);
+  assert.deepEqual(stored(), { hiddenAgents: ['codex'], hiddenPanels: ['memory'] }, '不覆盖 Agent 的展示设置');
+  assert.deepEqual([config.hiddenPanels(), config.inspect().hiddenPanels], [['memory'], ['memory']]);
+  assert.equal(config.apply({ action: 'set-hidden-panels', panels: ['memory'] })[0].outcome, 'unchanged');
+  config.apply({ action: 'set-hidden-agents', agents: [] });
+  assert.deepEqual(stored(), { hiddenAgents: [], hiddenPanels: ['memory'] }, '改 Agent 的展示设置不动区块设置');
+  assert.deepEqual(setup(home, boardDir).config.hiddenPanels(), ['memory'], '重新打开还在');
+  // 不是数组、首页没有的区块：拒绝，已保存的不受影响
+  for (const bad of ['memory', null, {}, ['nope'], ['memory', 5], ['usage']]) {
+    assert.throws(() => config.apply({ action: 'set-hidden-panels', panels: bad }), UserError, JSON.stringify(bad));
+  }
+  assert.deepEqual(config.hiddenPanels(), ['memory']);
+  assert.deepEqual(config.apply({ action: 'set-hidden-panels', panels: [] }).map((item) => [item.outcome, item.message]), [['updated', '首页已恢复显示全部区块']]);
+  assert.deepEqual(stored(), { hiddenAgents: [], hiddenPanels: [] });
+  // config.json 里的值坏了：能认的认，认不了的丢掉，不算错误
+  fs.writeFileSync(settingsFile, JSON.stringify({ hiddenPanels: 'memory' }));
+  assert.deepEqual(setup(home, boardDir).config.inspect().hiddenPanels, []);
+  fs.writeFileSync(settingsFile, JSON.stringify({ hiddenPanels: ['nope', 'memory'] }));
+  assert.deepEqual(setup(home, boardDir).config.inspect().hiddenPanels, ['memory']);
+});
+
 test('set-github-token：保存到 config.json，接口只回报「有没有、从哪来」而绝不带令牌；环境变量优先；可清除；坏的值拒绝或静默丢弃', () => {
   const home = sandbox();
   const boardDir = tempDir('agent-board-board-');
