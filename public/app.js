@@ -1219,6 +1219,12 @@
     // ---- 实时通道（SSE）与手动刷新 ------------------------------------------------
     function applySnapshot(snapshot) {
       const previousVersion = state.snapshot?.server?.version;
+      // 更新器只重启服务，浏览器继续使用原窗口；版本切换后重新加载整页以获得新版 JS / CSS。
+      if (state.releaseCheck?.accepted && snapshot.server?.version === state.releaseCheck.release?.version && previousVersion !== snapshot.server.version) {
+        state.releaseCheck = null;
+        window.location.reload();
+        return;
+      }
       state.snapshot = snapshot;
       state.now = snapshot.server?.now || Date.now();
       // 第一份快照：本页加载的就是此刻的页面文件，记下指纹，之后变了才提示刷新

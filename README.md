@@ -49,8 +49,26 @@ node server.mjs
 启动后访问 **http://127.0.0.1:18765**（或 http://localhost:18765）。
 若端口上已有本服务实例，`start.sh` 会直接提示「已在运行」并退出。
 
-环境要求：Node ≥ 22.13（自带 `node:sqlite`）；本机为 v26.9.0。若 `node:sqlite` 不可用，会自动回退到系统 `sqlite3 -readonly`。
-`start.sh` 找 Node 的顺序与派发脚本一致：`AGENT_BOARD_NODE` → `~/.local/bin/node` → `PATH` 上的 `node`；找不到时按提示装到其中一处或用变量指定。
+启动器会实际检查 **Node ≥ 22.13 与内置 SQLite**。没有可用 Node、版本过旧或 SQLite 不可用时，会自动从 **npmmirror 国内镜像**下载 Node.js **v24.23.0 LTS**，按随包提供的官方 SHA-256 校验值验证后安装，随后继续启动，无需管理员权限。已有可用 Node 时直接复用；后续启动可离线复用已安装的运行时。
+
+- macOS / Linux：`start.sh` 与 macOS 应用共用 `runtime/ensure-node.sh`；运行时装在 `~/.local/share/agent-board/node-v24.23.0-<系统>-<架构>/`。优先使用 `AGENT_BOARD_NODE`、`~/.local/bin/node`，再检查托管运行时与 PATH / Homebrew 常见位置。
+- macOS 12 / 13.0–13.4 自动选择兼容的 Node v22.23.5，同样从国内镜像下载并校验。
+- Windows：双击 `desktop/windows/AgentBoard.cmd`，下载与安装进度在命令行窗口显示；运行时装在 `%LOCALAPPDATA%\AgentBoard\runtime\`。完成后打开看板，失败时保留错误信息。支持 x64 / ARM64。
+- macOS 应用在原窗口展示「检测环境 → 下载运行时 → 校验安装 → 启动看板」与下载进度；日志可展开，失败可重试，完成后同一窗口进入看板。
+- 安装使用临时目录和安装锁；下载失败、校验不符或运行验证失败时取消安装，不执行未经校验的文件，不覆盖系统已有 Node。
+
+新电脑的依赖范围：
+
+| 项目 | 准备方式 |
+| --- | --- |
+| Node.js / SQLite | 启动器自动检查并准备；SQLite 使用 Node 内置模块 |
+| Python、独立 SQLite、第三方 npm 包 | 运行看板和派发脚本均不需要 |
+| 下载 / 校验 / 解压 / 安装锁 | macOS 使用系统自带 curl、tar、shasum、lockf；Windows 使用系统自带 PowerShell 5.1 / .NET；Linux 使用 curl、tar、sha256sum、flock（util-linux） |
+| Git | 可选；未安装时 Codex 派发使用已有的跳过仓库检查逻辑 |
+| Codex / ZCode / Antigravity 客户端 | 根据实际使用安装并登录；缺失项由「记忆配置」环境扫描提示 |
+| Swift 编译器 / Python 图标工具 | 仅从源码构建 macOS 安装包时需要，使用发布包无需安装 |
+
+`runtime/` 必须随两端发布包一起分发。macOS 构建脚本已自动复制；Windows 便携包应包含根目录 `*.mjs`、`public/`、`runtime/` 与 `desktop/windows/`。通过看板重新安装新版派发技能后，脚本会记住看板的 Node 路径，另一 Agent 的终端无需另装 Python。直接执行 `node server.mjs` 会跳过环境引导，推荐使用启动器。
 
 ### 后台托管（macOS）
 
@@ -89,7 +107,7 @@ node server.mjs
 
 ### 检查并安装新版本
 
-首页顶栏会显示当前版本。点击「检查更新」时才访问 GitHub，不做后台轮询；发现较新 Release 后会显示版本号、发布时间和更新摘要。已从 macOS 应用包或 Windows 便携包启动时，点击「立即更新」会下载对应平台的 Release、退出旧程序、替换并重新启动。更新失败时仍可点「查看 Release」手动处理。
+首页顶栏会显示当前版本。点击「检查更新」时才访问 GitHub，不做后台轮询；发现较新 Release 后会显示版本号、发布时间和更新摘要。已从 macOS 应用包或 Windows 便携包启动时，点击「立即更新」会下载对应平台的 Release 并替换：Windows 只重启服务，原窗口重连后自动加载新版页面；macOS 等旧应用完全退出后再启动新版，避免同时留着两个窗口。两端都沿用原 Node 和端口。更新失败时仍可点「查看 Release」手动处理。
 
 私有仓库需要 GitHub 认证，令牌的来源依次是：环境变量 `AGENT_BOARD_GITHUB_TOKEN` 或 `GH_TOKEN` → 「记忆配置 → 8. 检查更新的令牌」里保存在看板目录 `config.json` 的令牌 → 本机已登录的 `gh api`。都没有时检查更新得到 404，提示条会说明原因并给出「设置令牌」按钮，直接打开到那个区块；令牌保存后页面不再能读到它（接口只回报有没有、从哪来），它只用于请求 GitHub 的请求头，不会写入日志或共享记忆。源码目录启动的开发实例只显示新版本和 Release 入口，不会自动替换源码。
 

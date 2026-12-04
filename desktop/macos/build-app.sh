@@ -177,6 +177,7 @@ BUNDLED_BOARD="$RESOURCES_DIR/board"
 mkdir -p "$BUNDLED_BOARD"
 cp "$BOARD_DIR"/*.mjs "$BUNDLED_BOARD/"
 cp -R "$BOARD_DIR/public" "$BUNDLED_BOARD/public"
+cp -R "$BOARD_DIR/runtime" "$BUNDLED_BOARD/runtime"
 
 # 4. 编译 Swift 原生可执行文件
 swiftc -O \

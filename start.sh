@@ -13,13 +13,6 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Node 的查找顺序与看板里的派发脚本一致：AGENT_BOARD_NODE → 当前用户主目录下的 ~/.local/bin/node → PATH 上的 node
-NODE_BIN="${AGENT_BOARD_NODE:-}"
-if [[ -z "$NODE_BIN" ]]; then
-  if [[ -x "${HOME}/.local/bin/node" ]]; then NODE_BIN="${HOME}/.local/bin/node"
-  else NODE_BIN="$(command -v node || true)"
-  fi
-fi
 PORT="${AGENT_BOARD_PORT:-18765}"
 export AGENT_BOARD_PORT="$PORT"
 URL="http://127.0.0.1:${PORT}"
@@ -50,10 +43,9 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
   exit 2
 fi
 
-if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
-  echo "找不到 Node 可执行文件（需要 v22.13 及以上）：当前找的是「${NODE_BIN:-未找到}」。请把 node 装到 ~/.local/bin/node 或 PATH 上的目录，或用 AGENT_BOARD_NODE 指定" >&2
-  exit 1
-fi
+NODE_BIN="$(/bin/bash "$SCRIPT_DIR/runtime/ensure-node.sh")"
+export AGENT_BOARD_NODE="$NODE_BIN"
+export PATH="$(dirname "$NODE_BIN"):$PATH"
 # launchd 里没有当前目录的概念，Node 路径必须是绝对路径
 if [[ "$NODE_BIN" != /* ]]; then
   NODE_BIN="$(cd "$(dirname "$NODE_BIN")" && pwd)/$(basename "$NODE_BIN")"

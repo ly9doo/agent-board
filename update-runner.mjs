@@ -22,6 +22,11 @@ if (!archive || !target || !['darwin', 'win32'].includes(platform) || !Number.is
 if (listenPort && !/^\d{1,5}$/.test(listenPort)) process.exit(2);
 
 function log(message) { process.stderr.write(`[agent-board-updater] ${message}\n`); }
+async function launch(command, args, options) {
+  const child = spawn(command, args, { detached: true, stdio: 'ignore', ...options });
+  await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject); });
+  child.unref();
+}
 function alive(pid) { try { process.kill(pid, 0); return true; } catch { return false; } }
 async function waitForExit(pid, timeoutMs = 20_000) {
   const deadline = Date.now() + timeoutMs;
@@ -81,15 +86,23 @@ async function replaceAndLaunch(extracted) {
     await fsp.rename(backup, target).catch(() => {});
     throw error;
   }
-  if (platform === 'darwin') {
-    spawn('/usr/bin/open', [target], { detached: true, stdio: 'ignore' }).unref();
-  } else {
-    const launcher = path.join(target, 'desktop', 'windows', 'AgentBoard.cmd');
-    // 沿用上一版服务的 Node 和端口：启动脚本认 AGENT_BOARD_NODE / AGENT_BOARD_PORT（与 start.sh 同一约定）
-    const env = { ...process.env };
-    if (nodeBinary) env.AGENT_BOARD_NODE = nodeBinary;
-    if (listenPort) env.AGENT_BOARD_PORT = listenPort;
-    spawn('cmd.exe', ['/d', '/c', 'start', '', launcher], { detached: true, stdio: 'ignore', windowsHide: true, env }).unref();
+  const env = { ...process.env };
+  if (nodeBinary) env.AGENT_BOARD_NODE = nodeBinary;
+  if (listenPort) env.AGENT_BOARD_PORT = listenPort;
+  try {
+    if (platform === 'darwin') {
+      const args = [target];
+      if (nodeBinary) args.push('--env', `AGENT_BOARD_NODE=${nodeBinary}`);
+      if (listenPort) args.push('--env', `AGENT_BOARD_PORT=${listenPort}`);
+      await launch('/usr/bin/open', args, { env });
+    } else {
+      // 浏览器窗口不退出；SSE 在同一端口重新连接后刷新原窗口，不再次运行桌面启动器。
+      await launch(nodeBinary || process.execPath, [path.join(target, 'server.mjs')], { cwd: target, windowsHide: true, env });
+    }
+  } catch (error) {
+    await fsp.rm(target, { recursive: true, force: true });
+    await fsp.rename(backup, target);
+    throw error;
   }
   await fsp.rm(backup, { recursive: true, force: true }).catch(() => {});
 }
@@ -98,12 +111,17 @@ const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'agent-board-update-'))
 try {
   if (!fs.existsSync(archive)) throw new Error('更新包不存在');
   if (!(await waitForExit(parentPid))) throw new Error('旧服务未能退出');
-  if (platform === 'darwin') {
-    const appPid = spawnSync('/usr/bin/pgrep', ['-f', `${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/Contents/MacOS/AgentBoard`], { encoding: 'utf8' }).stdout.trim().split(/\s+/).filter(Boolean);
-    for (const pid of appPid) if (Number(pid) !== process.pid) process.kill(Number(pid), 'SIGTERM');
-    await new Promise((resolve) => setTimeout(resolve, 400));
-  }
   const extracted = await extract(tempDir);
+  ensureTarget();
+  if (platform === 'darwin') {
+    const result = spawnSync('/usr/bin/pgrep', ['-f', `^${target.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/Contents/MacOS/AgentBoard($| )`], { encoding: 'utf8' });
+    if (result.error || ![0, 1].includes(result.status)) throw new Error('无法检查旧版桌面进程，已取消更新');
+    const appPids = result.stdout.trim().split(/\s+/).map(Number).filter((pid) => Number.isInteger(pid) && pid > 1 && pid !== process.pid);
+    for (const pid of appPids) {
+      try { process.kill(pid, 'SIGTERM'); } catch (error) { if (error.code !== 'ESRCH') throw error; }
+    }
+    for (const pid of appPids) if (!(await waitForExit(pid))) throw new Error('旧窗口未能退出，已取消更新，请关闭旧应用后重试');
+  }
   await replaceAndLaunch(extracted);
   log('更新完成');
 } catch (error) {

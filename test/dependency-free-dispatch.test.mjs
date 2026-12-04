@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
+import { createSkillsInstaller } from '../skills-installer.mjs';
+
+test('新电脑的派发脚本只用看板 Node：无 Python 时路由、线程和 SQLite 会话查询均可用', { skip: process.platform === 'win32' }, (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'board-no-python-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const bin = path.join(home, 'bin');
+  fs.mkdirSync(bin);
+  const pythonMarker = path.join(home, 'python-called');
+  fs.writeFileSync(path.join(bin, 'python3'), `#!/bin/sh\ntouch '${pythonMarker}'\nexit 127\n`, { mode: 0o755 });
+  const codex = path.join(bin, 'fake-codex');
+  fs.writeFileSync(codex, '#!/bin/sh\nprintf "%s\\n" "$AGENT_BOARD_DISPATCHED" "$@"\n', { mode: 0o755 });
+  const app = path.join(home, 'ZCode.app');
+  fs.mkdirSync(path.join(app, 'Contents/Resources/glm'), { recursive: true });
+  fs.writeFileSync(path.join(app, 'Contents/Resources/glm/zcode.cjs'), '');
+  const installer = createSkillsInstaller({ home, boardNode: () => process.execPath, primaryAgent: () => 'codex', dispatchPlan: () => ({ implement: { agent: 'codex', model: 'test-route-model', effort: 'high' } }) });
+  installer.install({ items: ['delegate-to-codex', 'delegate-to-zcode'], memoryDir: path.join(home, '.ai-memory') });
+  fs.mkdirSync(path.join(home, '.codex'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.codex/session_index.jsonl'), JSON.stringify({ id: 'fixture-thread', thread_name: '中文线程', updated_at: '2026-12-04T10:00:00' }) + '\n');
+  fs.mkdirSync(path.join(home, '.zcode/v2'), { recursive: true });
+  const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+  const db = new DatabaseSync(path.join(home, '.zcode/v2/tasks-index.sqlite'));
+  db.exec("CREATE TABLE tasks (task_id TEXT, task_status TEXT, title TEXT, workspace_path TEXT, updated_at TEXT); INSERT INTO tasks VALUES ('fixture-session','completed','中文会话','/fixture','2026-12-04T10:00:00')");
+  db.close();
+  const env = { ...process.env, HOME: home, PATH: `${bin}:/usr/bin:/bin`, AGENT_BOARD_NODE: '', CODEX_BIN: codex, AGENT_BOARD_ZCODE_APP: app, AGENT_BOARD_DISPATCHED: '' };
+  const run = (agent, args) => {
+    const script = path.join(installer.agentsDir(), `delegate-to-${agent}/scripts/${agent}-dispatch.sh`);
+    const result = spawnSync('/bin/bash', [script, ...args], { cwd: home, env, encoding: 'utf8' });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+  assert.match(run('codex', ['exec', '--task', 'implement', 'fixture']), /codex\n[\s\S]*test-route-model/);
+  assert.match(run('codex', ['list-threads', '中文']), /fixture-thread.*中文线程/);
+  assert.match(run('zcode', ['list-sessions', '中文']), /fixture-session.*中文会话/);
+  assert.equal(fs.existsSync(pythonMarker), false, '派发不能静默依赖 Python');
+});

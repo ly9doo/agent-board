@@ -34,15 +34,22 @@ async function runRunner(platform, t) {
   const archive = path.join(dir, 'release.zip');
   await fs.writeFile(archive, 'synthetic archive');
   const preload = path.join(dir, 'preload.mjs');
+  let oldApp = null;
+  if (platform === 'darwin') {
+    oldApp = spawn(process.execPath, ['-e', 'process.on("SIGTERM",()=>setTimeout(()=>process.exit(0),1200));setInterval(()=>{},1000);console.log("ready")'], { stdio: ['ignore', 'pipe', 'ignore'] });
+    t.after(() => { if (oldApp.exitCode === null) oldApp.kill('SIGKILL'); });
+    await new Promise((resolve) => oldApp.stdout.once('data', resolve));
+  }
   await fs.writeFile(preload, `
 import cp from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { EventEmitter } from 'node:events';
 import { syncBuiltinESMExports } from 'node:module';
 const fixture = ${JSON.stringify(extracted)};
 const originalSync = cp.spawnSync;
 cp.spawnSync = (command, args, options) => {
-  if (command === '/usr/bin/pgrep') return { status: 1, stdout: '' };
+  if (command === '/usr/bin/pgrep') return { status: ${oldApp ? 0 : 1}, stdout: '${oldApp?.pid ?? ''}' };
   if (command === '/usr/bin/ditto' || command === 'powershell.exe') {
     const destination = command === '/usr/bin/ditto' ? args.at(-1) : /-DestinationPath '([^']+)'/.exec(args.at(-1))[1];
     fs.cpSync(fixture, path.join(destination, path.basename(fixture)), { recursive: true });
@@ -51,9 +58,15 @@ cp.spawnSync = (command, args, options) => {
   return originalSync(command, args, options);
 };
 cp.spawn = (command, args, options) => {
-  if (!['/usr/bin/open', 'cmd.exe'].includes(command)) throw new Error('Unexpected process');
+  if (!['/usr/bin/open', 'C:/custom/node.exe'].includes(command)) throw new Error('Unexpected process: ' + command);
+  if (${oldApp?.pid ?? 0}) {
+    try { process.kill(${oldApp?.pid ?? 0}, 0); throw new Error('新版打开时旧窗口还没退出'); }
+    catch (error) { if (error.code !== 'ESRCH') throw error; }
+  }
   fs.writeFileSync(${JSON.stringify(path.join(dir, 'launched'))}, JSON.stringify({ command, args, env: options?.env ?? null }));
-  return { unref() {} };
+  const child = new EventEmitter(); child.unref = () => {};
+  queueMicrotask(() => child.emit('spawn'));
+  return child;
 };
 syncBuiltinESMExports();
 `);
@@ -71,10 +84,15 @@ syncBuiltinESMExports();
   assert.ok(await fs.stat(path.join(dir, 'launched')));
   const launch = JSON.parse(await fs.readFile(path.join(dir, 'launched'), 'utf8'));
   if (platform === 'win32') {
+    assert.equal(launch.command, 'C:/custom/node.exe', '更新只启动服务，原浏览器窗口继续使用');
+    assert.deepEqual(launch.args, [path.join(target, 'server.mjs')], '不再调用会打开新窗口的桌面启动器');
     // 重启沿用上一版服务的 Node 和端口：交给启动脚本的环境变量，与 start.sh 同一约定
     assert.deepEqual([launch.env.AGENT_BOARD_NODE, launch.env.AGENT_BOARD_PORT], ['C:/custom/node.exe', '18999'], '重启沿用上一版服务的 Node 和端口');
     assert.equal(await fs.readFile(path.join(target, 'launch.ps1'), 'utf8'), 'my launcher', '安装目录里用户新包没有的文件原样保留');
     await assert.rejects(fs.stat(path.join(target, 'logs')), '目录不带过去');
+  } else {
+    assert.ok(launch.args.includes('AGENT_BOARD_PORT=18999'));
+    assert.ok(launch.args.includes('AGENT_BOARD_NODE=C:/custom/node.exe'));
   }
 }
 

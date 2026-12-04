@@ -8,6 +8,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     private var statusItem: NSStatusItem!
     private var serverProcess: Process?
     private var startedServerByApp = false
+    private var bootstrapProcess: Process?
+    private var preparing = false
+    private var startupLog = ""
+    private var startupFailed = false
 
     private let port: Int = {
         if let raw = ProcessInfo.processInfo.environment["AGENT_BOARD_PORT"], let p = Int(raw), p > 0 { return p }
@@ -45,6 +49,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        if let proc = bootstrapProcess, proc.isRunning { proc.terminate() }
         if startedServerByApp, let proc = serverProcess, proc.isRunning {
             proc.terminate()
         }
@@ -155,7 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
     }
 
     @objc private func reloadBoard() {
-        if webView.url == nil {
+        if preparing { return }
+        if webView.url == nil || webView.url?.isFileURL == true {
             ensureServerAndLoad()
         } else {
             webView.reload()
@@ -174,21 +180,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
 
     // MARK: - Server Lifecycle
     private func ensureServerAndLoad() {
+        guard !preparing else { return }
+        preparing = true
+        startupLog = ""
+        startupFailed = false
+        let page = URL(fileURLWithPath: boardDir + "/runtime/startup.html")
+        if FileManager.default.fileExists(atPath: page.path) {
+            webView.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
+        }
         checkHealth { [weak self] alive in
             guard let self else { return }
             if alive {
+                self.preparing = false
                 self.loadBoard(splash: true)
                 return
             }
-            self.startLocalServer()
-            self.waitForServer(attempts: 32) { ready in
-                if ready {
-                    self.loadBoard(splash: true)
-                } else {
-                    self.showErrorPage()
+            self.startLocalServer { started in
+                guard started else {
+                    self.failStartup("[失败] 无法准备运行环境，请检查上方日志后重试。")
+                    return
+                }
+                self.appendStartup("[启动] 正在启动本地服务…\n")
+                self.waitForServer(attempts: 80) { ready in
+                    self.preparing = false
+                    if ready { self.loadBoard(splash: true) }
+                    else { self.failStartup("[失败] 服务启动超时，请查看 ~/Library/Logs/agent-board/desktop-server.log 后重试。") }
                 }
             }
         }
+    }
+
+    private func appendStartup(_ text: String) {
+        startupLog += text
+        if startupLog.count > 24000 { startupLog = String(startupLog.suffix(24000)) }
+        renderStartup()
+    }
+
+    private func renderStartup() {
+        guard webView.url?.isFileURL == true,
+              let data = try? JSONEncoder().encode(startupLog),
+              let encoded = String(data: data, encoding: .utf8) else { return }
+        webView.evaluateJavaScript("window.updateStartup?.(\(encoded), \(startupFailed ? "true" : "false"))", completionHandler: nil)
+    }
+
+    private func failStartup(_ text: String) {
+        preparing = false
+        startupFailed = true
+        appendStartup(text)
+    }
+
+    func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if webView.url?.isFileURL == true { renderStartup() }
+    }
+
+    func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+        if navigationAction.request.url?.scheme == "agentboard" {
+            decisionHandler(.cancel)
+            if webView.url?.isFileURL == true && navigationAction.request.url?.host == "retry" { ensureServerAndLoad() }
+            return
+        }
+        decisionHandler(.allow)
     }
 
     private func checkHealth(completion: @escaping (Bool) -> Void) {
@@ -204,19 +255,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }.resume()
     }
 
-    private func startLocalServer() {
-        let nodeCandidates = [
-            ProcessInfo.processInfo.environment["AGENT_BOARD_NODE"] ?? "",
-            NSHomeDirectory() + "/.local/bin/node",
-            "/opt/homebrew/bin/node",
-            "/usr/local/bin/node"
-        ]
-        guard let nodeBin = nodeCandidates.first(where: { !$0.isEmpty && FileManager.default.isExecutableFile(atPath: $0) }) else {
+    private func startLocalServer(completion: @escaping (Bool) -> Void) {
+        let serverScript = boardDir + "/server.mjs"
+        let bootstrapScript = boardDir + "/runtime/ensure-node.sh"
+        guard FileManager.default.fileExists(atPath: serverScript),
+              FileManager.default.fileExists(atPath: bootstrapScript) else {
+            appendStartup("[失败] 安装包缺少服务文件，请重新下载完整安装包。\n")
+            completion(false)
             return
         }
-        let serverScript = boardDir + "/server.mjs"
-        guard FileManager.default.fileExists(atPath: serverScript) else { return }
-
         let logDir = NSHomeDirectory() + "/Library/Logs/agent-board"
         try? FileManager.default.createDirectory(atPath: logDir, withIntermediateDirectories: true)
         let logPath = logDir + "/desktop-server.log"
@@ -225,24 +272,49 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
         let handle = FileHandle(forWritingAtPath: logPath)
         handle?.seekToEndOfFile()
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: nodeBin)
-        proc.arguments = [serverScript]
-        proc.currentDirectoryURL = URL(fileURLWithPath: boardDir)
-        var env = ProcessInfo.processInfo.environment
-        env["AGENT_BOARD_PORT"] = String(port)
-        proc.environment = env
-        if let handle {
-            proc.standardOutput = handle
-            proc.standardError = handle
+        let bootstrap = Process()
+        bootstrap.executableURL = URL(fileURLWithPath: "/bin/bash")
+        bootstrap.arguments = [bootstrapScript]
+        bootstrap.currentDirectoryURL = URL(fileURLWithPath: boardDir)
+        let output = Pipe(), progress = Pipe()
+        bootstrap.standardOutput = output
+        bootstrap.standardError = progress
+        progress.fileHandleForReading.readabilityHandler = { [weak self] file in
+            let data = file.availableData
+            guard !data.isEmpty else { return }
+            DispatchQueue.main.async { self?.appendStartup(String(decoding: data, as: UTF8.self)) }
         }
-        do {
-            try proc.run()
-            serverProcess = proc
-            startedServerByApp = true
-        } catch {
-            // 由 waitForServer 超时提示
+        do { try bootstrap.run(); bootstrapProcess = bootstrap }
+        catch { appendStartup("[失败] 无法运行环境检查：\(error.localizedDescription)\n"); completion(false); return }
+        // 下载可能需要数分钟，始终在后台读取，主窗口保持响应并实时显示进度。
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let data = output.fileHandleForReading.readDataToEndOfFile()
+            bootstrap.waitUntilExit()
+            progress.fileHandleForReading.readabilityHandler = nil
+            let remaining = progress.fileHandleForReading.readDataToEndOfFile()
+            let nodeBin = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.bootstrapProcess = nil
+                if !remaining.isEmpty { self.appendStartup(String(decoding: remaining, as: UTF8.self)) }
+                guard bootstrap.terminationStatus == 0, FileManager.default.isExecutableFile(atPath: nodeBin) else { completion(false); return }
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: nodeBin)
+                proc.arguments = [serverScript]
+                proc.currentDirectoryURL = URL(fileURLWithPath: self.boardDir)
+                var env = ProcessInfo.processInfo.environment
+                env["AGENT_BOARD_PORT"] = String(self.port)
+                env["AGENT_BOARD_NODE"] = nodeBin
+                env["PATH"] = (nodeBin as NSString).deletingLastPathComponent + ":" + (env["PATH"] ?? "/usr/bin:/bin")
+                proc.environment = env
+                if let handle { proc.standardOutput = handle; proc.standardError = handle }
+                do {
+                    try proc.run()
+                    self.serverProcess = proc
+                    self.startedServerByApp = true
+                    completion(true)
+                } catch { self.appendStartup("[失败] 服务启动失败：\(error.localizedDescription)\n"); completion(false) }
+            }
         }
     }
 
@@ -269,16 +341,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, WKNa
         }
     }
 
-    private func showErrorPage() {
-        let html = """
-        <!doctype html><html><body style="background:#0b1220;color:#e2e8f0;font-family:-apple-system,sans-serif;display:grid;place-items:center;height:100vh;margin:0">
-        <div style="text-align:center;max-width:440px;padding:24px">
-          <h2 style="margin:0 0 8px">无法连接到 Agent Board 本地服务</h2>
-          <p style="color:#94a3b8;font-size:14px">请确认 Node 与 <code>\(boardDir)/server.mjs</code> 可用。</p>
-        </div></body></html>
-        """
-        webView.loadHTMLString(html, baseURL: nil)
-    }
+
 }
 
 let app = NSApplication.shared

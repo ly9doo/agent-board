@@ -28,8 +28,8 @@ if ($CreateShortcut) {
   $ShortcutPath = Join-Path $Desktop 'Agent Board.lnk'
   $Shell = New-Object -ComObject WScript.Shell
   $Shortcut = $Shell.CreateShortcut($ShortcutPath)
-  $Shortcut.TargetPath = 'powershell.exe'
-  $Shortcut.Arguments = "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$PSCommandPath`" -Port $Port"
+  $Shortcut.TargetPath = Join-Path $PSScriptRoot 'AgentBoard.cmd'
+  $Shortcut.Arguments = "-Port $Port"
   $Shortcut.WorkingDirectory = $BoardDir
   $Shortcut.Description = 'Agent Board 多 Agent 实时监控看板'
   $Shortcut.Save()
@@ -38,18 +38,12 @@ if ($CreateShortcut) {
 }
 
 if (-not (Test-BoardHealth)) {
-  # Node：环境变量 AGENT_BOARD_NODE 指定的优先（与 start.sh 同一约定；更新器重启时传的是上一版服务用的那个 Node），没有再找 PATH 上的 node
-  $NodeSource = $null
-  if ($env:AGENT_BOARD_NODE -and (Test-Path -LiteralPath $env:AGENT_BOARD_NODE -PathType Leaf)) {
-    $NodeSource = $env:AGENT_BOARD_NODE
-  } else {
-    $NodeCmd = Get-Command node -ErrorAction SilentlyContinue
-    if ($NodeCmd) { $NodeSource = $NodeCmd.Source }
-  }
-  if (-not $NodeSource) {
-    throw '未找到 node，请先安装 Node.js (>= 22.13) 并加入 PATH，或用环境变量 AGENT_BOARD_NODE 指定它的位置。'
-  }
+  . (Join-Path $BoardDir 'runtime\ensure-node.ps1')
+  $NodeSource = Resolve-BoardNode
+  $env:AGENT_BOARD_NODE = $NodeSource
+  $env:PATH = (Split-Path -Parent $NodeSource) + ';' + $env:PATH
   $env:AGENT_BOARD_PORT = "$Port"
+  Write-Host '[4/4] 正在启动 Agent Board…'
   Start-Process -FilePath $NodeSource -ArgumentList 'server.mjs' -WorkingDirectory $BoardDir -WindowStyle Hidden | Out-Null
 
   for ($i = 0; $i -lt 32; $i++) {
@@ -60,6 +54,7 @@ if (-not (Test-BoardHealth)) {
     throw "Agent Board 服务在端口 $Port 启动超时。"
   }
 }
+Write-Host '准备完成，正在打开看板。'
 
 $BrowserCandidates = @(
   "$env:ProgramFiles(x86)\Microsoft\Edge\Application\msedge.exe",

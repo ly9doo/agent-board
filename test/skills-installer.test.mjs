@@ -192,7 +192,7 @@ test('skills-installer: 派发偏好镜像进对应的派发技能包——文�
   }
 });
 
-test('skills-installer: 生成的派发脚本按偏好文件设默认模型（沙箱里用只回显参数的假 codex 验证，不启动真的 Agent）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: 生成的派发脚本按偏好文件设默认模型（沙箱里用只回显参数的假 codex 验证，不启动真的 Agent）', { skip: !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
@@ -203,7 +203,7 @@ test('skills-installer: 生成的派发脚本按偏好文件设默认模型（�
     assert.deepEqual([syntax.status, syntax.stderr], [0, ''], '脚本语法正确');
 
     const stub = path.join(home, 'fake-codex.sh');
-    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
+    fs.writeFileSync(stub, nodeMetadataPass + '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
     fs.chmodSync(stub, 0o755);
     const run = (args, extraEnv = {}) => {
       const res = spawnSync('bash', [script, ...args], { cwd: home, encoding: 'utf8', env: { ...process.env, CODEX_BIN: stub, ...extraEnv } });
@@ -279,7 +279,7 @@ test('skills-installer: 插件根的 dispatch-plan.json 镜像——装包后写
   }
 });
 
-test('skills-installer: 派发脚本按插件根 dispatch-plan.json 的任务路由取模型与推理强度（--task），命令行 / 环境变量优先', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: 派发脚本按插件根 dispatch-plan.json 的任务路由取模型与推理强度（--task），命令行 / 环境变量优先', { skip: !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
@@ -289,7 +289,7 @@ test('skills-installer: 派发脚本按插件根 dispatch-plan.json 的任务路
     const planFile = path.join(installer.pluginDir(), 'dispatch-plan.json');
 
     const stub = path.join(home, 'fake-codex.sh');
-    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
+    fs.writeFileSync(stub, nodeMetadataPass + '#!/bin/sh\nprintf \'%s\\n\' "$@"\n');
     fs.chmodSync(stub, 0o755);
     const run = (args, extraEnv = {}) => {
       const res = spawnSync('bash', [script, ...args], { cwd: home, encoding: 'utf8', env: { ...process.env, CODEX_BIN: stub, ...extraEnv } });
@@ -725,7 +725,9 @@ test('skills-installer: 分工路由在 Codex / ZCode 技能目录里跟着每�
 });
 
 // 假 codex / 假 node：回显收到的参数与环境标记，再回显标准输入；不启动任何真的 Agent
-const echoStub = '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\nprintf \'ENV:%s:%s\\n\' "${AGENT_BOARD_DISPATCHED:-}" "${AGENT_BOARD_DISPATCH_DEPTH:-}"\nprintf \'STDIN<<\'; cat; printf \'>>\\n\'\n';
+// 元数据解析真实运行 Node；只替换 Agent 执行边界，避免把路由解析也桩掉。
+const nodeMetadataPass = '#!/bin/sh\ncase "$1" in -|--no-warnings) exec ' + "'" + process.execPath.replaceAll("'", "'\\''") + "'" + ' "$@";; esac\n';
+const echoStub = nodeMetadataPass + '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\nprintf \'ENV:%s:%s\\n\' "${AGENT_BOARD_DISPATCHED:-}" "${AGENT_BOARD_DISPATCH_DEPTH:-}"\nprintf \'STDIN<<\'; cat; printf \'>>\\n\'\n';
 const PREAMBLE_HEAD = '【被派发的执行任务】这个会话由主 Agent 通过 Agent Board 派发，你只是执行者';
 
 test('skills-installer: dispatchPlanJson 不传 effective 时与旧版一致；传了才多出 effective（四步实际分工）与 effectiveNote', () => {
@@ -797,7 +799,7 @@ test('skills-installer: 两个派发技能的说明都写着「什么时候该�
   }
 });
 
-test('skills-installer: 防循环派发——被派发出来的会话里再调用 Codex 派发脚本会被拒绝；正常派发时带上环境标记与任务前言，脚本同目录的分工路由生效', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: 防循环派发——被派发出来的会话里再调用 Codex 派发脚本会被拒绝；正常派发时带上环境标记与任务前言，脚本同目录的分工路由生效', { skip: !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
@@ -838,7 +840,7 @@ test('skills-installer: 防循环派发——被派发出来的会话里再调�
   }
 });
 
-test('skills-installer: ZCode 派发脚本同样拒绝从被派发的会话里再派发，并带上环境标记与任务前言（假 node 只回显参数，HOME 指向沙箱）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: ZCode 派发脚本同样拒绝从被派发的会话里再派发，并带上环境标记与任务前言（假 node 只回显参数，HOME 指向沙箱）', { skip: !hasCommand('bash') }, () => {
   const home = makeTempHome();
   try {
     const memoryDir = path.join(home, '.ai-memory');
@@ -923,7 +925,7 @@ test('skills-installer: 两个 .ps1 派发脚本同样拒绝从被派发的会�
   }
 });
 
-test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链接；在只读环境里建不了时给出明确提示（假 node 只回显参数）', { skip: !hasCommand('bash') || !hasCommand('python3') }, () => {
+test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链接；在只读环境里建不了时给出明确提示（假 node 只回显参数）', { skip: !hasCommand('bash') }, () => {
   const makeApp = (home) => {
     const app = path.join(home, 'FakeZCode.app');
     const entry = path.join(app, 'Contents', 'Resources', 'glm', 'zcode.cjs');
@@ -933,7 +935,7 @@ test('skills-installer: ZCode 派发脚本不重建已经正确的入口软链�
   };
   const stubFor = (home) => {
     const stub = path.join(home, 'fake-node.sh');
-    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\n');
+    fs.writeFileSync(stub, nodeMetadataPass + '#!/bin/sh\nprintf \'ARG<<%s>>\\n\' "$@"\n');
     fs.chmodSync(stub, 0o755);
     return stub;
   };
@@ -995,7 +997,7 @@ test('skills-installer: ZCode 派发技能包带上派发助手 zcode-dispatch.m
 });
 
 // 假 node：被调用去运行派发助手时按 FAKE_HELPER_CODE 退出并回显参数；其它调用（无头 --prompt）照旧回显
-const helperAwareStub = '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
+const helperAwareStub = nodeMetadataPass + '#!/bin/sh\ncase "$1" in *zcode-dispatch.mjs) printf \'HELPER<<%s>>\\n\' "$@"; echo "helper-stderr-line" >&2; exit "${FAKE_HELPER_CODE:-0}";; esac\n' + echoStub;
 
 // 验证的是 macOS 上 .sh 脚本的路径行为，期望值按 POSIX 路径写死：Windows 的 Git Bash 下路径分隔符对不上，无法在这里验证
 test('skills-installer: macOS 派发向协议助手和无头入口传入内置模板路径并保留显式配置', { skip: process.platform === 'win32' ? '验证 macOS bash 脚本的路径行为，Windows 上无法验证' : !hasCommand('bash') }, () => {
@@ -1011,7 +1013,7 @@ test('skills-installer: macOS 派发向协议助手和无头入口传入内置�
     fs.writeFileSync(entry, '// fixture');
     fs.writeFileSync(provider, '{}');
     const stub = path.join(home, 'fake-node.sh');
-    fs.writeFileSync(stub, '#!/bin/sh\nprintf \'CONFIG<<%s>>\\n\' "${ZCODE_BUILTIN_PROVIDER_CONFIG_FILE:-}"\n' + helperAwareStub, { mode: 0o755 });
+    fs.writeFileSync(stub, nodeMetadataPass + '#!/bin/sh\nprintf \'CONFIG<<%s>>\\n\' "${ZCODE_BUILTIN_PROVIDER_CONFIG_FILE:-}"\n' + helperAwareStub, { mode: 0o755 });
     for (const base of [path.join(installer.pluginDir(), 'skills'), installer.agentsDir()]) {
       const script = path.join(base, 'delegate-to-zcode', 'scripts', 'zcode-dispatch.sh');
       const run = (args, extra = {}) => spawnSync('bash', [script, ...args], {

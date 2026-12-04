@@ -5,7 +5,7 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.6';
+const PLUGIN_VERSION = '1.6.7';
 
 /**
  * ZCode 派发助手的源码：随看板一起打包的 zcode-protocol-dispatch.mjs，安装时原样复制进 delegate-to-zcode 技能包的 scripts/ 下。
@@ -277,10 +277,27 @@ EOF
 \nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读排查 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-codex\\scripts\\codex-dispatch.ps1" exec \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\codex-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
-function codexDispatchSh(memoryDir) {
+// 派发发生在另一个 Agent 的 shell，显式记住看板验证过的 Node，不依赖其 PATH 或 Python。
+function dispatchNodeSh(boardNode) {
+  const captured = boardNode ? "'" + boardNode.replaceAll("'", "'\\''") + "'" : "''";
+  return `NODE_BIN="\${AGENT_BOARD_NODE:-}"
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then NODE_BIN=${captured}; fi
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then NODE_BIN="$HOME/.local/bin/node"; fi
+if [[ ! -x "$NODE_BIN" ]]; then NODE_BIN="$(command -v node || true)"; fi
+if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
+  echo "Error: Node 未就绪，请先启动 Agent Board 自动准备环境，再重新安装派发技能" >&2
+  exit 1
+fi
+export AGENT_BOARD_NODE="$NODE_BIN"
+export PATH="$(dirname "$NODE_BIN"):$PATH"
+`;
+}
+
+function codexDispatchSh(memoryDir, boardNode) {
   return `#!/usr/bin/env bash
 set -euo pipefail
 
+${dispatchNodeSh(boardNode)}
 # Codex CLI 的位置随机器不同：ChatGPT.app 内置的那份优先（与桌面端同一份），其次 PATH 上的 codex；可用 CODEX_BIN 指定
 CODEX_BUNDLE="/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex"
 CODEX_BIN="\${CODEX_BIN:-}"
@@ -305,15 +322,13 @@ fi
 PREF_FILE="$SCRIPT_DIR/dispatch-models.json"
 DEFAULT_MODEL=""
 if [[ -f "$PREF_FILE" ]]; then
-  DEFAULT_MODEL="$(python3 - "$PREF_FILE" 2>/dev/null <<'PY' || true
-import json, sys
-try:
-    models = (json.load(open(sys.argv[1])) or {}).get("models") or []
-    first = models[0] if isinstance(models, list) and models else ""
-    print(first if isinstance(first, str) and first.strip() else "")
-except Exception:
-    pass
-PY
+  DEFAULT_MODEL="$("$NODE_BIN" - "$PREF_FILE" 2>/dev/null <<'JS' || true
+try {
+  const models = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8')).models;
+  const first = Array.isArray(models) ? models[0] : '';
+  console.log(typeof first === 'string' ? first : '');
+} catch {}
+JS
 )"
 fi
 
@@ -323,31 +338,22 @@ fi
 plan_pick() {
   local task="\${1:-}"
   [[ -n "$task" && -f "$PLAN_FILE" ]] || return 0
-  python3 - "$PLAN_FILE" "$task" 2>/dev/null <<'PY' || true
-import json, sys
-try:
-    data = json.load(open(sys.argv[1])) or {}
-    name = sys.argv[2]
-    task = ((data.get("tasks") or {}).get(name)) or ((data.get("effective") or {}).get(name)) or {}
-    if task.get("agent") == "codex":
-        print(task.get("model") or "")
-        print(task.get("effort") or "")
-        print("hit")
-except Exception:
-    pass
-PY
+  "$NODE_BIN" - "$PLAN_FILE" "$task" 2>/dev/null <<'JS' || true
+try {
+  const data = JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8'));
+  const name = process.argv[3];
+  const task = data.tasks?.[name] || data.effective?.[name] || {};
+  if (task.agent === 'codex') console.log([task.model || '', task.effort || '', 'hit'].join('\\n'));
+} catch {}
+JS
 }
 
 # 分工路由里记的主 Agent：被派发的会话靠环境变量 AGENT_BOARD_DISPATCHED 认出自己是被谁派来的；路由里没记时记为 unknown
 plan_primary() {
-  python3 - "$PLAN_FILE" 2>/dev/null <<'PY' || printf 'unknown'
-import json, sys
-try:
-    data = json.load(open(sys.argv[1])) or {}
-    print(str(data.get("primaryAgent") or "unknown"))
-except Exception:
-    print("unknown")
-PY
+  "$NODE_BIN" - "$PLAN_FILE" 2>/dev/null <<'JS' || printf 'unknown'
+try { console.log(JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8')).primaryAgent || 'unknown'); }
+catch { console.log('unknown'); }
+JS
 }
 
 if [[ -z "$CODEX_BIN" || ! -x "$CODEX_BIN" ]]; then
@@ -395,37 +401,25 @@ case "$SUBCMD" in
   list-threads)
     KEYWORD="\${1:-}"
     LIMIT="\${2:-20}"
-    python3 - "$KEYWORD" "$LIMIT" <<'PY'
-import json, pathlib, sys
-
-kw = sys.argv[1].lower()
-limit = int(sys.argv[2])
-idx = pathlib.Path.home() / ".codex/session_index.jsonl"
-if not idx.exists():
-    print("No session_index.jsonl found.")
-    sys.exit(0)
-
-latest = {}
-for line in idx.read_text().splitlines():
-    if not line.strip():
-        continue
-    r = json.loads(line)
-    tid = r.get("id") or r.get("thread_id")
-    if not tid:
-        continue
-    upd = r.get("updated_at", "")
-    name = r.get("thread_name", "")
-    prev = latest.get(tid)
-    if prev is None or upd >= prev[0]:
-        latest[tid] = (upd, tid, name)
-
-rows = sorted(latest.values(), key=lambda x: x[0], reverse=True)
-if kw:
-    rows = [r for r in rows if kw in r[2].lower() or kw in r[1].lower()]
-
-for upd, tid, name in rows[:limit]:
-    print(f"{upd[:16]} | {tid} | {name}")
-PY
+    "$NODE_BIN" - "$KEYWORD" "$LIMIT" <<'JS'
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const keyword = process.argv[2].toLowerCase(), limit = Number(process.argv[3]);
+if (!Number.isInteger(limit) || limit < 1) { console.error('LIMIT must be a positive integer'); process.exit(2); }
+const index = path.join(os.homedir(), '.codex/session_index.jsonl');
+if (!fs.existsSync(index)) { console.log('No session_index.jsonl found.'); process.exit(0); }
+const latest = new Map();
+for (const line of fs.readFileSync(index, 'utf8').split('\\n').filter(Boolean)) {
+  let row; try { row = JSON.parse(line); } catch { continue; }
+  const id = row.id || row.thread_id;
+  if (!id) continue;
+  const current = { id, name: row.thread_name || '', updated: row.updated_at || '' };
+  if (!latest.has(id) || current.updated >= latest.get(id).updated) latest.set(id, current);
+}
+const rows = [...latest.values()].sort((a,b) => b.updated.localeCompare(a.updated) || b.id.localeCompare(a.id));
+for (const row of rows.filter(r => !keyword || (r.id + ' ' + r.name).toLowerCase().includes(keyword)).slice(0, limit)) {
+  console.log(row.updated.slice(0,16) + ' | ' + row.id + ' | ' + row.name);
+}
+JS
     ;;
 
   exec)
@@ -998,20 +992,13 @@ EOF
 \nWindows（PowerShell）。提示词含中文时像这样作为参数传入，不要用管道：Windows PowerShell 5.1 往原生命令的管道默认按 ASCII 编码，中文会变成 \`?\`。\n\n\`\`\`powershell\n$prompt = @'\n请先阅读 ${memoryDir}/MEMORY.md，然后只读分析 ...\n'@\npowershell -NoProfile -ExecutionPolicy Bypass -File "$env:USERPROFILE\\${home.scriptWin}\\delegate-to-zcode\\scripts\\zcode-dispatch.ps1" exec \`\n  --task debug \`\n  --cwd C:\\path\\to\\repo \`\n  --out "$env:TEMP\\zcode-last-msg.md" \`\n  $prompt\n\`\`\``;
 }
 
-function zcodeDispatchSh() {
+function zcodeDispatchSh(boardNode) {
   return `#!/usr/bin/env bash
 set -euo pipefail
 
 # Node 与 ZCode 的位置随机器不同：AGENT_BOARD_NODE → ~/.local/bin/node → PATH 上的 node；
 # ZCode.app：AGENT_BOARD_ZCODE_APP → /Applications/ZCode.app → ~/Applications/ZCode.app
-NODE_BIN="\${AGENT_BOARD_NODE:-}"
-if [[ -z "$NODE_BIN" || ! -x "$NODE_BIN" ]]; then
-  if [[ -x "$HOME/.local/bin/node" ]]; then
-    NODE_BIN="$HOME/.local/bin/node"
-  else
-    NODE_BIN="$(command -v node || true)"
-  fi
-fi
+${dispatchNodeSh(boardNode)}
 ZCODE_APP="\${AGENT_BOARD_ZCODE_APP:-}"
 if [[ -z "$ZCODE_APP" || ! -f "$ZCODE_APP/Contents/Resources/glm/zcode.cjs" ]]; then
   ZCODE_APP=""
@@ -1049,14 +1036,10 @@ if [[ ! -f "$PLAN_FILE" && -f "$SCRIPT_DIR/../../../dispatch-plan.json" ]]; then
   PLAN_FILE="$SCRIPT_DIR/../../../dispatch-plan.json"
 fi
 plan_primary() {
-  python3 - "$PLAN_FILE" 2>/dev/null <<'PY' || printf 'unknown'
-import json, sys
-try:
-    data = json.load(open(sys.argv[1])) or {}
-    print(str(data.get("primaryAgent") or "unknown"))
-except Exception:
-    print("unknown")
-PY
+  "$NODE_BIN" - "$PLAN_FILE" 2>/dev/null <<'JS' || printf 'unknown'
+try { console.log(JSON.parse(require('node:fs').readFileSync(process.argv[2], 'utf8')).primaryAgent || 'unknown'); }
+catch { console.log('unknown'); }
+JS
 }
 
 # 防循环派发：当前会话本身就是被派发来的执行者时，不许再派发；list-sessions 是只读查询，不受限制
@@ -1120,34 +1103,21 @@ case "$SUBCMD" in
   list-sessions)
     KEYWORD="\${1:-}"
     LIMIT="\${2:-20}"
-    python3 - "$KEYWORD" "$LIMIT" <<'PY'
-import os, sqlite3, sys
-
-kw = sys.argv[1].lower()
-limit = int(sys.argv[2])
-db = os.path.expanduser("~/.zcode/v2/tasks-index.sqlite")
-if not os.path.exists(db):
-    print("No tasks-index.sqlite found.")
-    sys.exit(0)
-
-conn = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
-cur = conn.cursor()
-rows = cur.execute(
-    "SELECT task_id, task_status, title, workspace_path, updated_at FROM tasks ORDER BY updated_at DESC LIMIT ?",
-    (limit * 3,)
-).fetchall()
-conn.close()
-
-shown = 0
-for tid, status, title, ws, upd in rows:
-    text = f"{tid} {title or ''} {ws or ''}".lower()
-    if kw and kw not in text:
-        continue
-    print(f"{str(upd)[:19]} | {status or '-'} | {tid} | {title or '(untitled)'} | {ws or '-'}")
-    shown += 1
-    if shown >= limit:
-        break
-PY
+    "$NODE_BIN" --no-warnings - "$KEYWORD" "$LIMIT" <<'JS'
+const fs = require('node:fs'), path = require('node:path'), os = require('node:os');
+const keyword = process.argv[2].toLowerCase(), limit = Number(process.argv[3]);
+if (!Number.isInteger(limit) || limit < 1) { console.error('LIMIT must be a positive integer'); process.exit(2); }
+const filename = path.join(os.homedir(), '.zcode/v2/tasks-index.sqlite');
+if (!fs.existsSync(filename)) { console.log('No tasks-index.sqlite found.'); process.exit(0); }
+const { DatabaseSync } = require('node:sqlite');
+const db = new DatabaseSync(filename, { readOnly: true });
+try {
+  const rows = db.prepare('SELECT task_id, task_status, title, workspace_path, updated_at FROM tasks ORDER BY updated_at DESC LIMIT ?').all(limit * 3);
+  for (const row of rows.filter(r => !keyword || [r.task_id, r.title || '', r.workspace_path || ''].join(' ').toLowerCase().includes(keyword)).slice(0, limit)) {
+    console.log(String(row.updated_at || '').slice(0,19) + ' | ' + (row.task_status || '-') + ' | ' + row.task_id + ' | ' + (row.title || '(untitled)') + ' | ' + (row.workspace_path || '-'));
+  }
+} finally { db.close(); }
+JS
     ;;
 
   exec|resume)
@@ -1622,9 +1592,9 @@ const appliesTo = (platform) => (fileSpec) => fileSpec.platform == null || fileS
 
 function buildPackages(memoryDir, platform = process.platform, boardNode = process.execPath) {
   const keep = appliesTo(platform);
-  const codexScript = codexDispatchSh(memoryDir);
+  const codexScript = codexDispatchSh(memoryDir, boardNode);
   const codexWinScript = codexDispatchPs1(memoryDir);
-  const zcodeScript = zcodeDispatchSh();
+  const zcodeScript = zcodeDispatchSh(boardNode);
   const zcodeWinScript = zcodeDispatchPs1(boardNode);
   return [
     {
@@ -1689,7 +1659,7 @@ function buildPackages(memoryDir, platform = process.platform, boardNode = proce
  * primaryAgent / dispatchPlan：当前的主 Agent 与「模型与分工」的分工配置快照，安装或保存后镜像到各安装位置的 dispatch-plan.json。
  * effectivePlan：向导算出的当前主 Agent 下四步实际分工（{ orchestrate, implement, debug, review } 每步 { agent, model, effort, customized }），
  * 没选主 Agent 时为 null；镜像时写进同一个文件的 effective，主 Agent 据此决定自己做还是派发。
- * boardNode：看板自己所用的 Node（process.execPath），写进 Windows 版 ZCode 派发脚本作为运行时的来源之一；自测时注入。
+ * boardNode：看板自己所用的 Node（process.execPath），写进派发脚本，避免新电脑依赖 Python 或 PATH；自测时注入。
  */
 export function createSkillsInstaller({ home, dispatchModels = () => ({}), primaryAgent = () => null, dispatchPlan = () => ({}), effectivePlan = () => null, platform = process.platform, boardNode = () => process.execPath }) {
   const roots = Object.freeze({
