@@ -8,7 +8,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
-  UserError, START_MARK, END_MARK,
+  UserError, START_MARK, END_MARK, parseHandoff,
   renderConventionBlock, renderMemoryIndex, locateBlocks, inspectInstruction, applyBlock, commitInstruction, createMemoryConfig,
 } from '../memory-config.mjs';
 
@@ -67,6 +67,44 @@ test('托管块里写着「按分工路由派活」——Codex / ZCode / Claude 
   const blockOf = (file) => fs.readFileSync(file, 'utf8').split('\n').find((line) => line.includes('**按分工路由派活**'));
   assert.equal(typeof blockOf(path.join(home, '.zcode', 'AGENTS.md')), 'string');
   assert.equal(blockOf(path.join(home, '.zcode', 'AGENTS.md')), blockOf(path.join(home, '.codex', 'AGENTS.md')));
+});
+
+test('托管块要求交接条目带日期时间，示例那一行按 HANDOFF_RE 解析得出时间——教各端怎么写与看板怎么解析放在一处', () => {
+  const block = renderConventionBlock(DIR);
+  assert.match(block, /- 2026-12-09 17:40:05 \[ZCode\]：关键结论…/);
+  assert.match(block, /date "\+%Y-%m-%d %H:%M:%S"/);
+  const example = parseHandoff('- 2026-12-09 17:40:05 [ZCode]：关键结论…');
+  assert.deepEqual([example.date, example.time, example.tool], ['2026-12-09', '17:40:05', 'ZCode']);
+  assert.match(renderMemoryIndex(DIR), /`YYYY-MM-DD HH:mm:ss` `\[工具\]`：结论/);
+});
+
+test('parseHandoff：只写日期的条日照旧解析、时间为 null；日期后写了时间的给出时分秒', () => {
+  const dated = [
+    '- `2026-12-09` `[Codex]`：测试共享账号归并',
+    '- 2026-12-09 [ZCode]: 半角冒号与无反引号',
+    '* 2026-12-08 [Antigravity]：星号列表符',
+    '- 2026-12-09 [Codex]：17:40:05 之后的结论',
+  ];
+  for (const line of dated) assert.equal(parseHandoff(line)?.time, null, line);
+  assert.deepEqual(parseHandoff(dated[0]), { date: '2026-12-09', time: null, tool: 'Codex', text: '测试共享账号归并' });
+  assert.equal(parseHandoff(dated[3]).text, '17:40:05 之后的结论', '时间不在日期后面就只是正文');
+
+  const timed = [
+    '- `2026-12-09 17:40:05` `[ZCode]`：关键结论',
+    '- 2026-12-09 17:40:05 [ZCode]：关键结论',
+    '- `2026-12-09` `17:40:05` `[ZCode]`：关键结论',
+    '- 2026-12-09T17:40:05 [ZCode]：关键结论',
+    '- 2026-12-09 17:40 [ZCode]：关键结论',
+  ];
+  assert.deepEqual(timed.map((line) => parseHandoff(line)?.time), ['17:40:05', '17:40:05', '17:40:05', '17:40:05', '17:40'], '只写到分钟的照原样给分钟');
+  for (const line of timed) {
+    const parsed = parseHandoff(line);
+    assert.deepEqual([parsed.date, parsed.tool, parsed.text], ['2026-12-09', 'ZCode', '关键结论'], line);
+  }
+
+  assert.equal(parseHandoff('正文里提到 2026-12-09 [Codex]：不算记录'), null);
+  assert.equal(parseHandoff('- 2026-12-09 [Codex]'), null);
+  assert.equal(parseHandoff('- 2026-12-09 17:40:05 没有工具标签：结论'), null);
 });
 
 test('setEffectivePlanProvider：镜像分工路由时带上四步实际分工（effective）；向导算不出来时沿用上一次的，换主 Agent 后作废', () => {

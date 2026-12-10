@@ -34,7 +34,7 @@ import { randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
-import { createMemoryConfig, UserError } from './memory-config.mjs';
+import { createMemoryConfig, UserError, parseHandoff } from './memory-config.mjs';
 import { createUsageCollector } from './usage.mjs';
 import { createProcessInspector } from './processes.mjs';
 import { createSetupWizard } from './setup-wizard.mjs';
@@ -49,7 +49,7 @@ import {
 // ---------------------------------------------------------------------------
 // 配置
 // ---------------------------------------------------------------------------
-const VERSION = '1.6.7';
+const VERSION = '1.6.8';
 const HOST = '127.0.0.1';
 const PORT = resolvePort();
 const TICK_MS = intEnv('AGENT_BOARD_TICK_MS', 1000, 250, 60_000);
@@ -288,7 +288,6 @@ function lastParagraph(text, max) {
 // ---------------------------------------------------------------------------
 // 共享记忆（~/.ai-memory）
 // ---------------------------------------------------------------------------
-const HANDOFF_RE = /^\s*[-*]\s+`?(\d{4}-\d{2}-\d{2})`?\s+`?\[([^\]\n]{1,24})\]`?\s*[：:]\s*(.+)$/;
 // 共享记忆目录可在「记忆配置」里改，采集时按当前配置取路径；切换后清掉解析缓存。
 // 创建时会读取 config.json，必须排在只读守卫之后。
 const memoryConfig = createMemoryConfig({
@@ -348,12 +347,12 @@ function parseProjectMemory(text) {
       continue;
     }
 
-    const handoff = HANDOFF_RE.exec(line);
+    const handoff = parseHandoff(line);
     if (handoff) {
-      const key = handoff.slice(1).join('|');
+      const key = [handoff.date, handoff.time ?? '', handoff.tool, handoff.text].join('|');
       if (!seen.has(key)) {
         seen.add(key);
-        project.handoffs.push({ date: handoff[1], tool: normalizeTool(handoff[2]), text: clip(mdToText(handoff[3]), 600) });
+        project.handoffs.push({ date: handoff.date, time: handoff.time, tool: normalizeTool(handoff.tool), text: clip(mdToText(handoff.text), 600) });
       }
       continue;
     }
@@ -393,12 +392,12 @@ function parseIndexHandoffs(text) {
   const handoffs = [];
   const seen = new Set();
   for (const line of String(text).replace(/\r\n?/g, '\n').split('\n')) {
-    const match = HANDOFF_RE.exec(line.trim());
+    const match = parseHandoff(line.trim());
     if (!match) continue;
-    const key = match.slice(1).join('|');
+    const key = [match.date, match.time ?? '', match.tool, match.text].join('|');
     if (seen.has(key)) continue;
     seen.add(key);
-    handoffs.push({ date: match[1], tool: normalizeTool(match[2]), text: clip(mdToText(match[3]), 600) });
+    handoffs.push({ date: match.date, time: match.time, tool: normalizeTool(match.tool), text: clip(mdToText(match.text), 600) });
   }
   return handoffs;
 }
@@ -458,7 +457,8 @@ function collectMemory() {
     ...projects.flatMap((project) => project.handoffs.map((entry, order) => ({ ...entry, project: project.name, projectId: project.id, order }))),
     ...(memoryState.indexHandoffs ?? []).map((entry, order) => ({ ...entry, project: INDEX_HANDOFF_PROJECT, projectId: '__index__', order })),
   ]
-    .sort((a, b) => b.date.localeCompare(a.date) || b.order - a.order)
+    // 同一天里带时间的在前、按时间倒序；没写时间的（这条约定之前的条目）排在当天最后，仍按档案里的先后
+    .sort((a, b) => b.date.localeCompare(a.date) || (b.time ?? '').localeCompare(a.time ?? '') || b.order - a.order)
     .slice(0, LIMITS.handoffs);
 
   return { available: true, root: dir, indexFile, indexMtimeMs: indexStat?.mtimeMs ?? null, projects, recentHandoffs };

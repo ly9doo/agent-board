@@ -5,7 +5,7 @@ import { locateCodexCli, locateNode, locateZcodeCli } from './locate.mjs';
 export class SkillsError extends Error {}
 
 const MAX_READ_BYTES = 128 * 1024;
-const PLUGIN_VERSION = '1.6.7';
+const PLUGIN_VERSION = '1.6.8';
 
 /**
  * ZCode 派发助手的源码：随看板一起打包的 zcode-protocol-dispatch.mjs，安装时原样复制进 delegate-to-zcode 技能包的 scripts/ 下。
@@ -173,12 +173,13 @@ trigger: always_on
 本机使用 \`${memoryDir}\` 作为 **Antigravity**、**Codex** 与 **ZCode** 共同读写的共享记忆真相源：
 
 1. **开始项目工作前先读取**：
-   - 先读取 \`${memoryDir}/MEMORY.md\` 以及对应的 \`${memoryDir}/projects/<project>.md\`。
+   - 先读取 \`${memoryDir}/MEMORY.md\` 以及对应的 \`${memoryDir}/projects/<project>.md\`；动手改具体模块或涉及历史决策前，先按关键词在 \`${memoryDir}/projects/_archive/<project>-handoff.md\`（及 \`-history.md\`，若有）中检索（只搜不整读），并查阅档案「归档索引」列出的设计文档 / OpenSpec，避免偏离原设计。
 2. **Codex 原生记忆只读兜底**：
    - 如需补充近期 Codex 会话背景，可**只读**查阅 \`~/.codex/memories_v2/memory_summary.md\`（及 \`rollout_summaries/\`）。
    - **严禁写入、修改或删除** \`~/.codex/memories_v2/\` 内的任何文件。
 3. **里程碑完成或切换软件前同步写入**：
-   - 使用 \`sync-memory\` 技能将最新进展、分支/commit、已验证结论与待办更新到 \`${memoryDir}\` 对应档案中（在交接日志中标注 \`[Antigravity]\` / \`[Codex]\` / \`[ZCode]\` 与日期）。
+   - 使用 \`sync-memory\` 技能将最新进展、分支/commit、已验证结论与待办更新到 \`${memoryDir}\` 对应档案中（在交接日志中标注 \`[Antigravity]\` / \`[Codex]\` / \`[ZCode]\` 与日期时间：一行一条，形如 \`- 2026-12-09 17:40:05 [Antigravity]：关键结论…\`，时间用 \`date "+%Y-%m-%d %H:%M:%S"\` 取本机时钟、不要估算）；凡涉及生效设计定案、架构/契约约束、分支变化或新文档 / OpenSpec 路径，必须同步写进「架构基线」或「归档索引」，禁止只留交接日志。
+   - **归档与防丢失红线**：瘦身仅允许将更早交接日志原样追加到 \`projects/_archive/<project>-handoff.md\`（最新一天不归档），或将已被取代的旧阶段状态原样迁入 \`projects/_archive/<project>-history.md\`；严禁为凑体积删减或压缩生效设计基线、未完成待办或文档路径。
    - **严禁**将任何密码、Token 或完整 API Key 写入 \`${memoryDir}\`。
 4. **跨工具派活**：
    - 各任务派给哪端、用什么模型，按插件根目录 \`dispatch-plan.json\` 里的分工路由执行（由 Agent Board「记忆配置 → 3. 模型与分工」维护）：\`effective\` 是四步的实际执行者（含默认推荐），路由给其它 Agent 的任务用派发技能派出去，路由给自己的自己做，用户当面指定了谁来做的听用户的；
@@ -206,9 +207,11 @@ description: 将当前会话的项目进展、关键决策、最新分支/commit
    - 若当前项目尚无对应档案，在 \`${memoryDir}/projects/\` 下新建一个语义清晰的 Markdown 文件，并同步更新 \`MEMORY.md\` 中的项目索引表。
 2. **核实事实（避免写入过时或猜测信息）**：
    - 严格区分 **已观察/已验证** 与 **未验证/待办**，切勿把已 push commit 写成已线上部署。
-3. **精炼更新项目档案**：
+3. **精炼更新项目档案（保护生效设计不丢失）**：
    - 更新顶部的「最后同步时间」与来源工具标记（\`[Antigravity]\`、\`[Codex]\` 或 \`[ZCode]\`）。
-   - 合并更新「当前状态」「关键决策」「未验证与待办事项」，并在底部「交接日志」追加 1 条带日期、工具标签和核心结论的简明记录。
+   - 合并更新「最新代码与分支状态」「未验证与待办事项」；**凡涉及生效设计定案、架构/契约约束、关键分支变化或新增设计文档 / OpenSpec 路径，必须同步写进第 1 节「架构基线」或「归档索引」，禁止只留在交接日志里**。
+   - 在底部「交接日志」追加 1 条带日期时间、工具标签和核心结论的简明记录：一行一条，形如 \`- 2026-12-09 17:40:05 [Antigravity]：关键结论…\`；日期时间在写之前用 \`date "+%Y-%m-%d %H:%M:%S"\` 取本机时钟（Windows PowerShell 用 \`Get-Date -Format "yyyy-MM-dd HH:mm:ss"\`），不要估算；单条建议不超过 500 字。
+   - **归档与防误删红线**：活跃「交接日志」超出建议体量（约 10 KB）时，仅将更早的记录**原样追加**到 \`projects/_archive/<project>-handoff.md\`（最新一天不归档），并在交接日志开头留一行指向它；已被新决策取代的旧阶段状态可原样迁入 \`projects/_archive/<project>-history.md\`。**严禁为凑体积删减、改写或强行浓缩第 1 节生效设计基线、未完成待办或设计文档 / OpenSpec 路径**。
 4. **安全脱敏检查（强制）**：
    - 写入前确保**绝不包含**密码、Token、OAuth 凭证或完整 API Key。
    - **绝不修改** \`~/.codex/memories_v2/\` 内的任何文件。

@@ -801,6 +801,7 @@ html[data-hidden-panels~="memory"] .jump__link[href="#memory"] { display: none; 
 .feed__item:first-child { padding-top: 0; border-top: 0; }
 .feed__item:last-child { padding-bottom: 0; }
 .feed__meta { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-bottom: 4px; color: var(--fg-muted); font: 500 var(--fs-12)/1.4 var(--font-mono); font-variant-numeric: tabular-nums; }
+.feed__date { white-space: nowrap; }
 .feed__project { font-family: var(--font-sans); }
 .slist li { position: relative; padding-left: 14px; font-size: var(--fs-13); line-height: 1.55; }
 .slist li::before { content: ""; position: absolute; left: 2px; top: 9px; width: 5px; height: 5px; border-radius: 50%; background: var(--fg-muted); }

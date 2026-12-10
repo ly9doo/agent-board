@@ -1067,8 +1067,10 @@
         tag.textContent = entry.tool || '未知工具';
         setData(tag, 'tool', String(entry.tool ?? '').toLowerCase());
         const date = el('time', 'feed__date');
-        date.dateTime = entry.date ?? '';
-        date.textContent = entry.date ?? '';
+        // 条目里写了时分秒的（新约定）连日期一起显示；此前各端只写日期，照旧只显示日期
+        const stamp = entry.date ? (entry.time ? `${entry.date} ${entry.time}` : entry.date) : '';
+        date.dateTime = entry.time && entry.date ? `${entry.date}T${entry.time}` : stamp;
+        date.textContent = stamp;
         meta.append(tag, date);
         if (entry.project) {
           const project = el('span', 'feed__project');

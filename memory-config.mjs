@@ -237,14 +237,29 @@ export function renderConventionBlock(memoryDir) {
     '',
     `> 本区块由 Agent Board「记忆配置」维护，只更新两个标记之间的内容。共享记忆真相源：\`${memoryDir}\`。`,
     '',
-    `- **开始任务前**：只读读取 \`${memoryDir}/MEMORY.md\`，按其中的「项目记忆索引」找到当前工作目录对应的项目档案（\`${memoryDir}/projects/<project>.md\`）并读取。`,
+    `- **开始任务前**：只读读取 \`${memoryDir}/MEMORY.md\`，按其中的「项目记忆索引」找到当前工作目录对应的项目档案（\`${memoryDir}/projects/<project>.md\`）并读取；动手改具体模块或涉及历史决策前，先按关键词检索 \`${memoryDir}/projects/_archive/<project>-handoff.md\`（及 \`-history.md\`，若有）并查阅「归档索引」中的设计文档 / OpenSpec，避免偏离原设计。`,
     // 分工路由只对 Antigravity 有 always_on 的插件规则；Codex / ZCode / Claude 当主 Agent 时只有这一条常驻指令能告诉它们「按路由派活」
     '- **按分工路由派活**：本机装有 Agent Board 的派发技能时（`~/.agents/skills` 里有 `delegate-to-codex` / `delegate-to-zcode`），开始任务前再读分工路由 `~/.agents/skills/delegate-to-codex/scripts/dispatch-plan.json` 或 `~/.agents/skills/delegate-to-zcode/scripts/dispatch-plan.json`（两份内容相同；Antigravity 读插件根目录的 `dispatch-plan.json`）里的 `effective`。`primaryAgent` 是你、且环境变量里没有 `AGENT_BOARD_DISPATCHED` 时，你就是主 Agent：路由给别的 Agent 的任务（开发实现、排查问题、代码评审）用对应派发技能派出去，只派一层；路由给自己的自己做；用户当面指定了谁来做的听用户的。',
-    '- **完成里程碑或结束任务时**：把最新进展、commit 与待办追加到对应项目档案底部的「交接日志」，标注来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和日期；项目尚未建档时按档案结构新建并在 `MEMORY.md` 登记。',
+    // 日期时间写在条目本身：看板只解析档案，不读各端的会话内容，写法与下面的 HANDOFF_RE 对应
+    '- **完成里程碑或结束任务时**：把最新进展、commit 与待办追加到对应项目档案底部的「交接日志」，一行一条，写成 `- 2026-12-09 17:40:05 [ZCode]：关键结论…` 这样的形式（日期时间取本机时钟：写之前运行 `date "+%Y-%m-%d %H:%M:%S"`，Windows PowerShell 用 `Get-Date -Format "yyyy-MM-dd HH:mm:ss"`，不要估算；方括号里是来源工具 `Antigravity` / `Codex` / `ZCode` / `Claude`）；凡涉及生效设计定案、架构/契约约束、关键分支变化或新文档 / OpenSpec 路径，同步写进「架构基线」或「归档索引」，禁止只留交接日志；项目尚未建档时按档案结构新建并在 `MEMORY.md` 登记。',
+    '- **归档与防丢失红线**：瘦身只允许将更早交接日志原样追加到 `projects/_archive/<project>-handoff.md`（最新一天不归档），或将已被取代的旧阶段状态原样迁入 `projects/_archive/<project>-history.md`；严禁为凑体积删减或压缩生效设计基线、未完成待办或设计文档 / OpenSpec 路径。',
     '- **事实与推断分离**：写明哪些已验证、哪些未验证或待办；已 push 的 commit 不等于线上已部署。',
     `- **安全红线**：严禁把任何密码、Token、API Key 或私有凭证写入 \`${memoryDir}\`；引用记忆时只取与当前任务相关的内容。`,
     END_MARK,
   ].join('\n');
+}
+
+/**
+ * 交接日志里一条记录的写法，与托管块教各端写的一致：`- 日期 [时间] [工具]：正文`。
+ * 时间是后加的约定：此前各端只写日期，所以可有可无——写了就交给「最近交接」显示与排序，没写照旧只有日期。
+ */
+export const HANDOFF_RE = /^\s*[-*]\s+`?(\d{4}-\d{2}-\d{2})(?:`?[T\s]+`?(\d{2}:\d{2})(?::(\d{2}))?)?`?\s+`?\[([^\]\n]{1,24})\]`?\s*[：:]\s*(.+)$/;
+
+/** 解析一行交接日志：不是记录返回 null；是则给出日期、时间（没写为 null）、原始工具名与正文，都不做加工。 */
+export function parseHandoff(line) {
+  const match = HANDOFF_RE.exec(line);
+  if (!match) return null;
+  return { date: match[1], time: match[2] ? (match[3] ? `${match[2]}:${match[3]}` : match[2]) : null, tool: match[4], text: match[5] };
 }
 
 /** 新建记忆目录时写入的 MEMORY.md；已有项目档案会直接登记进索引。 */
@@ -276,12 +291,12 @@ export function renderMemoryIndex(memoryDir, projectFiles = []) {
     '',
     '- **开始任务前**：先读取本文件与当前项目对应的 `projects/<name>.md`。',
     '- **阶段完成 / 准备切换软件前**：更新对应项目档案的当前状态、已验证 / 未验证事项与下一步待办。',
-    '- 在项目档案底部的「交接日志」追加一条带日期、来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和关键结论的简明记录。',
+    '- 在项目档案底部的「交接日志」追加一条带日期时间（`YYYY-MM-DD HH:mm:ss`，取本机时钟）、来源工具（`[Antigravity]` / `[Codex]` / `[ZCode]` / `[Claude]`）和关键结论的简明记录。',
     '- 定期合并过时状态，保持每个项目档案精炼可读。',
     '',
     '## 4. 交接日志',
     '',
-    '<!-- 全局记录写在这里：- `YYYY-MM-DD` `[工具]`：结论 -->',
+    '<!-- 全局记录写在这里：- `YYYY-MM-DD HH:mm:ss` `[工具]`：结论 -->',
     '',
   ].join('\n');
 }

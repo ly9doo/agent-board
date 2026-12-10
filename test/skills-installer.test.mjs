@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import { createSkillsInstaller, dispatchPreferenceJson, dispatchPlanJson } from '../skills-installer.mjs';
-import { createMemoryConfig } from '../memory-config.mjs';
+import { createMemoryConfig, parseHandoff } from '../memory-config.mjs';
 
 const PREF_REL = Object.freeze({
   codex: 'skills/delegate-to-codex/scripts/dispatch-models.json',
@@ -23,6 +23,25 @@ const hasCommand = (name) => spawnSync(name, ['--version'], { stdio: 'ignore' })
 function makeTempHome() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'agent-board-skills-'));
 }
+
+test('skills-installer: 共享记忆规则与 sync-memory 技能说明都要求交接条目带日期时间，写法是看板 HANDOFF_RE 解析得了的', () => {
+  const home = makeTempHome();
+  try {
+    const memoryDir = path.join(home, '.ai-memory');
+    const installer = createSkillsInstaller({ home });
+    installer.install({ items: ['shared-memory-rule', 'sync-memory'], overwrite: false, memoryDir });
+    const rule = fs.readFileSync(path.join(installer.pluginDir(), 'rules/shared-memory.md'), 'utf8');
+    const skill = fs.readFileSync(path.join(installer.pluginDir(), 'skills/sync-memory/SKILL.md'), 'utf8');
+    for (const md of [rule, skill]) {
+      assert.match(md, /- 2026-12-09 17:40:05 \[Antigravity\]：关键结论…/, '给出一条记录的写法示例');
+      const example = parseHandoff('- 2026-12-09 17:40:05 [Antigravity]：关键结论…');
+      assert.deepEqual([example.date, example.time, example.tool], ['2026-12-09', '17:40:05', 'Antigravity'], '示例按看板的解析规则读得出日期、时间与工具');
+      assert.match(md, /date "\+%Y-%m-%d %H:%M:%S"/, '时间用 date 取本机时钟');
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
 
 test('skills-installer: 沙箱目录下检测、全新安装、幂等跳过与覆盖备份', () => {
   const home = makeTempHome();

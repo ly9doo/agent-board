@@ -1071,7 +1071,7 @@
     const summary = el('summary');
     summary.append(icon('chev'), text('span', '', '什么是托管块？「写入约定 / 追加托管块 / 更新托管块 / 更新规则文件」分别是什么意思？'));
     const body = el('div', 'cfg__explain-body');
-    body.append(text('p', '', '托管块是全局指令文件里由看板维护的一小段文字，用 <!-- ai-memory:start --> 和 <!-- ai-memory:end --> 两行标记包住。各端的托管块内容完全一样：开始任务前先读共享记忆目录里的 MEMORY.md，按「项目记忆索引」找到当前项目的档案并读取；完成里程碑或结束任务时，把进展写回对应档案的「交接日志」。这样无论在哪个 Agent 里做了任务，都按同一套规则读写同一个记忆目录。'));
+    body.append(text('p', '', '托管块是全局指令文件里由看板维护的一小段文字，用 <!-- ai-memory:start --> 和 <!-- ai-memory:end --> 两行标记包住。各端的托管块内容完全一样：开始任务前先读共享记忆目录里的 MEMORY.md，按「项目记忆索引」找到当前项目的档案并读取；完成里程碑或结束任务时，把带日期时间的进展写回对应档案的「交接日志」。这样无论在哪个 Agent 里做了任务，都按同一套规则读写同一个记忆目录。'));
     const terms = el('dl', 'cfg__terms');
     for (const [term, description] of [
       ['写入约定', '文件还不存在：新建文件并写入托管块。'],
