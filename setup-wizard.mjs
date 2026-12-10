@@ -469,6 +469,22 @@ export function createSetupWizard({
           row.effortFrom = model.effortFrom;
         }
       }
+      // 同一个模型在清单里的写法和实际调用时的写法可能只差大小写（ZCode 应用包清单里官方提供方下是 GLM-5.4，
+      // 自己加的提供方里是 glm-5.4）。派发脚本按模型名精确匹配，所以能从命令行派发的那几端，取值用实际调通的那个写法；
+      // 几种写法都调过时取调得多的。只在任务索引里见过、没有调用记录的，保留清单里的写法。
+      // Antigravity 没有命令行、模型只在它自己的界面里切，不在此列（保留清单里的写法）。
+      const called = new Map();
+      for (const model of history) {
+        if (model.agent === 'antigravity' || !(model.calls > 0)) continue;
+        const top = called.get(model.id.toLowerCase());
+        if (!top || model.calls > top.calls) called.set(model.id.toLowerCase(), { id: model.id, calls: model.calls });
+      }
+      for (const [name, top] of called) {
+        const row = rows.get(name);
+        if (!row || row.id === top.id) continue;
+        if (row.name === row.id) row.name = top.id;
+        row.id = top.id;
+      }
       const models = [...rows.values()].sort((a, b) => Number(b.used) - Number(a.used) || (b.lastAtMs ?? 0) - (a.lastAtMs ?? 0) || a.order - b.order || a.id.localeCompare(b.id));
       return {
         key, label: AGENT_LABEL[key], source: entry.source, error: entry.error, effect: DISPATCH_EFFECT[key],
@@ -505,8 +521,16 @@ export function createSetupWizard({
       .sort((a, b) => usedOf(b) - usedOf(a) || (b.lastAtMs ?? 0) - (a.lastAtMs ?? 0))[0] ?? null;
     const rowsOf = (agentKey) => catalog.find((group) => group.key === agentKey)?.models ?? [];
     const taskRecOf = (agentKey, task) => catalog.find((group) => group.key === agentKey)?.recommendedByTask?.[task] ?? null;
+    /** 这一份模型清单里名字对应的那一行：先按原样找，找不到再看是不是只差大小写（清单里的写法与实际调用的写法可能不同，如 GLM-5.4 与 glm-5.4）。 */
+    const modelRowOf = (agentKey, id) => rowsOf(agentKey).find((row) => row.id === id)
+      ?? rowsOf(agentKey).find((row) => row.id.toLowerCase() === String(id).toLowerCase()) ?? null;
     /** 用户为这一端保存的偏好清单（按勾选顺序，第一个是默认模型）；已经不在清单里的模型跳过。 */
-    const preferredOf = (agentKey) => (preference?.[agentKey] ?? []).map((id) => rowsOf(agentKey).find((row) => row.id === id)).filter(Boolean);
+    const preferredOf = (agentKey) => (preference?.[agentKey] ?? []).map((id) => modelRowOf(agentKey, id)).filter(Boolean);
+    /** 分工里保存的模型名：与这一端清单里同一个模型只差大小写时，按清单里的写法执行（那是实际调通、派发脚本匹配得上的写法）。 */
+    const savedModelOf = (agentKey, model) => modelRowOf(agentKey, model)?.id ?? model;
+    const spellingNote = (saved, model) => (saved && saved !== model
+      ? `（分工里保存的写法是 ${saved}，这里按这一端实际调用的写法 ${model} 执行；在面板里重新保存一次，分工配置里就会改成新写法）`
+      : '');
     /** 在偏好清单里按 score 挑最合适的一个；分不出高低时仍是清单里的第一个。 */
     const bestOf = (list, score) => list.reduce((best, row) => (score(row) > score(best) ? row : best), list[0]);
     /** kind：impl 实现（清单里优先快的）、bug 查问题解决 bug（清单里优先推理强的）、review 评审（用默认的）。 */
@@ -606,11 +630,12 @@ export function createSetupWizard({
     // 这一项只对保存时的主 Agent 有效：换了主 Agent 就按默认推荐来，并写明原因
     let orchApplied = { model: orchModel, effort: null, customized: false, why: orchWhy };
     if (orchSaved && primary && orchSaved.agent === primary) {
+      const orchSavedModel = orchSaved.model ? savedModelOf(primary, orchSaved.model) : null;
       orchApplied = {
-        model: orchSaved.model || null,
+        model: orchSavedModel,
         effort: orchSaved.effort || null,
         customized: true,
-        why: `已按你保存的分工配置：理解需求与统筹这一步由 ${primaryLabel} 自己做${orchSaved.model ? `、用 ${orchSaved.model}` : '（不指定模型，沿用该端默认）'}${orchSaved.effort ? `，推理强度 ${orchSaved.effort}` : ''}；默认推荐是 ${orchModel ? `${primaryLabel} 用 ${orchModel}` : `沿用 ${primaryLabel} 的默认`}（${orchWhy}）`,
+        why: `已按你保存的分工配置：理解需求与统筹这一步由 ${primaryLabel} 自己做${orchSavedModel ? `、用 ${orchSavedModel}` : '（不指定模型，沿用该端默认）'}${orchSaved.effort ? `，推理强度 ${orchSaved.effort}` : ''}${spellingNote(orchSaved.model, orchSavedModel)}；默认推荐是 ${orchModel ? `${primaryLabel} 用 ${orchModel}` : `沿用 ${primaryLabel} 的默认`}（${orchWhy}）`,
       };
     } else if (orchSaved) {
       orchApplied = { model: orchModel, effort: null, customized: false, why: `已保存的调配（这一步给 ${AGENT_LABEL[orchSaved.agent] ?? orchSaved.agent}）当前不可用：这一步固定由当前主 Agent ${primaryLabel} 自己做，先按默认推荐执行` };
@@ -636,14 +661,15 @@ export function createSetupWizard({
         // 合法可用：保存的目标就是当前主 Agent（自己执行），或主 Agent 能派发且该端命令行可用
         const usable = saved.agent === primary || (canDispatch && targets.some((target) => target.key === saved.agent));
         if (usable) {
+          const savedModel = saved.model ? savedModelOf(saved.agent, saved.model) : null;
           applied = {
             ...def,
             agentKey: saved.agent,
             agent: savedLabel,
-            model: saved.model || null,
+            model: savedModel,
             effort: saved.effort || null,
             customized: true,
-            why: `已按你保存的分工配置执行：这一步${saved.agent === primary ? `由 ${savedLabel} 自己执行` : `派给 ${savedLabel}`}${saved.model ? `、用 ${saved.model}` : '（不指定模型，沿用该端默认）'}${saved.effort ? `，推理强度 ${saved.effort}` : ''}；默认推荐是 ${def.agent}${def.model ? ` 用 ${def.model}` : ''}（${def.why}）`,
+            why: `已按你保存的分工配置执行：这一步${saved.agent === primary ? `由 ${savedLabel} 自己执行` : `派给 ${savedLabel}`}${savedModel ? `、用 ${savedModel}` : '（不指定模型，沿用该端默认）'}${saved.effort ? `，推理强度 ${saved.effort}` : ''}${spellingNote(saved.model, savedModel)}；默认推荐是 ${def.agent}${def.model ? ` 用 ${def.model}` : ''}（${def.why}）`,
           };
         } else {
           // 两种原因分开写：这一端自己没有派发技能，还是支持派发但没有可派发的对象

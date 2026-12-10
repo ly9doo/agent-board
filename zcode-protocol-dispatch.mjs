@@ -90,15 +90,41 @@ export function parseArgs(argv) {
  * 在 ZCode 报告的可选模型里找出路由要的那个：按 modelId 或 providerId/modelId 精确匹配（先区分大小写）；没有精确匹配时，
  * 只在当前默认模型所在的提供方里做不区分大小写的匹配——不跨提供方猜：同一个名字在另一个提供方下可能是另一套计费。
  * 同一个模型名出现在多个提供方下时，优先当前默认模型的提供方；被禁用的（未登录等）不选。
+ * 例外是看板清单里的另一种写法（ZCode 应用包清单把模型记成 GLM-5.4，自己加的提供方里实际是 glm-5.4）：ZCode 报告的全部可选模型里
+ * 都没有这个确切写法（连被禁用的也没有），而不区分大小写只对得上一个提供方时，按它算；对不上、或不止一个提供方，仍不猜。
  */
 export function pickModel(available, wanted, preferredProviderId = null) {
-  const list = Array.isArray(available) ? available.filter((item) => item?.ref?.providerId && item.ref.modelId && !item.disabledReason) : [];
+  const all = Array.isArray(available) ? available.filter((item) => item?.ref?.providerId && item.ref.modelId) : [];
+  const list = all.filter((item) => !item.disabledReason);
   const target = String(wanted ?? '').trim();
   if (!target) return null;
   const keyOf = (item) => `${item.ref.providerId}/${item.ref.modelId}`;
-  const exact = list.filter((item) => item.ref.modelId === target || keyOf(item) === target);
-  const loose = exact.length ? exact : list.filter((item) => item.ref.providerId === preferredProviderId && item.ref.modelId.toLowerCase() === target.toLowerCase());
-  return loose.find((item) => item.ref.providerId === preferredProviderId) ?? loose[0] ?? null;
+  const exactMatch = (item) => item.ref.modelId === target || keyOf(item) === target;
+  const sameName = (item) => item.ref.modelId.toLowerCase() === target.toLowerCase();
+  const prefer = (rows) => rows.find((item) => item.ref.providerId === preferredProviderId) ?? rows[0] ?? null;
+  const exact = list.filter(exactMatch);
+  if (exact.length) return prefer(exact);
+  const loose = list.filter((item) => item.ref.providerId === preferredProviderId && sameName(item));
+  if (loose.length) return prefer(loose);
+  if (!all.some(exactMatch)) {
+    const across = list.filter(sameName);
+    if (new Set(across.map((item) => item.ref.providerId)).size === 1) return across[0];
+  }
+  return null;
+}
+
+/**
+ * 路由里的模型名找不到时的办法：有只是大小写不同的可选模型，就提示把分工里的模型名写成它（不止一个提供方时写「提供方/模型名」的全名）。
+ * 接在「在 ZCode 里不可用」那句后面，以句号开头；给不出办法时返回空串。
+ */
+export function modelHint(available, wanted) {
+  const target = String(wanted ?? '').trim().toLowerCase();
+  if (!target) return '';
+  const same = (Array.isArray(available) ? available : [])
+    .filter((item) => item?.ref?.providerId && item.ref.modelId && !item.disabledReason && item.ref.modelId.toLowerCase() === target);
+  if (!same.length) return '';
+  const full = [...new Set(same.map((item) => `${item.ref.providerId}/${item.ref.modelId}`))];
+  return `。提示：有只是大小写不同的「${full.join('、')}」，把分工里的模型名写成${full.length > 1 ? '其中之一的全名' : `「${same[0].ref.modelId}」`}即可`;
 }
 
 /** 分工路由里这个任务派给 ZCode 时要用的模型与推理强度：先看 effective（四步实际分工），没有再看旧版的 tasks；不是派给 ZCode 的、或没写模型的，返回 null。 */
@@ -276,7 +302,7 @@ export async function run(options, { spawnImpl = spawn, log = note, stdout = pro
     const chosen = pickModel(available, wanted, settings.current?.providerId ?? null);
     if (!chosen) {
       const names = available.filter((item) => !item.disabledReason).map((item) => `${item.ref.providerId}/${item.ref.modelId}`).join('、');
-      return abortBeforeRun(EXIT.MODEL_UNAVAILABLE, `分工路由要用的模型「${wanted}」在 ZCode 里不可用。ZCode 当前可选：${names || '（没有读到）'}`);
+      return abortBeforeRun(EXIT.MODEL_UNAVAILABLE, `分工路由要用的模型「${wanted}」在 ZCode 里不可用。ZCode 当前可选：${names || '（没有读到）'}${modelHint(available, wanted)}`);
     }
     const levels = Array.isArray(chosen.reasoning?.levels) ? chosen.reasoning.levels.map((item) => String(item?.value ?? item)).filter(Boolean) : [];
     let reasoning = null;

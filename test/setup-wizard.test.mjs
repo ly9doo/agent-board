@@ -357,6 +357,47 @@ test('向导：每个 Agent 可用的模型 = 自带目录里的 ∪ 近期用�
   assert.ok(blindInfo.plan.notes.includes('ZCode：没有读到它自带的模型目录（清单文件读取失败），下面只列出近期用过的模型'), blindInfo.plan.notes.join('|'));
 });
 
+test('向导：清单里的写法与实际调用的只差大小写（ZCode 应用包清单里是 GLM-5.4，自己加的提供方里是 glm-5.4）——取值用实际调通的写法，保存过的旧写法照样生效', () => {
+  const home = tempDir('agent-board-wizard-');
+  const listed = [
+    { id: 'GLM-5.4', name: 'GLM-5.4', effort: null, levels: [], contextWindow: null, order: 1, origins: ['Z.ai Coding Plan', 'BigModel Coding Plan'] },
+    { id: 'GLM-5-Turbo', name: 'GLM-5-Turbo', effort: null, levels: [], contextWindow: null, order: 2, origins: ['BigModel Coding Plan'] },
+  ];
+  const catalog = { ...fakeCatalog, zcode: () => ({ ...fakeCatalog.zcode(), models: listed }) };
+  const call = (id, provider, calls, extra = {}) => ({ agent: 'zcode', id, provider, effort: null, calls, outputTokens: calls * 1_000, durationSamples: calls, avgDurationMs: 10_000, lastAtMs: DAY + 5_000, ...extra });
+  // 任务索引记的也是实际调用的写法（「提供方标签/模型」）
+  const index = [
+    { model: 'new-provider/glm-5.4', provider: 'glm', tasks: 28, lastAt: DAY + 4_000 },
+    { model: 'glm-5-turbo', provider: 'new-provider', tasks: 3, lastAt: DAY - 86_400_000 },
+  ];
+  const registry = [call('glm-5.4', 'new-provider', 146)];
+  const { wizard, paths, apps } = build({ home, registry, index, catalog, primaryAgent: 'antigravity' });
+  installAntigravity(paths);
+  installCodexBundle(apps);
+  installZcodeBundle(apps);
+  const info = wizard.inspect();
+  assert.deepEqual(info.catalog[2].models.map((row) => [row.id, row.name, row.used, row.inCatalog, row.calls, row.tasks]), [
+    ['glm-5.4', 'glm-5.4', true, true, 146, 28],
+    ['GLM-5-Turbo', 'GLM-5-Turbo', true, true, 0, 3],
+  ], '调过的用实际调通的写法（任务数并进来）；只在任务索引里见过、没有调用记录的保留清单里的写法');
+  assert.equal(info.catalog[2].recommendedByTask.implement.model, 'glm-5.4', '推荐里的模型名也是派发脚本匹配得上的写法');
+
+  // 两种写法今天都调过：取调得多的那个写法
+  const firstRowOf = (rows, models) => build({ home, registry: rows, index, catalog }).wizard.inspect().catalog[2].models[0];
+  assert.equal(firstRowOf([call('glm-5.4', 'new-provider', 146), call('GLM-5.4', 'zai-api', 3, { lastAtMs: DAY + 9_000 })]).id, 'glm-5.4');
+  assert.equal(firstRowOf([call('glm-5.4', 'new-provider', 3), call('GLM-5.4', 'zai-api', 200, { lastAtMs: DAY + 9_000 })]).id, 'GLM-5.4', '官方提供方下调得更多：保留清单里的写法');
+
+  // 分工里保存的是旧写法：照常生效，按清单里的写法执行，并在依据里写明
+  const saved = { implement: { agent: 'zcode', model: 'GLM-5.4', effort: '' } };
+  const applied = build({ home, registry, index, catalog, primaryAgent: 'antigravity', dispatchPlan: () => saved }).wizard.inspect({ skills: skillsReady }).plan.dispatch[1];
+  assert.deepEqual([applied.agentKey, applied.model, applied.customized], ['zcode', 'glm-5.4', true]);
+  assert.match(applied.why, /这一步派给 ZCode、用 glm-5\.4（分工里保存的写法是 GLM-5\.4，这里按这一端实际调用的写法 glm-5\.4 执行；在面板里重新保存一次，分工配置里就会改成新写法）；默认推荐是 ZCode 用 glm-5\.4/);
+  assert.equal(applied.recommended.model, 'glm-5.4');
+  // 旧的按 Agent 勾选的派发偏好里是旧写法：也认
+  const legacy = build({ home, registry, index, catalog, primaryAgent: 'antigravity', dispatchModels: () => ({ zcode: ['GLM-5.4'] }) }).wizard.inspect({ skills: skillsReady }).plan.dispatch[1];
+  assert.deepEqual([legacy.agentKey, legacy.model], ['zcode', 'glm-5.4']);
+});
+
 test('向导：保存了派发偏好后，分工建议按偏好给模型；清单里已经没有的模型跳过', () => {
   const home = tempDir('agent-board-wizard-');
   const registry = [
