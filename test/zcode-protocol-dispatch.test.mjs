@@ -10,7 +10,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseArgs, pickModel, modelFromPlan, EXIT } from '../zcode-protocol-dispatch.mjs';
+import { parseArgs, pickModel, modelHint, modelFromPlan, EXIT } from '../zcode-protocol-dispatch.mjs';
 
 const HELPER = fileURLToPath(new URL('../zcode-protocol-dispatch.mjs', import.meta.url));
 const created = [];
@@ -29,6 +29,11 @@ const available = [
 ];
 let seq = 0;
 let model = { providerId: 'new-provider', modelId: 'glm-5.3', options: { reasoningLevel: 'max' } };
+// 测试用环境变量控制假服务端的可选模型：换默认模型所在的提供方、让某个模型彻底不出现、让某个模型被禁用
+if (process.env.FAKE_CURRENT_PROVIDER) model.providerId = process.env.FAKE_CURRENT_PROVIDER;
+const keyOfModel = (a) => a.ref.providerId + '/' + a.ref.modelId;
+for (const key of (process.env.FAKE_HIDE || '').split(',').filter(Boolean)) { const i = available.findIndex((a) => keyOfModel(a) === key); if (i >= 0) available.splice(i, 1); }
+for (const key of (process.env.FAKE_DISABLE || '').split(',').filter(Boolean)) { const hit = available.find((a) => keyOfModel(a) === key); if (hit) hit.disabledReason = '未登录'; }
 const send = (msg) => process.stdout.write(JSON.stringify(msg) + '\\n');
 const event = (sessionId, type, payload) => send({ method: 'session/event', params: { sessionId, eventId: 'ev-' + (++seq), seq, timestamp: Date.now(), payload: { type, ...payload } } });
 let buf = '';
@@ -104,7 +109,7 @@ test('parseArgs：--key value 与 --key=value 都认，子命令与任务说明�
   assert.throws(() => parseArgs(['exec', 'a', 'b', '--zcode', 'x']), /多余的位置参数/);
 });
 
-test('pickModel：按 modelId 或 providerId/modelId 精确匹配；同名多个提供方时优先默认模型的提供方；不跨提供方猜；大小写只在默认提供方内放宽；被禁用的不选', () => {
+test('pickModel：按 modelId 或 providerId/modelId 精确匹配；同名多个提供方时优先默认模型的提供方；不跨提供方猜；大小写先只在默认提供方内放宽；被禁用的不选', () => {
   const available = [
     { ref: { providerId: 'new-provider', modelId: 'glm-5.4' } },
     { ref: { providerId: 'zai-api', modelId: 'glm-5.4' } },
@@ -117,10 +122,31 @@ test('pickModel：按 modelId 或 providerId/modelId 精确匹配；同名多个
   assert.equal(pickModel(available, 'glm-5.3'), null, '被禁用的不算可选，也不拿别的提供方下大小写不同的 GLM-5.3 顶替');
   assert.equal(pickModel(available, 'glm-5.3', 'zai-api').ref.modelId, 'GLM-5.3', '只在默认模型所在的提供方里放宽大小写');
   assert.equal(pickModel(available, 'Glm-5.4', 'new-provider').ref.modelId, 'glm-5.4');
-  assert.equal(pickModel(available, 'Glm-5.4'), null, '没有默认提供方就不放宽');
+  assert.equal(pickModel(available, 'GLM-5.4'), null, '不区分大小写同名的有两个提供方：不猜');
   assert.equal(pickModel(available, 'glm_5.3'), null, '找不到就是 null');
   assert.equal(pickModel(available, 'GLM-5.3').ref.modelId, 'GLM-5.3', '精确匹配不分提供方');
   assert.equal(pickModel(null, 'x'), null);
+});
+
+test('pickModel：看板清单里的写法（GLM-5.4）在 ZCode 里一个提供方都没有确切同名时，不区分大小写只对得上一个提供方就按它算；确切写法在别的提供方下但被禁用时不顶替', () => {
+  // 实际情形：应用包清单把官方提供方下的模型记成 GLM-5.4，用户自己加的提供方里是 glm-5.4，默认模型也不在这个提供方
+  const own = [{ ref: { providerId: 'new-provider', modelId: 'glm-5.4' } }, { ref: { providerId: 'new-provider', modelId: 'glm-5.3' } }, { ref: { providerId: 'other', modelId: 'some-model' } }];
+  assert.deepEqual(pickModel(own, 'GLM-5.4', 'other').ref, { providerId: 'new-provider', modelId: 'glm-5.4' }, '默认提供方里没有：跨提供方按唯一的那个大小写不同的名字算');
+  assert.deepEqual(pickModel(own, 'GLM-5.4').ref, { providerId: 'new-provider', modelId: 'glm-5.4' });
+  assert.equal(pickModel([...own, { ref: { providerId: 'zai-api', modelId: 'glm-5.4' } }], 'GLM-5.4', 'other'), null, '两个提供方下都有大小写不同的同名模型：不猜');
+  assert.deepEqual(pickModel([{ ref: { providerId: 'a', modelId: 'glm-5.4' }, disabledReason: '未登录' }, ...own], 'GLM-5.4').ref, { providerId: 'new-provider', modelId: 'glm-5.4' }, '被禁用的不算候选：可选的只有一个提供方就算它');
+  const disabledExact = [{ ref: { providerId: 'zai-api', modelId: 'GLM-5.4' }, disabledReason: '未登录' }, ...own];
+  assert.equal(pickModel(disabledExact, 'GLM-5.4'), null, '确切写法是有的（只是被禁用）：不拿别的提供方顶替，照常报不可用');
+  assert.equal(pickModel(disabledExact, 'GLM-5.4', 'new-provider').ref.modelId, 'glm-5.4', '默认提供方里能放宽大小写时照旧');
+});
+
+test('modelHint：找不到的模型名只是大小写不同时，提示写成 ZCode 里实际的写法；给不出办法时为空', () => {
+  const available = [{ ref: { providerId: 'zai-api', modelId: 'GLM-5.4' }, disabledReason: '未登录' }, { ref: { providerId: 'new-provider', modelId: 'glm-5.4' } }];
+  assert.equal(modelHint(available, 'GLM-5.4'), '。提示：有只是大小写不同的「new-provider/glm-5.4」，把分工里的模型名写成「glm-5.4」即可');
+  assert.equal(modelHint([{ ref: { providerId: 'a', modelId: 'glm-5.4' } }, { ref: { providerId: 'b', modelId: 'Glm-5.4' } }], 'GLM-5.4'), '。提示：有只是大小写不同的「a/glm-5.4、b/Glm-5.4」，把分工里的模型名写成其中之一的全名即可');
+  assert.equal(modelHint(available, 'glm-9.9'), '');
+  assert.equal(modelHint(null, 'x'), '');
+  assert.equal(modelHint(available, ''), '');
 });
 
 test('modelFromPlan：先看 effective 再看旧版 tasks；不是派给 ZCode 的、没写模型的、未知任务都返回 null', () => {
@@ -177,6 +203,22 @@ test('派发助手：路由里的模型在 ZCode 里不可用 → 退出码 3，
   assert.match(res.stderr, /「glm-9\.9」在 ZCode 里不可用。ZCode 当前可选：new-provider\/glm-5\.3、new-provider\/glm-5\.4、zai-api\/GLM-5\.4/);
   assert.equal(t.requests().some((row) => row.method === 'session/send'), false, '没有发任务');
   assert.ok(t.requests().some((row) => row.method === 'session/close'), '会话关掉');
+});
+
+test('派发助手：路由里存的是看板清单里的写法 GLM-5.4 —— ZCode 里只有自己加的提供方下有 glm-5.4 时用它；确切写法在别的提供方下但被禁用时不顶替，并提示该写的名字', () => {
+  // 默认模型不在 new-provider 下（否则「默认提供方内放宽大小写」那一条本来就能匹配上），zai-api 下的 GLM-5.4 没有出现
+  const own = setup({ FAKE_CURRENT_PROVIDER: 'zai-api', FAKE_HIDE: 'zai-api/GLM-5.4' });
+  const res = own.run(['--task', 'debug', '--model', 'GLM-5.4']);
+  assert.equal(res.status, EXIT.OK, res.stderr);
+  const model = own.requests().find((row) => row.method === 'session/setModel').params.model;
+  assert.deepEqual([model.providerId, model.modelId], ['new-provider', 'glm-5.4'], '按实际调通的写法切到自己加的提供方下的模型');
+  assert.match(res.stderr, /模型：new-provider\/glm-5\.4/);
+
+  const disabled = setup({ FAKE_CURRENT_PROVIDER: 'zai-api', FAKE_DISABLE: 'zai-api/GLM-5.4' });
+  const failed = disabled.run(['--task', 'debug', '--model', 'GLM-5.4']);
+  assert.equal(failed.status, EXIT.MODEL_UNAVAILABLE);
+  assert.match(failed.stderr, /「GLM-5\.4」在 ZCode 里不可用。ZCode 当前可选：.*。提示：有只是大小写不同的「new-provider\/glm-5\.4」，把分工里的模型名写成「glm-5\.4」即可/);
+  assert.equal(disabled.requests().some((row) => row.method === 'session/send'), false, '没有发任务');
 });
 
 test('派发助手：协议不可用（建会话报错、进程起不来、被拒绝）→ 退出码 4；任务发出后失败 → 退出码 1', () => {

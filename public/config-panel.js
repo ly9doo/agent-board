@@ -496,8 +496,15 @@
   const stepSelect = (task, field) => refs.body.querySelector(`.cfg__step[data-step="${task}"] .cfg__select[data-field="${field}"]`);
 
   const sameChoice = (a, b) => (a?.agent ?? '') === (b?.agent ?? '') && (a?.model ?? '') === (b?.model ?? '') && (a?.effort ?? '') === (b?.effort ?? '');
-  /** 基准 = 服务端算好的生效分工（默认推荐 + 已保存且当前主 Agent 下合法的调配）。 */
-  const planBaseline = () => Object.fromEntries(editableRows().map((row) => [row.id, { agent: row.agentKey ?? '', model: row.model ?? '', effort: row.effort ?? '' }]));
+  /** 分工配置里保存的模型名与生效值只是大小写不同时（保存时写的是看板清单里的写法 GLM-5.4，这一端实际调用的是 glm-5.4），返回保存时的写法；其余情况为空串。 */
+  const savedSpellingOf = (row) => {
+    if (!row.customized) return '';
+    const saved = savedPlan()[row.id]?.model ?? '';
+    const live = String(row.model ?? '');
+    return saved && live && saved !== live && saved.toLowerCase() === live.toLowerCase() ? saved : '';
+  };
+  /** 基准 = 服务端算好的生效分工（默认推荐 + 已保存且当前主 Agent 下合法的调配）；生效值与保存的写法只差大小写的那几行，基准用保存时的写法。 */
+  const planBaseline = () => Object.fromEntries(editableRows().map((row) => [row.id, { agent: row.agentKey ?? '', model: (savedSpellingOf(row) || row.model) ?? '', effort: row.effort ?? '' }]));
   const rowDirty = (row) => Boolean(state.planDraft) && !sameChoice(state.planDraft[row.id], planBaseline()[row.id]);
   const planDirty = () => editableRows().some(rowDirty);
   /** 保存时只提交与默认推荐不同的任务：与推荐一致的步骤不写入（等于该步恢复默认推荐）。 */
@@ -521,10 +528,12 @@
     return `默认推荐：${who}${model}${effort}${rec.why ? `——${rec.why}` : ''}`;
   };
 
-  /** 重新检测后同步草稿：没改过就对齐生效分工；改过的保留选择（下拉如实展示，含已不在目录的模型）。 */
+  /** 重新检测后同步草稿：没改过就对齐生效分工；改过的保留选择（下拉如实展示，含已不在目录的模型）。
+   *  生效值与保存的写法只差大小写的那几行，草稿先用生效值（这一端实际调通的写法），于是显示为「未保存修改」：重新保存一次，分工配置里的旧写法才会被改掉。 */
   function syncPlanDraft() {
     const base = planBaseline();
-    state.planDraft = state.planDraft ? { ...base, ...state.planDraft } : base;
+    const fresh = Object.fromEntries(editableRows().map((row) => [row.id, savedSpellingOf(row) ? { ...base[row.id], model: row.model ?? '' } : base[row.id]]));
+    state.planDraft = state.planDraft ? { ...fresh, ...state.planDraft } : fresh;
   }
 
   const setPlanDraft = (task, choice, message) => {
@@ -752,6 +761,8 @@
     if (!agentLocked && draft.agent && AGENT_EFFECT[draft.agent]) body.append(note(AGENT_EFFECT[draft.agent]));
     if (agentLocked && row.effect) body.append(note(row.effect));
     body.append(note(matchesRec ? row.why : planRecText(row)));
+    // 与默认推荐不一致时上面显示的是默认推荐的依据，这里补一句写法更正的说明（与推荐一致时 row.why 里已经写了）
+    if (!matchesRec && savedSpellingOf(row) && draft.model === row.model) body.append(note(`分工配置里保存的模型名是 ${savedSpellingOf(row)}，这一端实际调用的是 ${row.model}：保存后按新写法写回`));
     item.append(body);
     return item;
   }
